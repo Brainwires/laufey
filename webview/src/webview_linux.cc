@@ -979,18 +979,21 @@ static void on_window_content_size4(GtkWidget* window, int width, int height) {
     return;
   // Each size once (GTK allocates again for other reasons).
   GObject* object = G_OBJECT(window);
-  if (GPOINTER_TO_INT(g_object_get_data(object, "laufey-width")) == width &&
-      GPOINTER_TO_INT(g_object_get_data(object, "laufey-height")) == height)
-    return;
-  g_object_set_data(object, "laufey-width", GINT_TO_POINTER(width));
-  g_object_set_data(object, "laufey-height", GINT_TO_POINTER(height));
-  RuntimeLoader::GetInstance()->DispatchResizeEvent(wid, width, height);
-  LaufeyNoteGeometry(window, wid);
+  if (GPOINTER_TO_INT(g_object_get_data(object, "laufey-width")) != width ||
+      GPOINTER_TO_INT(g_object_get_data(object, "laufey-height")) != height) {
+    g_object_set_data(object, "laufey-width", GINT_TO_POINTER(width));
+    g_object_set_data(object, "laufey-height", GINT_TO_POINTER(height));
+    RuntimeLoader::GetInstance()->DispatchResizeEvent(wid, width, height);
+    LaufeyNoteGeometry(window, wid);
+  }
   // A maximum size where the window system has none to give (Wayland; X11
   // has the window manager hold it, X11SetMaxSize): a window dragged past it
-  // comes back to it.
+  // comes back to it. Checked at every allocation, a repeated size too: the
+  // maximum may have changed since, and a compositor's configure for the old
+  // size can arrive after the window was resized into a new maximum.
   laufey_common::SizeConstraints c = laufey_common::GetSizeConstraints(wid);
-  if (laufey_common::LastReportedWindowState(wid) == 0 &&
+  if (!g_object_get_data(object, "laufey-max-pending") &&
+      laufey_common::LastReportedWindowState(wid) == 0 &&
       ((c.max_width > 0 && width > c.max_width) ||
        (c.max_height > 0 && height > c.max_height))) {
     int w = c.max_width > 0 ? std::min(width, c.max_width) : width;
@@ -999,6 +1002,7 @@ static void on_window_content_size4(GtkWidget* window, int width, int height) {
         G_PRIORITY_DEFAULT_IDLE,
         [](gpointer data) -> gboolean {
           auto* win = static_cast<GtkWidget*>(data);
+          g_object_set_data(G_OBJECT(win), "laufey-max-pending", nullptr);
           gtk_window_set_default_size(
               GTK_WINDOW(win),
               GPOINTER_TO_INT(g_object_get_data(G_OBJECT(win), "laufey-max-w")),
@@ -1007,6 +1011,7 @@ static void on_window_content_size4(GtkWidget* window, int width, int height) {
           return G_SOURCE_REMOVE;
         },
         g_object_ref(window), g_object_unref);
+    g_object_set_data(object, "laufey-max-pending", GINT_TO_POINTER(1));
     g_object_set_data(object, "laufey-max-w", GINT_TO_POINTER(w));
     g_object_set_data(object, "laufey-max-h", GINT_TO_POINTER(h));
   }
@@ -4041,7 +4046,10 @@ void WebKitGTKBackend::GetWindowOuterSize(uint32_t window_id, int* width,
       GdkSurface* gw = laufey_gtk::SurfaceOf(state->window);
       if (laufey_common::X11GetFrameRect(state->window, nullptr, nullptr, &w,
                                          &h)) {
-      } else if (gw) {
+      } else if (gw && gtk_window_get_decorated(GTK_WINDOW(state->window)) &&
+                 gtk_widget_get_width(state->window) > 0) {
+        // (Once the window has been laid out: a surface has a placeholder
+        // size before. A window with no decorations is its content.)
         w = gdk_surface_get_width(gw);
         h = gdk_surface_get_height(gw);
       } else {
@@ -4531,8 +4539,32 @@ void WebKitGTKBackend::SetWindowSizeConstraints(uint32_t window_id,
     LaufeyApplySizeHints(state->window, c);
     int w = 0, h = 0;
     laufey_gtk::WindowContentSize(GTK_WINDOW(state->window), &w, &h);
-    if (laufey_common::ClampSize(c, &w, &h))
+    if (laufey_common::ClampSize(c, &w, &h)) {
       laufey_common::LinuxResizeWindow(state->window, w, h);
+#if LAUFEY_GTK4
+      // Wayland: a configure the compositor sent for the old size may still
+      // be on its way, and GTK 4 takes a configure's size over the one just
+      // asked for (without allocating anything anew when the size is the one
+      // the window already has). Looked at again once it has arrived.
+      for (guint delay_ms : {250u, 1000u}) {
+        g_timeout_add_full(
+            G_PRIORITY_DEFAULT, delay_ms,
+            [](gpointer data) -> gboolean {
+              auto* window = static_cast<GtkWidget*>(data);
+              uint32_t id = LaufeyIdForWidget(window);
+              if (id == 0 || laufey_common::LastReportedWindowState(id) != 0)
+                return G_SOURCE_REMOVE;
+              int cw = 0, ch = 0;
+              laufey_gtk::WindowContentSize(GTK_WINDOW(window), &cw, &ch);
+              if (laufey_common::ClampSize(
+                      laufey_common::GetSizeConstraints(id), &cw, &ch))
+                laufey_common::LinuxResizeWindow(window, cw, ch);
+              return G_SOURCE_REMOVE;
+            },
+            g_object_ref(state->window), g_object_unref);
+      }
+#endif
+    }
   });
 }
 
