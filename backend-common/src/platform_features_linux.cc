@@ -665,6 +665,7 @@ void ProbeTray(PlatformFeatures* out) {
   }
   out->tray_xembed = XEmbedTrayPresent(out->session_type);
   out->tray_library = AppIndicatorLibraryAvailableLinux();
+  out->tray_sni_only = TrayIsSniOnlyLinux();
   // API 50: with a watcher the tray is laufey's own StatusNotifierItem,
   // which reports clicks (tray_sni_linux.cc).
   out->tray_sni =
@@ -727,6 +728,7 @@ PlatformFeatures ProbePlatformFeatures() {
                    : "";
   f.tray_xembed = XEmbedTrayPresent(f.session_type);
   f.tray_library = AppIndicatorLibraryAvailableLinux();
+  f.tray_sni_only = TrayIsSniOnlyLinux();
   // KWin's blur, on a connection of its own (the effect can be toggled).
   f.window_blur = ProbeWindowBlur(&f.window_blur_reason);
   // Security keys through liblaufey_webauthn.so (loaded once; HID listed).

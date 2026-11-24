@@ -259,8 +259,17 @@ bool LinuxIsWayland();
 
 // wlr-layer-shell through gtk-layer-shell (dlopen'd, optional).
 // Whether the session is Wayland with a compositor that has
-// zwlr_layer_shell_v1 and libgtk-layer-shell loads (cached).
+// zwlr_layer_shell_v1 and libgtk-layer-shell loads (cached). A GTK 4 build
+// uses gtk4-layer-shell, and only when the process started with it preloaded
+// (LayerShellPreloadName).
 bool LayerShellAvailable();
+// GTK 4 only (NULL in a GTK 3 build): the soname of gtk4-layer-shell. That
+// library works by standing in for libwayland-client's requests, so it must
+// come ahead of libwayland-client in the process's link order: loading it
+// with dlopen() later does nothing. A host that wants layer surfaces
+// re-executes itself once with this name in LD_PRELOAD when the library is
+// installed and the session is Wayland (webview/src/main_linux.cc).
+const char* LayerShellPreloadName();
 // Makes an unrealized GtkWindow* an overlay layer surface (anchored top-left,
 // exclusive zone 0). The keyboard: none for a non-activating window (it never
 // takes focus), else on demand (focus when clicked, as a popover panel needs

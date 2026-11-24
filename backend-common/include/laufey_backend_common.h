@@ -481,17 +481,21 @@ std::string GdkKeycodeToCode(unsigned int evdev_keycode);
 // laufey_value_t menu template. Non-role items trigger
 // on_click(on_click_data, window_id, item_id). Role items map to
 // labels and forward the role as the item id. Returns NULL if `val`
-// is null or not a list.
+// is null or not a list. GTK 3 builds only (menu_linux.cc); GTK 4 has no
+// GtkMenu, see BuildGtkMenuBar below.
 //
 // Returned as void* on non-GTK callers and as GtkWidget* on GTK-aware
-// translation units (gtk.h must be included before this header for the
-// typed form).
-#ifdef __GTK_H__
+// translation units (gtk.h, or laufey_gtk.h, must be included before this
+// header for the typed form; GTK 4's gtk.h has no include guard to test, so
+// GTK 4 code includes laufey_gtk.h).
+#if defined(__GTK_H__) || defined(LAUFEY_GTK_H_)
+#if GTK_MAJOR_VERSION < 4
 GtkWidget* BuildGtkMenuFromValue(laufey_value_t* val,
                                  const laufey_backend_api_t* api,
                                  uint32_t window_id,
                                  laufey_menu_click_fn on_click,
                                  void* on_click_data, bool is_menu_bar);
+#endif
 #else
 void* BuildGtkMenuFromValue(laufey_value_t* val,
                             const laufey_backend_api_t* api, uint32_t window_id,
@@ -499,7 +503,8 @@ void* BuildGtkMenuFromValue(laufey_value_t* val,
                             bool is_menu_bar);
 #endif
 
-#ifdef __GTK_H__
+#if defined(__GTK_H__) || defined(LAUFEY_GTK_H_)
+#if GTK_MAJOR_VERSION < 4
 // The same from parsed entries. With an `accel_group` (the window's) the
 // enabled items' accelerators are bound in it; without one they are only
 // shown.
@@ -508,6 +513,23 @@ GtkWidget* BuildGtkMenuFromEntries(const std::vector<MenuEntry>& entries,
                                    laufey_menu_click_fn on_click,
                                    void* on_click_data, bool is_menu_bar,
                                    GtkAccelGroup* accel_group);
+#else
+// GTK 4 (menu_gtk4_linux.cc): a window's menu bar, a GtkPopoverMenuBar over
+// a GMenuModel of the entries, each item an action. The enabled items'
+// accelerators are bound on `window` (a shortcut controller in the capture
+// phase: before the focused web view sees the key). The caller puts the bar
+// in the window, and calls RemoveGtkMenuBar before dropping it.
+GtkWidget* BuildGtkMenuBar(GtkWidget* window,
+                           const std::vector<MenuEntry>& entries,
+                           uint32_t window_id, laufey_menu_click_fn on_click,
+                           void* on_click_data);
+// Unbinds `menu_bar`'s accelerators from `window`.
+void RemoveGtkMenuBar(GtkWidget* window, GtkWidget* menu_bar);
+// menu_snapshot (API 59, laufey_menu_snapshot.h) of a BuildGtkMenuBar bar:
+// the items it was built with, enabled and checked as their actions are now.
+struct MenuSnapshotItem;
+std::vector<MenuSnapshotItem> SnapshotGtkMenuBar(GtkWidget* menu_bar);
+#endif
 // Pops a context menu up at (x, y) in `relative_to`'s coordinates (the web
 // view). Non-blocking; `on_closed` fires from an idle after the menu closed
 // (after the chosen item's click), or right away when it couldn't be shown.
@@ -518,7 +540,8 @@ void ShowGtkContextMenu(GtkWidget* relative_to, int x, int y,
                         void* on_click_data, laufey_menu_closed_fn on_closed,
                         void* on_closed_data);
 // Backs test_trigger_menu_accelerator: gtk_accel_groups_activate on the
-// window, what GtkWindow's key-press handler runs first. GTK thread.
+// window, what GtkWindow's key-press handler runs first (GTK 4: the action
+// the window's shortcut controller runs for the key). GTK thread.
 bool TestTriggerMenuAcceleratorGtk(GtkWidget* window, const char* accelerator);
 #endif
 
@@ -541,8 +564,12 @@ bool TestTriggerMenuAcceleratorGtk(GtkWidget* window, const char* accelerator);
 // false). The StatusNotifierItem path (API 50, below) reports them. The tooltip
 // is the indicator's title, which StatusNotifier hosts show on hover.
 
-// Whether the appindicator library loads (loads it once). Any thread.
+// Whether the appindicator library loads (loads it once). Any thread. Never
+// in a GTK 4 build (libappindicator is a GTK 3 library).
 bool AppIndicatorLibraryAvailableLinux();
+// Whether trays are StatusNotifierItems only, with no AppIndicator path for
+// an XEmbed tray: a GTK 4 build. Any thread.
+bool TrayIsSniOnlyLinux();
 uint32_t CreateTrayIconLinux();
 void DestroyTrayIconLinux(uint32_t tray_id);
 void SetTrayIconLinux(uint32_t tray_id, const void* png_bytes, size_t len);

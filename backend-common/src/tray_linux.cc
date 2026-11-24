@@ -11,13 +11,18 @@
 // Ayatana fork and on ones with the legacy library, and must still
 // start on systems with neither; the two flavors are ABI-compatible for
 // the handful of symbols used here (the fork kept names and
-// signatures). When no library can be loaded, or the session has no tray
+// signatures). libappindicator is a GTK 3 library (its menu is a GtkMenu),
+// so a GTK 4 build (laufey_gtk.h) has no AppIndicator path at all: there the
+// tray is the StatusNotifierItem alone, which every current tray host
+// speaks, and an XEmbed-only tray is "no tray host". When no library can be
+// loaded, or the session has no tray
 // host to show the icon (no StatusNotifierWatcher and no XEmbed tray: stock
 // GNOME), CreateTrayIconLinux returns 0, says why once on stderr, and the
 // other functions no-op. platform_features() reports the same reason.
 
 #include <dlfcn.h>
-#include <gtk/gtk.h>
+
+#include "laufey_gtk.h"
 
 #include "laufey_backend_common.h"
 #include "laufey_platform_features.h"
@@ -45,6 +50,12 @@ constexpr int kAppIndicatorCategoryApplicationStatus = 0;
 constexpr int kAppIndicatorStatusPassive = 0;
 constexpr int kAppIndicatorStatusActive = 1;
 
+#if LAUFEY_GTK4
+// GTK 4 has no GtkMenu; the type only names set_menu's argument, which a
+// GTK 4 build never calls.
+typedef struct _LaufeyNoGtkMenu GtkMenu;
+#endif
+
 struct AppIndicatorApi {
   AppIndicator* (*app_indicator_new)(const gchar* id, const gchar* icon_name,
                                      int category);
@@ -61,6 +72,10 @@ struct AppIndicatorApi {
 // call from any thread (dlopen is thread-safe and the initializer is a
 // C++11 magic static).
 const AppIndicatorApi* GetAppIndicatorApi() {
+#if LAUFEY_GTK4
+  // Never loaded into a GTK 4 process: it would bring GTK 3 with it.
+  return nullptr;
+#else
   static AppIndicatorApi api;
   static const bool loaded = [] {
     static const char* const kSonames[] = {
@@ -96,6 +111,7 @@ const AppIndicatorApi* GetAppIndicatorApi() {
            api.set_icon_full;
   }();
   return loaded ? &api : nullptr;
+#endif
 }
 
 struct LinuxTrayEntry {
@@ -137,6 +153,10 @@ bool AppIndicatorLibraryAvailableLinux() {
   return GetAppIndicatorApi() != nullptr;
 }
 
+bool TrayIsSniOnlyLinux() {
+  return LAUFEY_GTK4 != 0;
+}
+
 uint32_t CreateTrayIconLinux() {
   // No host means an icon no one can see (and, without the menu, an app no
   // one can reach): refuse it, with the reason, instead of a dead id.
@@ -161,6 +181,7 @@ uint32_t CreateTrayIconLinux() {
   OnGtkMain([api, tray_id, sni] {
     if (sni && SniCreateTrayLinux(tray_id)) return;
     if (!api) return;
+#if !LAUFEY_GTK4
     std::string idstr = "laufey-tray-" + std::to_string(tray_id);
     AppIndicator* ind = api->app_indicator_new(
         idstr.c_str(), "", kAppIndicatorCategoryApplicationStatus);
@@ -175,6 +196,7 @@ uint32_t CreateTrayIconLinux() {
     entry.menu = placeholder;
     std::lock_guard<std::mutex> lock(LinuxTrayMutex());
     LinuxTrayMap()[tray_id] = std::move(entry);
+#endif
   });
   return tray_id;
 }
@@ -267,6 +289,7 @@ void SetTrayMenuLinux(uint32_t tray_id, laufey_value_t* menu_template,
       if (menu_template && api) api->value_free(menu_template);
       return;
     }
+#if !LAUFEY_GTK4
     // tray_id passed as window_id so the shared click dispatcher routes
     // back through on_click with the right tray identifier.
     GtkWidget* new_menu = nullptr;
@@ -294,6 +317,7 @@ void SetTrayMenuLinux(uint32_t tray_id, laufey_value_t* menu_template,
     }
     it->second.menu_click_fn = on_click;
     it->second.menu_click_data = on_click_data;
+#endif
   });
 }
 

@@ -99,6 +99,10 @@ struct PlatformFeatures {
   bool tray_sni = false;      // Linux (API 50): trays are laufey's own
                               // StatusNotifierItem (a watcher is there and
                               // LAUFEY_TRAY_BACKEND is not appindicator)
+  // A GTK 4 build of the WebKitGTK backend: no AppIndicator path at all
+  // (libappindicator is a GTK 3 library), so a tray needs a
+  // StatusNotifierWatcher and an XEmbed tray doesn't count as a host.
+  bool tray_sni_only = false;
   bool tray_tooltip = true;   // set_tray_tooltip shows something
 
   SecretServiceState secret_service = SecretServiceState::kNotApplicable;
