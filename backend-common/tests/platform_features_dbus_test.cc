@@ -303,8 +303,11 @@ void SubscribeOffTheOwnerThread() {
   EXPECT(g_changed == 2);
   EXPECT(g_changed_on_owner);
   char* reason = TrayUnavailableReasonForAbi();
-  EXPECT(reason && strstr(reason, tray_library ? "StatusNotifierWatcher"
-                                               : "no tray library"));
+  // (A GTK 4 build has no appindicator path: its reason is always the host.)
+  EXPECT(reason &&
+         strstr(reason, tray_library || lib_probe.tray_sni_only
+                            ? "StatusNotifierWatcher"
+                            : "no tray library"));
   free(reason);
   SetPlatformFeaturesChangedHandler(nullptr, nullptr);
   g_main_loop_quit(loop);
@@ -485,7 +488,12 @@ int main() {
   EXPECT(XEmbedProbeCountForTesting() == probes + 1);
   EXPECT(!x11.tray_xembed);
   x11.tray_library = true;  // the no-host wording, as above
+  x11.tray_sni_only = false;  // (a GTK 3 build's: GTK 4 has no XEmbed tray)
   EXPECT(TrayUnavailableReason(x11).find("XEmbed") != std::string::npos);
+  x11.tray_sni_only = true;
+  EXPECT(TrayUnavailableReason(x11).find("XEmbed") == std::string::npos);
+  EXPECT(TrayUnavailableReason(x11).find("StatusNotifierWatcher") !=
+         std::string::npos);
   setenv("XDG_SESSION_TYPE", "tty", 1);
   unsetenv("DISPLAY");
 

@@ -24,7 +24,7 @@
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
-#include <gtk/gtk.h>
+#include "laufey_gtk.h"
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -343,7 +343,7 @@ int main() {
   unsetenv("WAYLAND_DISPLAY");
   unsetenv("LAUFEY_FILE_CHOOSER");
   unsetenv("GTK_USE_PORTAL");
-  EXPECT(gtk_init_check(nullptr, nullptr));
+  EXPECT(laufey_gtk::InitCheck());
   // This thread runs the default context: it is the GTK thread.
   SetGtkThread(nullptr, [] { return true; });
 
