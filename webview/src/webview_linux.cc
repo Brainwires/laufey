@@ -1,6 +1,9 @@
 // Copyright 2025 Divy Srivastava. All rights reserved. MIT license.
 
-#include <gtk/gtk.h>
+// GTK 4 + WebKitGTK 6.0 by default, GTK 3 + webkit2gtk-4.1 with
+// LAUFEY_GTK=3 (the same engine on the older toolkit): one source,
+// laufey_gtk.h. The GTK 4 parts are in `#if LAUFEY_GTK4` blocks.
+#include "laufey_gtk.h"
 #include <gtk/gtkunixprint.h>
 #include <gdk/gdkkeysyms.h>
 
@@ -38,6 +41,15 @@
 #include "init_script.h"
 #include "child_webview_linux.h"
 #include "scheme_download.h"
+#if LAUFEY_GTK4
+#include <webkit/webkit.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/wayland/gdkwayland.h>
+#endif
+// X11: through laufey_window.h's X11* calls (window_x11_gtk4_linux.cc), not
+// gdk/x11/gdkx.h, which pulls in Xlib, whose `Bool` macro breaks
+// laufey::Value::Bool.
+#else
 #include <webkit2/webkit2.h>
 #include <JavaScriptCore/JavaScript.h>
 #ifdef GDK_WINDOWING_WAYLAND
@@ -47,6 +59,7 @@
 // Not gdk/gdkx.h: it pulls in Xlib, whose `Bool` macro breaks
 // laufey::Value::Bool.
 extern "C" unsigned long gdk_x11_window_get_xid(GdkWindow* window);
+#endif
 #endif
 
 #include <errno.h>
@@ -77,6 +90,33 @@ static bool gtk_invoke_sync(F&& fn) {
   return laufey_common::RunOnUiThreadAndWait(fn);
 }
 
+// Runs `script` in the page (its main world). WebKitGTK 6.0 has only
+// webkit_web_view_evaluate_javascript, 4.1's webkit_web_view_run_javascript
+// under its newer name; the finish calls differ (on_execute_js_finished).
+static void LaufeyRunJs(WebKitWebView* view, const char* script,
+                        GAsyncReadyCallback callback, gpointer data) {
+#if LAUFEY_GTK4
+  webkit_web_view_evaluate_javascript(view, script, -1, nullptr, nullptr,
+                                      nullptr, callback, data);
+#else
+  webkit_web_view_run_javascript(view, script, nullptr, callback, data);
+#endif
+}
+
+// The UI loop. GTK 4 has no gtk_main: the same default GLib main context is
+// run by a loop of ours (WebKitGTKBackend::Run).
+#if LAUFEY_GTK4
+static GMainLoop* g_ui_loop = nullptr;
+static void LaufeyMainQuit() {
+  if (g_ui_loop && g_main_loop_is_running(g_ui_loop))
+    g_main_loop_quit(g_ui_loop);
+}
+#else
+static void LaufeyMainQuit() {
+  gtk_main_quit();
+}
+#endif
+
 namespace keyboard {
 
 // GDK → W3C key/code lives in backend-common
@@ -94,10 +134,17 @@ uint32_t GdkModifiersToLaufey(guint state) {
     modifiers |= LAUFEY_MOD_SHIFT;
   if (state & GDK_CONTROL_MASK)
     modifiers |= LAUFEY_MOD_CONTROL;
+#if LAUFEY_GTK4
+  if (state & GDK_ALT_MASK)
+    modifiers |= LAUFEY_MOD_ALT;
+  if (state & (GDK_SUPER_MASK | GDK_META_MASK))
+    modifiers |= LAUFEY_MOD_META;
+#else
   if (state & GDK_MOD1_MASK)
     modifiers |= LAUFEY_MOD_ALT;
   if (state & GDK_MOD4_MASK)
     modifiers |= LAUFEY_MOD_META;
+#endif
   return modifiers;
 }
 
@@ -111,7 +158,11 @@ static uint32_t LaufeyIdForWidget(GtkWidget* widget) {
   if (!widget)
     return 0;
   // Walk up to find the toplevel window
+#if LAUFEY_GTK4
+  GtkWidget* toplevel = laufey_gtk::ToplevelOf(widget);
+#else
   GtkWidget* toplevel = gtk_widget_get_toplevel(widget);
+#endif
   std::lock_guard<std::mutex> lock(g_widget_mutex);
   auto it = g_widget_to_laufey_id.find(toplevel);
   return it != g_widget_to_laufey_id.end() ? it->second : 0;
@@ -191,8 +242,11 @@ struct LinuxWindowState {
   // (API 58), laid over the page.
   GtkWidget* overlay = nullptr;
   GtkWidget* menu_bar;  // per-window menu bar (nullptr = none)
+#if !LAUFEY_GTK4
   // The menu bar's accelerators, bound on the window (nullptr = none).
+  // (GTK 4: a shortcut controller the menu bar's builder keeps.)
   GtkAccelGroup* accel_group = nullptr;
+#endif
   WebKitWebView* webview;
   WebKitUserContentManager* content_manager;
   // GTK has no getter for the input shape region, so remember what we set.
@@ -208,6 +262,8 @@ struct LinuxWindowState {
 
 // Track the click_count from press events for use in the corresponding release.
 static int32_t g_last_click_count = 1;
+
+#if !LAUFEY_GTK4  // GTK 3: the window's "*-event" signals. GTK 4 is below.
 
 static gboolean on_button_event(GtkWidget* widget, GdkEventButton* event,
                                 gpointer user_data) {
@@ -377,6 +433,8 @@ static gboolean on_focus_out_event(GtkWidget* widget, GdkEventFocus* event,
   return FALSE;
 }
 
+#endif  // !LAUFEY_GTK4
+
 // --- File drags over a web view (API >= 39) --------------------------------
 //
 // The handlers are connected to the WebKitWebView with g_signal_connect, so
@@ -403,6 +461,7 @@ struct GtkFileDrag {
 // Keyed by window id; UI thread only.
 std::map<uint32_t, GtkFileDrag> g_file_drags;
 
+#if !LAUFEY_GTK4
 bool DragHasUris(GdkDragContext* ctx) {
   GdkAtom uri_list = gdk_atom_intern_static_string("text/uri-list");
   for (GList* l = gdk_drag_context_list_targets(ctx); l; l = l->next) {
@@ -411,6 +470,7 @@ bool DragHasUris(GdkDragContext* ctx) {
   }
   return false;
 }
+#endif
 
 void EndFileDrag(uint32_t wid, bool send_leave) {
   auto it = g_file_drags.find(wid);
@@ -423,6 +483,8 @@ void EndFileDrag(uint32_t wid, bool send_leave) {
   if (send_leave && d.entered)
     laufey_common::DispatchFileDrop(wid, LAUFEY_DRAG_LEAVE, d.x, d.y, {}, 0);
 }
+
+#if !LAUFEY_GTK4  // GTK 3: the web view's "drag-*" signals
 
 gboolean on_file_drag_motion(GtkWidget*, GdkDragContext* ctx, gint x, gint y,
                              guint, gpointer user_data) {
@@ -508,7 +570,539 @@ gboolean on_file_drag_drop(GtkWidget*, GdkDragContext* ctx, gint x, gint y,
   return FALSE;
 }
 
+#else  // GTK 4
+
+// GTK 4: a GtkDropControllerMotion on the web view reports a drag entering,
+// moving and leaving (it only observes; the web view's own drop target still
+// handles the drag for the page), and the drop itself is seen as the
+// GDK_DROP_START event on its way to that drop target (a legacy controller
+// in the capture phase, which never stops it). The paths are read from the
+// GdkDrop as a file list when the drag enters. As in GTK 3, a drop only
+// arrives when the page accepted the drag.
+
+bool DropHasFiles(GdkDrop* drop) {
+  if (!drop)
+    return false;
+  GdkContentFormats* formats = gdk_drop_get_formats(drop);
+  return gdk_content_formats_contain_gtype(formats, GDK_TYPE_FILE_LIST) ||
+         gdk_content_formats_contain_mime_type(formats, "text/uri-list");
+}
+
+void OnDropFilesRead(GObject* source, GAsyncResult* result, gpointer data) {
+  uint32_t wid = GPOINTER_TO_UINT(data);
+  const GValue* value =
+      gdk_drop_read_value_finish(GDK_DROP(source), result, nullptr);
+  auto it = g_file_drags.find(wid);
+  if (!value || it == g_file_drags.end() || !it->second.active)
+    return;
+  GtkFileDrag& d = it->second;
+  d.paths.clear();
+  GSList* files = gdk_file_list_get_files(
+      static_cast<GdkFileList*>(g_value_get_boxed(value)));
+  for (GSList* l = files; l; l = l->next) {
+    if (gchar* path = g_file_get_path(G_FILE(l->data))) {
+      if (d.paths.size() < LAUFEY_MAX_DROP_PATHS &&
+          g_utf8_validate(path, -1, nullptr))
+        d.paths.emplace_back(path);
+      g_free(path);
+    }
+  }
+  g_slist_free(files);
+  if (!d.entered && !d.paths.empty()) {
+    d.entered = true;
+    laufey_common::DispatchFileDrop(wid, LAUFEY_DRAG_ENTER, d.x, d.y, d.paths,
+                                    d.paths.size());
+  }
+}
+
+void FileDragMoved(GtkDropControllerMotion* controller, double x, double y,
+                   uint32_t wid, bool entering) {
+  GdkDrop* drop = gtk_drop_controller_motion_get_drop(controller);
+  if (!DropHasFiles(drop))
+    return;
+  GtkFileDrag& d = g_file_drags[wid];
+  if (d.leave_idle) {
+    g_source_remove(d.leave_idle);
+    d.leave_idle = 0;
+  }
+  bool first = !d.active;
+  bool moved = first || d.x != x || d.y != y;
+  d.active = true;
+  d.x = x;
+  d.y = y;
+  if (first || entering) {
+    if (!d.entered) {
+      gdk_drop_read_value_async(drop, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT,
+                                nullptr, OnDropFilesRead,
+                                GUINT_TO_POINTER(wid));
+    }
+    return;
+  }
+  if (d.entered && moved)
+    laufey_common::DispatchFileDrop(wid, LAUFEY_DRAG_OVER, x, y, d.paths,
+                                    d.paths.size());
+}
+
+void on_file_drag_enter4(GtkDropControllerMotion* controller, double x,
+                         double y, gpointer user_data) {
+  FileDragMoved(controller, x, y, GPOINTER_TO_UINT(user_data), true);
+}
+
+void on_file_drag_motion4(GtkDropControllerMotion* controller, double x,
+                          double y, gpointer user_data) {
+  FileDragMoved(controller, x, y, GPOINTER_TO_UINT(user_data), false);
+}
+
+void on_file_drag_leave4(GtkDropControllerMotion*, gpointer user_data) {
+  uint32_t wid = GPOINTER_TO_UINT(user_data);
+  auto it = g_file_drags.find(wid);
+  if (it == g_file_drags.end() || it->second.leave_idle)
+    return;
+  // Deferred, as in GTK 3: a drop ends the drag over the view too, and the
+  // drop cancels this.
+  it->second.leave_idle = g_idle_add(
+      [](gpointer data) -> gboolean {
+        uint32_t id = GPOINTER_TO_UINT(data);
+        auto found = g_file_drags.find(id);
+        if (found != g_file_drags.end())
+          found->second.leave_idle = 0;
+        EndFileDrag(id, true);
+        return G_SOURCE_REMOVE;
+      },
+      GUINT_TO_POINTER(wid));
+}
+
+gboolean on_file_drop_event4(GtkEventControllerLegacy* controller,
+                             GdkEvent* event, gpointer user_data) {
+  if (gdk_event_get_event_type(event) != GDK_DROP_START ||
+      !DropHasFiles(gdk_dnd_event_get_drop(event)))
+    return FALSE;
+  uint32_t wid = GPOINTER_TO_UINT(user_data);
+  std::vector<std::string> paths;
+  double x = 0, y = 0;
+  auto it = g_file_drags.find(wid);
+  if (it != g_file_drags.end()) {
+    paths = it->second.paths;
+    x = it->second.x;
+    y = it->second.y;
+  }
+  (void)controller;
+  EndFileDrag(wid, false);
+  laufey_common::DispatchFileDrop(wid, LAUFEY_DRAG_DROP, x, y, paths,
+                                  paths.size());
+  return FALSE;
+}
+
+// Connects the observers above to a window's page web view.
+void WatchFileDrags4(GtkWidget* webview, uint32_t wid) {
+  GtkEventController* motion = gtk_drop_controller_motion_new();
+  g_signal_connect(motion, "enter", G_CALLBACK(on_file_drag_enter4),
+                   GUINT_TO_POINTER(wid));
+  g_signal_connect(motion, "motion", G_CALLBACK(on_file_drag_motion4),
+                   GUINT_TO_POINTER(wid));
+  g_signal_connect(motion, "leave", G_CALLBACK(on_file_drag_leave4),
+                   GUINT_TO_POINTER(wid));
+  gtk_widget_add_controller(webview, motion);
+  GtkEventController* legacy = gtk_event_controller_legacy_new();
+  gtk_event_controller_set_propagation_phase(legacy, GTK_PHASE_CAPTURE);
+  g_signal_connect(legacy, "event", G_CALLBACK(on_file_drop_event4),
+                   GUINT_TO_POINTER(wid));
+  gtk_widget_add_controller(webview, legacy);
+}
+
+#endif  // LAUFEY_GTK4
+
 }  // namespace
+
+#if LAUFEY_GTK4
+
+// --- Window input and geometry, GTK 4 ----------------------------------------
+//
+// GTK 4 has no "*-event" signals: event controllers on the window report
+// what they reported. Keys in the capture phase (GTK 3's window signals ran
+// before the focused widget saw a key); the pointer in the bubble phase (a
+// GTK 3 window got a pointer event only when the widget under the pointer
+// left it unhandled). Pointer positions are in the page web view's
+// coordinates, as GTK 3 reported them (in the web view's own GdkWindow).
+
+// The window's page web view (a GtkWidget*), and its last pointer position.
+static const char kPageViewKey[] = "laufey-page-view";
+
+static void LaufeyToPagePoint(GtkWidget* window, double wx, double wy,
+                              double* x, double* y) {
+  *x = wx;
+  *y = wy;
+  auto* page = static_cast<GtkWidget*>(
+      g_object_get_data(G_OBJECT(window), kPageViewKey));
+  if (page)
+    gtk_widget_translate_coordinates(window, page, wx, wy, x, y);
+}
+
+// An event's position in the page web view.
+static bool LaufeyEventPagePoint(GtkWidget* window, GdkEvent* event, double* x,
+                                 double* y) {
+  double sx = 0, sy = 0;
+  if (!event || !gdk_event_get_position(event, &sx, &sy))
+    return false;
+  // Surface to window widget coordinates (the client-side shadow and title
+  // bar, if GTK draws them).
+  double nx = 0, ny = 0;
+  gtk_native_get_surface_transform(GTK_NATIVE(window), &nx, &ny);
+  LaufeyToPagePoint(window, sx - nx, sy - ny, x, y);
+  return true;
+}
+
+static gboolean on_window_button_event4(GtkEventControllerLegacy* controller,
+                                        GdkEvent* event, gpointer) {
+  GdkEventType type = gdk_event_get_event_type(event);
+  if (type != GDK_BUTTON_PRESS && type != GDK_BUTTON_RELEASE)
+    return FALSE;
+  GtkWidget* window =
+      gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return FALSE;
+  // Clicks, moves, scrolls and crossings inside a child web view are its
+  // page's (API 58), never the window's.
+  if (laufey_child_webview_linux::OwnsPointerEvent(window, event))
+    return FALSE;
+  double x = 0, y = 0;
+  LaufeyEventPagePoint(window, event, &x, &y);
+  guint gdk_button = gdk_button_event_get_button(event);
+
+  // GDK 4 has no double-click events: a press of the same button within the
+  // desktop's double-click time and distance of the last one is one.
+  static guint32 last_time = 0;
+  static guint last_button = 0;
+  static double last_x = 0, last_y = 0;
+  int state;
+  int32_t click_count;
+  if (type == GDK_BUTTON_PRESS) {
+    state = LAUFEY_MOUSE_PRESSED;
+    gint double_ms = 400, double_px = 5;
+    g_object_get(gtk_widget_get_settings(window), "gtk-double-click-time",
+                 &double_ms, "gtk-double-click-distance", &double_px, nullptr);
+    guint32 now = gdk_event_get_time(event);
+    bool again = last_time != 0 && gdk_button == last_button &&
+                 now - last_time <= static_cast<guint32>(double_ms) &&
+                 std::abs(x - last_x) <= double_px &&
+                 std::abs(y - last_y) <= double_px;
+    click_count = again ? 2 : 1;
+    // The press after a double click starts over.
+    last_time = again ? 0 : now;
+    last_button = gdk_button;
+    last_x = x;
+    last_y = y;
+    g_last_click_count = click_count;
+  } else {
+    state = LAUFEY_MOUSE_RELEASED;
+    click_count = g_last_click_count;
+  }
+
+  int button;
+  switch (gdk_button) {
+    case 1:
+      button = LAUFEY_MOUSE_BUTTON_LEFT;
+      break;
+    case 2:
+      button = LAUFEY_MOUSE_BUTTON_MIDDLE;
+      break;
+    case 3:
+      button = LAUFEY_MOUSE_BUTTON_RIGHT;
+      break;
+    case 8:
+      button = LAUFEY_MOUSE_BUTTON_BACK;
+      break;
+    case 9:
+      button = LAUFEY_MOUSE_BUTTON_FORWARD;
+      break;
+    default:
+      button = static_cast<int>(gdk_button);
+      break;
+  }
+  uint32_t modifiers =
+      keyboard::GdkModifiersToLaufey(gdk_event_get_modifier_state(event));
+  RuntimeLoader::GetInstance()->DispatchMouseClickEvent(
+      wid, state, button, x, y, modifiers, click_count);
+  return FALSE;
+}
+
+static uint32_t LaufeyControllerModifiers(GtkEventController* controller) {
+  return keyboard::GdkModifiersToLaufey(
+      gtk_event_controller_get_current_event_state(controller));
+}
+
+static void on_window_motion4(GtkEventControllerMotion* controller, double wx,
+                              double wy, gpointer) {
+  GtkEventController* c = GTK_EVENT_CONTROLLER(controller);
+  GtkWidget* window = gtk_event_controller_get_widget(c);
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return;
+  if (laufey_child_webview_linux::OwnsPointerEvent(
+          window, gtk_event_controller_get_current_event(c)))
+    return;
+  double x = 0, y = 0;
+  LaufeyToPagePoint(window, wx, wy, &x, &y);
+  RuntimeLoader::GetInstance()->DispatchMouseMoveEvent(
+      wid, x, y, LaufeyControllerModifiers(c));
+}
+
+static void on_window_enter4(GtkEventControllerMotion* controller, double wx,
+                             double wy, gpointer) {
+  GtkEventController* c = GTK_EVENT_CONTROLLER(controller);
+  GtkWidget* window = gtk_event_controller_get_widget(c);
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return;
+  double x = 0, y = 0;
+  LaufeyToPagePoint(window, wx, wy, &x, &y);
+  RuntimeLoader::GetInstance()->DispatchCursorEnterLeaveEvent(
+      wid, 1, x, y, LaufeyControllerModifiers(c));
+}
+
+static void on_window_leave4(GtkEventControllerMotion* controller, gpointer) {
+  GtkEventController* c = GTK_EVENT_CONTROLLER(controller);
+  GtkWidget* window = gtk_event_controller_get_widget(c);
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return;
+  // GTK 4's leave carries no position: where the pointer left from.
+  double x = 0, y = 0;
+  LaufeyEventPagePoint(window, gtk_event_controller_get_current_event(c), &x,
+                       &y);
+  RuntimeLoader::GetInstance()->DispatchCursorEnterLeaveEvent(
+      wid, 0, x, y, LaufeyControllerModifiers(c));
+}
+
+static gboolean on_window_scroll4(GtkEventControllerScroll* controller,
+                                  double dx, double dy, gpointer) {
+  GtkEventController* c = GTK_EVENT_CONTROLLER(controller);
+  GtkWidget* window = gtk_event_controller_get_widget(c);
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return FALSE;
+  GdkEvent* event = gtk_event_controller_get_current_event(c);
+  if (laufey_child_webview_linux::OwnsPointerEvent(window, event))
+    return FALSE;
+  // A wheel's clicks are lines; a touchpad's deltas are pixels.
+  int32_t delta_mode =
+      gtk_event_controller_scroll_get_unit(controller) == GDK_SCROLL_UNIT_WHEEL
+          ? LAUFEY_WHEEL_DELTA_LINE
+          : LAUFEY_WHEEL_DELTA_PIXEL;
+  double x = 0, y = 0;
+  LaufeyEventPagePoint(window, event, &x, &y);
+  RuntimeLoader::GetInstance()->DispatchWheelEvent(
+      wid, dx, dy, x, y, LaufeyControllerModifiers(c), delta_mode);
+  return FALSE;
+}
+
+// Both key signals. True (a press only) when a child web view took the key.
+static bool LaufeyWindowKey4(GtkEventControllerKey* controller, guint keyval,
+                             guint keycode, GdkModifierType state,
+                             bool pressed) {
+  GtkWidget* window =
+      gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return false;
+  // A key in a child web view is its page's (API 58), never the window's:
+  // its "forwardKeys" go to the app from here (before the menu's
+  // accelerators), everything else from the view's own handlers.
+  GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(window));
+  if (laufey_child_webview_linux::OwnsWidget(focus)) {
+    if (!pressed)
+      return false;
+    laufey_child_webview_linux::KeyPress press = {
+        keyval, keycode, static_cast<guint>(state),
+        gtk_event_controller_get_current_event_time(
+            GTK_EVENT_CONTROLLER(controller))};
+    return laufey_child_webview_linux::TakeKeyBeforeMenu(focus, &press);
+  }
+  std::string key = keyboard::GdkKeyvalToKey(keyval);
+  std::string code = keyboard::GdkKeycodeToCode(static_cast<guint16>(keycode));
+  RuntimeLoader::GetInstance()->DispatchKeyboardEvent(
+      wid, pressed ? LAUFEY_KEY_PRESSED : LAUFEY_KEY_RELEASED, key.c_str(),
+      code.c_str(), keyboard::GdkModifiersToLaufey(state), false);
+  return false;
+}
+
+static gboolean on_window_key_pressed4(GtkEventControllerKey* controller,
+                                       guint keyval, guint keycode,
+                                       GdkModifierType state, gpointer) {
+  return LaufeyWindowKey4(controller, keyval, keycode, state, true) ? TRUE
+                                                                    : FALSE;
+}
+
+static void on_window_key_released4(GtkEventControllerKey* controller,
+                                    guint keyval, guint keycode,
+                                    GdkModifierType state, gpointer) {
+  LaufeyWindowKey4(controller, keyval, keycode, state, false);
+}
+
+static void on_window_active4(GObject* window, GParamSpec*, gpointer) {
+  uint32_t wid = LaufeyIdForWidget(GTK_WIDGET(window));
+  if (wid == 0)
+    return;
+  RuntimeLoader::GetInstance()->DispatchFocusedEvent(
+      wid, gtk_window_is_active(GTK_WINDOW(window)) ? 1 : 0);
+}
+
+// The window's position as get_window_position reports it: the frame's on
+// X11, (0, 0) on Wayland (which tells a client nothing of where it is).
+static void LaufeyWindowPosition(GtkWidget* window, int* x, int* y) {
+  *x = 0;
+  *y = 0;
+  if (!laufey_common::X11GetFramePosition(window, x, y)) {
+    // Not on screen yet: where it was asked to go.
+    laufey_common::X11WantedPosition(window, x, y);
+  }
+}
+
+// GTK 3's "configure-event", in two halves: the content's size (the
+// content box's allocation) and, on X11, the frame's position.
+static void LaufeyNoteGeometry(GtkWidget* window, uint32_t wid) {
+  laufey_common::Bounds b;
+  LaufeyWindowPosition(window, &b.x, &b.y);
+  laufey_gtk::WindowContentSize(GTK_WINDOW(window), &b.width, &b.height);
+  laufey_common::NoteWindowGeometry(
+      wid, b, laufey_common::LastReportedWindowState(wid) == 0,
+      laufey_common::MonotonicMs());
+}
+
+static void LaufeyApplySizeHints(GtkWidget* window,
+                                 const laufey_common::SizeConstraints& c);
+
+static void on_window_content_size4(GtkWidget* window, int width, int height) {
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return;
+  // Each size once (GTK allocates again for other reasons).
+  GObject* object = G_OBJECT(window);
+  if (GPOINTER_TO_INT(g_object_get_data(object, "laufey-width")) == width &&
+      GPOINTER_TO_INT(g_object_get_data(object, "laufey-height")) == height)
+    return;
+  g_object_set_data(object, "laufey-width", GINT_TO_POINTER(width));
+  g_object_set_data(object, "laufey-height", GINT_TO_POINTER(height));
+  RuntimeLoader::GetInstance()->DispatchResizeEvent(wid, width, height);
+  LaufeyNoteGeometry(window, wid);
+  // A maximum size where the window system has none to give (Wayland; X11
+  // has the window manager hold it, X11SetMaxSize): a window dragged past it
+  // comes back to it.
+  laufey_common::SizeConstraints c = laufey_common::GetSizeConstraints(wid);
+  if (laufey_common::LastReportedWindowState(wid) == 0 &&
+      ((c.max_width > 0 && width > c.max_width) ||
+       (c.max_height > 0 && height > c.max_height))) {
+    int w = c.max_width > 0 ? std::min(width, c.max_width) : width;
+    int h = c.max_height > 0 ? std::min(height, c.max_height) : height;
+    g_idle_add_full(
+        G_PRIORITY_DEFAULT_IDLE,
+        [](gpointer data) -> gboolean {
+          auto* win = static_cast<GtkWidget*>(data);
+          gtk_window_set_default_size(
+              GTK_WINDOW(win),
+              GPOINTER_TO_INT(g_object_get_data(G_OBJECT(win), "laufey-max-w")),
+              GPOINTER_TO_INT(
+                  g_object_get_data(G_OBJECT(win), "laufey-max-h")));
+          return G_SOURCE_REMOVE;
+        },
+        g_object_ref(window), g_object_unref);
+    g_object_set_data(object, "laufey-max-w", GINT_TO_POINTER(w));
+    g_object_set_data(object, "laufey-max-h", GINT_TO_POINTER(h));
+  }
+}
+
+static void on_window_moved4(GtkWidget* window, int x, int y) {
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return;
+  RuntimeLoader::GetInstance()->DispatchMoveEvent(wid, x, y);
+  LaufeyNoteGeometry(window, wid);
+}
+
+// GDK toplevel state bits to LAUFEY_WINDOW_STATE_*.
+static uint32_t LaufeyStateFromGdk(GdkToplevelState s) {
+  uint32_t state = 0;
+  if (s & GDK_TOPLEVEL_STATE_FULLSCREEN)
+    state |= LAUFEY_WINDOW_STATE_FULLSCREEN;
+  else if (s & GDK_TOPLEVEL_STATE_MAXIMIZED)
+    state |= LAUFEY_WINDOW_STATE_MAXIMIZED;
+  if (s & GDK_TOPLEVEL_STATE_MINIMIZED)
+    state |= LAUFEY_WINDOW_STATE_MINIMIZED;
+  return state;
+}
+
+// The state of a window's toplevel surface; 0 for one that isn't realized.
+static GdkToplevelState LaufeyToplevelState(GtkWidget* window) {
+  GdkSurface* surface = laufey_gtk::SurfaceOf(window);
+  return surface && GDK_IS_TOPLEVEL(surface)
+             ? gdk_toplevel_get_state(GDK_TOPLEVEL(surface))
+             : static_cast<GdkToplevelState>(0);
+}
+
+static void LaufeyReapplySizeHints(GtkWidget* window);
+
+static void on_toplevel_state4(GdkToplevel* toplevel, GParamSpec*,
+                               gpointer data) {
+  GtkWidget* window = GTK_WIDGET(data);
+  uint32_t wid = LaufeyIdForWidget(window);
+  if (wid == 0)
+    return;
+  uint32_t state = LaufeyStateFromGdk(gdk_toplevel_get_state(toplevel));
+  if (state != 0 && laufey_common::LastReportedWindowState(wid) == 0)
+    laufey_common::NoteWindowLeftNormal(wid, laufey_common::MonotonicMs());
+  laufey_common::ReportWindowState(wid, state);
+}
+
+// The surface exists from realize to unrealize: its state is watched for
+// that long (the handler goes with the surface).
+static void on_window_realize_state4(GtkWidget* window, gpointer) {
+  GdkSurface* surface = laufey_gtk::SurfaceOf(window);
+  if (surface && GDK_IS_TOPLEVEL(surface)) {
+    g_signal_connect(surface, "notify::state", G_CALLBACK(on_toplevel_state4),
+                     window);
+  }
+}
+
+// Every controller and signal above, on a new window.
+static void LaufeyWatchWindow4(GtkWidget* window, GtkWidget* content_box) {
+  GtkEventController* keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(on_window_key_pressed4),
+                   nullptr);
+  g_signal_connect(keys, "key-released", G_CALLBACK(on_window_key_released4),
+                   nullptr);
+  gtk_widget_add_controller(window, keys);
+
+  GtkEventController* buttons = gtk_event_controller_legacy_new();
+  g_signal_connect(buttons, "event", G_CALLBACK(on_window_button_event4),
+                   nullptr);
+  gtk_widget_add_controller(window, buttons);
+
+  GtkEventController* motion = gtk_event_controller_motion_new();
+  g_signal_connect(motion, "motion", G_CALLBACK(on_window_motion4), nullptr);
+  g_signal_connect(motion, "enter", G_CALLBACK(on_window_enter4), nullptr);
+  g_signal_connect(motion, "leave", G_CALLBACK(on_window_leave4), nullptr);
+  gtk_widget_add_controller(window, motion);
+
+  GtkEventController* scroll =
+      gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+  g_signal_connect(scroll, "scroll", G_CALLBACK(on_window_scroll4), nullptr);
+  gtk_widget_add_controller(window, scroll);
+
+  g_signal_connect(window, "notify::is-active", G_CALLBACK(on_window_active4),
+                   nullptr);
+  g_signal_connect_after(window, "realize",
+                         G_CALLBACK(on_window_realize_state4), nullptr);
+  laufey_common::LinuxContentBoxOnSize(
+      content_box, [window](int width, int height) {
+        on_window_content_size4(window, width, height);
+      });
+  laufey_common::X11WatchToplevelMoves(
+      window, [window](int x, int y) { on_window_moved4(window, x, y); });
+}
+
+#else  // GTK 3
 
 static gboolean on_configure_event(GtkWidget* widget, GdkEventConfigure* event,
                                    gpointer user_data) {
@@ -554,6 +1148,8 @@ static gboolean on_window_state_event(GtkWidget* widget,
   return FALSE;
 }
 
+#endif  // LAUFEY_GTK4
+
 // Display ids: GDK has no stable monitor id, so hash what identifies the
 // panel (manufacturer, model) plus its index among identical ones.
 static int64_t LaufeyMonitorId(GdkDisplay* display, GdkMonitor* monitor) {
@@ -561,9 +1157,9 @@ static int64_t LaufeyMonitorId(GdkDisplay* display, GdkMonitor* monitor) {
   const char* model = gdk_monitor_get_model(monitor);
   std::string key = std::string(make ? make : "") + "/" + (model ? model : "");
   int same = 0;
-  int n = gdk_display_get_n_monitors(display);
+  int n = laufey_gtk::MonitorCount(display);
   for (int i = 0; i < n; ++i) {
-    GdkMonitor* other = gdk_display_get_monitor(display, i);
+    GdkMonitor* other = laufey_gtk::MonitorAt(display, i);
     if (other == monitor)
       break;
     const char* omake = gdk_monitor_get_manufacturer(other);
@@ -592,8 +1188,20 @@ static bool LaufeyIsWaylandDisplay(GdkDisplay* display) {
 // depends on the window's state (the shadow goes away when maximized or
 // tiled and comes back when floating) and is unknown before the window is
 // realized, so the hints are set again on realize and on every state change.
+//
+// GTK 4 has no geometry hints. The minimum is the content box's size
+// request, which GTK holds on every window system; the maximum is the
+// window manager's on X11 (X11SetMaxSize) and, where the window system has
+// none to give (Wayland), enforced after the fact (on_window_content_size4).
 static void LaufeyApplySizeHints(GtkWidget* window,
                                  const laufey_common::SizeConstraints& c) {
+#if LAUFEY_GTK4
+  if (GtkWidget* content = gtk_window_get_child(GTK_WINDOW(window))) {
+    gtk_widget_set_size_request(content, c.min_width > 0 ? c.min_width : -1,
+                                c.min_height > 0 ? c.min_height : -1);
+  }
+  laufey_common::X11SetMaxSize(window, c.max_width, c.max_height);
+#else
   int extra_w = 0, extra_h = 0;
   GdkWindow* gw = gtk_widget_get_window(window);
   if (gw && LaufeyIsWaylandDisplay(gdk_window_get_display(gw))) {
@@ -622,6 +1230,7 @@ static void LaufeyApplySizeHints(GtkWidget* window,
   gtk_window_set_geometry_hints(GTK_WINDOW(window), nullptr,
                                 mask ? &geometry : nullptr,
                                 static_cast<GdkWindowHints>(mask));
+#endif
 }
 
 // Sets the hints again for a window that has constraints (realize, and
@@ -640,6 +1249,7 @@ static void on_window_realize_size_hints(GtkWidget* widget, gpointer) {
   LaufeyReapplySizeHints(widget);
 }
 
+#if !LAUFEY_GTK4
 static gboolean on_window_state_size_hints(GtkWidget* widget,
                                            GdkEventWindowState*, gpointer) {
   // After GTK has restyled the decorations for the new state (the shadow
@@ -654,17 +1264,22 @@ static gboolean on_window_state_size_hints(GtkWidget* widget,
       g_object_ref(widget));
   return FALSE;
 }
+#endif
 
 static void on_display_monitors_changed() {
   laufey_common::NotifyDisplayChanged();
 }
 
 static void LaufeyWatchMonitor(GdkMonitor* monitor) {
+#if !LAUFEY_GTK4
+  // (GDK 4 has no work area property; its change is a geometry change of
+  // the X11 monitor.)
   g_signal_connect(monitor, "notify::workarea",
                    G_CALLBACK(+[](GObject*, GParamSpec*, gpointer) {
                      on_display_monitors_changed();
                    }),
                    nullptr);
+#endif
   g_signal_connect(monitor, "notify::scale-factor",
                    G_CALLBACK(+[](GObject*, GParamSpec*, gpointer) {
                      on_display_monitors_changed();
@@ -684,6 +1299,44 @@ static void LaufeyWatchMonitor(GdkMonitor* monitor) {
 // <dir>/WebKitGTK/data/cookies.sqlite. Otherwise it is the default context, as
 // before (data under the prgname in the XDG dirs, cookies not persisted). GTK
 // main thread only.
+#if LAUFEY_GTK4
+// WebKitGTK 6.0 split the context: custom schemes stay on the WebKitWebContext
+// (the default one), and the data (where it is kept, cookies, downloads) is a
+// WebKitNetworkSession, which every web view is created with.
+static WebKitWebContext* LaufeyWebContext() {
+  return webkit_web_context_get_default();
+}
+
+static WebKitNetworkSession* LaufeyNetworkSession() {
+  static WebKitNetworkSession* session = [] {
+    std::string root = laufey_common::AppDataSubdir("WebKitGTK");
+    if (root.empty()) {
+      return webkit_network_session_get_default();
+    }
+    std::string data_dir = laufey_common::JoinPath(root, "data");
+    std::string cache_dir = laufey_common::JoinPath(root, "cache");
+    if (!laufey_common::EnsureDirectory(data_dir) ||
+        !laufey_common::EnsureDirectory(cache_dir)) {
+      std::cerr << "laufey: could not create web data directory \"" << root
+                << "\"; web data will not be persisted per app" << std::endl;
+      return webkit_network_session_get_default();
+    }
+    WebKitNetworkSession* owned =
+        webkit_network_session_new(data_dir.c_str(), cache_dir.c_str());
+    std::string cookies = laufey_common::JoinPath(data_dir, "cookies.sqlite");
+    webkit_cookie_manager_set_persistent_storage(
+        webkit_network_session_get_cookie_manager(owned), cookies.c_str(),
+        WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    return owned;  // owned for the life of the process
+  }();
+  return session;
+}
+
+static WebKitWebsiteDataManager* LaufeyWebsiteDataManager() {
+  return webkit_network_session_get_website_data_manager(
+      LaufeyNetworkSession());
+}
+#else
 static WebKitWebContext* LaufeyWebContext() {
   static WebKitWebContext* ctx = [] {
     std::string root = laufey_common::AppDataSubdir("WebKitGTK");
@@ -712,6 +1365,11 @@ static WebKitWebContext* LaufeyWebContext() {
   }();
   return ctx;
 }
+
+static WebKitWebsiteDataManager* LaufeyWebsiteDataManager() {
+  return webkit_web_context_get_website_data_manager(LaufeyWebContext());
+}
+#endif
 
 // A streamed fetch() body must reach the page as it arrives. WebKitGTK reads
 // a custom-scheme response in 8 KiB pieces (WebKitURISchemeRequest.cpp,
@@ -1247,6 +1905,7 @@ static WebKitWebView* on_create(WebKitWebView* /*webview*/,
   return nullptr;
 }
 
+#if !LAUFEY_GTK4  // GTK 4: LaufeyWindowKey4
 static gboolean on_key_event(GtkWidget* widget, GdkEventKey* event,
                              gpointer user_data) {
   uint32_t wid = LaufeyIdForWidget(widget);
@@ -1277,6 +1936,7 @@ static gboolean on_key_event(GtkWidget* widget, GdkEventKey* event,
 
   return FALSE;
 }
+#endif
 
 // ============================================================================
 // WebKitGTK Backend
@@ -1625,10 +2285,19 @@ class WebKitGTKBackend : public LaufeyBackend {
     return laufey_common::TestNotificationRespond(tag, action_id);
   }
   uint32_t MenuCapabilities() override {
+#if LAUFEY_GTK4
+    // GTK 4's menus are GMenuModels, which carry no tooltip and no
+    // destructive style, and GTK 4 draws no icon beside a label
+    // (menu_gtk4_linux.cc).
+    return LAUFEY_MENU_CAP_APP_MENU | LAUFEY_MENU_CAP_ACCELERATORS |
+           LAUFEY_MENU_CAP_CONTEXT_MENU | LAUFEY_MENU_CAP_CONTEXT_CLOSED |
+           LAUFEY_MENU_CAP_SNAPSHOT;
+#else
     return LAUFEY_MENU_CAP_APP_MENU | LAUFEY_MENU_CAP_ACCELERATORS |
            LAUFEY_MENU_CAP_CONTEXT_MENU | LAUFEY_MENU_CAP_CONTEXT_CLOSED |
            LAUFEY_MENU_CAP_ICONS | LAUFEY_MENU_CAP_TOOLTIPS |
            LAUFEY_MENU_CAP_DESTRUCTIVE | LAUFEY_MENU_CAP_SNAPSHOT;
+#endif
   }
   // menu_snapshot (API 59): the window's GtkMenuBar as it is now.
   std::string MenuSnapshot(int32_t kind, uint32_t id) override;
@@ -1839,13 +2508,22 @@ static std::string NewBridgeToken() {
   return token;
 }
 
+// WebKitGTK 6.0 hands the handler the message's JSCValue itself; 4.1 a
+// WebKitJavascriptResult holding it.
+#if LAUFEY_GTK4
+static void on_script_message(WebKitUserContentManager* manager,
+                              JSCValue* value, gpointer user_data) {
+#else
 static void on_script_message(WebKitUserContentManager* manager,
                               WebKitJavascriptResult* js_result,
                               gpointer user_data) {
+#endif
   auto it = g_content_manager_to_laufey_id.find(manager);
   uint32_t wid = (it != g_content_manager_to_laufey_id.end()) ? it->second : 0;
 
+#if !LAUFEY_GTK4
   JSCValue* value = webkit_javascript_result_get_js_value(js_result);
+#endif
   if (jsc_value_is_string(value)) {
     gchar* str = jsc_value_to_string(value);
     if (g_gtk_backend) {
@@ -1864,6 +2542,16 @@ static void on_script_message(WebKitUserContentManager* manager,
 // handler from taking windows_mutex_, which CloseWindow holds while it
 // destroys. A window the user closed still has its id: its state goes here,
 // or every later call naming it would reach the destroyed widgets.
+static void LaufeyUnregisterScriptHandler(WebKitUserContentManager* manager) {
+#if LAUFEY_GTK4
+  webkit_user_content_manager_unregister_script_message_handler(
+      manager, "laufey", nullptr);
+#else
+  webkit_user_content_manager_unregister_script_message_handler(manager,
+                                                                "laufey");
+#endif
+}
+
 static void on_window_destroy(GtkWidget* widget, gpointer user_data) {
   // A passkey request anchored to this window ends with it (`cancelled`).
   laufey_common::PasskeyWindowClosing(widget);
@@ -1888,7 +2576,7 @@ static void on_window_destroy(GtkWidget* widget, gpointer user_data) {
     std::lock_guard<std::mutex> lock(g_widget_mutex);
     if (g_widget_to_laufey_id.empty() &&
         laufey_common::ShouldEndLoopAfterLastWindow()) {
-      gtk_main_quit();
+      LaufeyMainQuit();
     }
   }
 }
@@ -1899,8 +2587,13 @@ static void on_window_destroy(GtkWidget* widget, gpointer user_data) {
 // handler always defers (returns TRUE here); no handler falls through to
 // the unchanged default flow (proceeds to destroy, which fires
 // on_window_destroy above).
+// GTK 3's "delete-event" / GTK 4's "close-request": TRUE keeps the window.
+#if LAUFEY_GTK4
+static gboolean on_window_delete_event(GtkWidget* widget, gpointer user_data) {
+#else
 static gboolean on_window_delete_event(GtkWidget* widget, GdkEvent* event,
                                        gpointer user_data) {
+#endif
   uint32_t wid = LaufeyIdForWidget(widget);
   if (wid == 0) {
     return FALSE;
@@ -2073,7 +2766,9 @@ static bool SaveSchemeResponseIfDownload(uint32_t wid,
 }
 #endif
 
-static void on_download_started(WebKitWebContext* /*context*/,
+// "download-started" of the WebKitWebContext (4.1) or the
+// WebKitNetworkSession (6.0).
+static void on_download_started(gpointer /*context_or_session*/,
                                 WebKitDownload* download,
                                 gpointer /*user_data*/) {
   // A download link to the app's own scheme: WebKit's download of it never
@@ -2114,8 +2809,7 @@ WebKitGTKBackend::WebKitGTKBackend() {
 WebKitGTKBackend::~WebKitGTKBackend() {
   std::lock_guard<std::mutex> lock(windows_mutex_);
   for (auto& [wid, state] : windows_) {
-    webkit_user_content_manager_unregister_script_message_handler(
-        state.content_manager, "laufey");
+    LaufeyUnregisterScriptHandler(state.content_manager);
     g_content_manager_to_laufey_id.erase(state.content_manager);
     UnregisterWidget(state.window);
   }
@@ -2128,8 +2822,7 @@ void WebKitGTKBackend::ForgetDestroyedWindow(uint32_t window_id) {
   auto* state = GetWindow(window_id);
   if (!state)
     return;
-  webkit_user_content_manager_unregister_script_message_handler(
-      state->content_manager, "laufey");
+  LaufeyUnregisterScriptHandler(state->content_manager);
   g_content_manager_to_laufey_id.erase(state->content_manager);
   windows_.erase(window_id);
   laufey_common::LinuxForgetOverlayWindow(window_id);
@@ -2146,15 +2839,16 @@ static gboolean on_script_dialog(WebKitWebView* webview,
   WebKitScriptDialogType type = webkit_script_dialog_get_dialog_type(dialog);
   const gchar* message = webkit_script_dialog_get_message(dialog);
 
-  GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(webview));
-  GtkWindow* parent = GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
+  GtkWidget* toplevel = laufey_gtk::ToplevelOf(GTK_WIDGET(webview));
+  GtkWindow* parent =
+      toplevel && GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
 
   if (type == WEBKIT_SCRIPT_DIALOG_ALERT) {
     GtkWidget* dlg =
         gtk_message_dialog_new(parent, GTK_DIALOG_MODAL, GTK_MESSAGE_INFO,
                                GTK_BUTTONS_OK, "%s", message);
     laufey_common::RunGtkDialog(dlg);
-    gtk_widget_destroy(dlg);
+    laufey_gtk::DestroyWindow(dlg);
     webkit_script_dialog_confirm_set_confirmed(dialog, TRUE);
     return TRUE;
   }
@@ -2164,7 +2858,7 @@ static gboolean on_script_dialog(WebKitWebView* webview,
         gtk_message_dialog_new(parent, GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
                                GTK_BUTTONS_OK_CANCEL, "%s", message);
     gint result = laufey_common::RunGtkDialog(dlg);
-    gtk_widget_destroy(dlg);
+    laufey_gtk::DestroyWindow(dlg);
     webkit_script_dialog_confirm_set_confirmed(dialog,
                                                result == GTK_RESPONSE_OK);
     return TRUE;
@@ -2179,18 +2873,18 @@ static gboolean on_script_dialog(WebKitWebView* webview,
     const gchar* default_text =
         webkit_script_dialog_prompt_get_default_text(dialog);
     if (default_text) {
-      gtk_entry_set_text(GTK_ENTRY(entry), default_text);
+      laufey_gtk::SetEntryText(entry, default_text);
     }
-    gtk_container_add(GTK_CONTAINER(content), entry);
-    gtk_widget_show(entry);
+    laufey_gtk::BoxAdd(content, entry);
+    gtk_widget_set_visible(entry, TRUE);
     gint result = laufey_common::RunGtkDialog(dlg);
     if (result == GTK_RESPONSE_OK) {
-      webkit_script_dialog_prompt_set_text(
-          dialog, gtk_entry_get_text(GTK_ENTRY(entry)));
+      webkit_script_dialog_prompt_set_text(dialog,
+                                           laufey_gtk::EntryText(entry));
     }
     webkit_script_dialog_confirm_set_confirmed(dialog,
                                                result == GTK_RESPONSE_OK);
-    gtk_widget_destroy(dlg);
+    laufey_gtk::DestroyWindow(dlg);
     return TRUE;
   }
 
@@ -2314,15 +3008,23 @@ static bool LaufeyBlurAvailable(GdkDisplay* display) {
 // that has no surface yet (unrealized, or unmapped on Wayland) counts as
 // done: "map" applies the blur it wants.
 static bool LaufeyApplyBlur(GtkWidget* window, bool on) {
-  GdkWindow* gw = gtk_widget_get_window(window);
+  LaufeyGdkSurface* gw = laufey_gtk::SurfaceOf(window);
   if (!gw)
     return true;
+#if LAUFEY_GTK4
+  GdkDisplay* display = gdk_surface_get_display(gw);
+#else
   GdkDisplay* display = gdk_window_get_display(gw);
+#endif
 #ifdef GDK_WINDOWING_WAYLAND
   if (GDK_IS_WAYLAND_DISPLAY(display)) {
     auto* proxy = static_cast<wl_proxy*>(
         g_object_get_data(G_OBJECT(window), kBlurProxyKey));
+#if LAUFEY_GTK4
+    wl_surface* surface = gdk_wayland_surface_get_wl_surface(gw);
+#else
     wl_surface* surface = gdk_wayland_window_get_wl_surface(gw);
+#endif
     bool ok = true;
     if (surface) {
       ok = laufey_common::KwinBlurWaylandSet(
@@ -2337,7 +3039,11 @@ static bool LaufeyApplyBlur(GtkWidget* window, bool on) {
 #ifdef GDK_WINDOWING_X11
   if (LaufeyIsX11Display(display)) {
     return laufey_common::KwinBlurX11Set(
+#if LAUFEY_GTK4
+        static_cast<uint32_t>(laufey_common::X11ToplevelXid(window)), on);
+#else
         static_cast<uint32_t>(gdk_x11_window_get_xid(gw)), on);
+#endif
   }
 #endif
   (void)display;
@@ -2363,10 +3069,39 @@ static void on_window_unmap_blur(GtkWidget* window, gpointer) {
 
 // The window paints its own background again (unless it was created
 // transparent), and so does the web view.
+// Whether the window paints no background of its own, so what the page
+// leaves transparent shows the desktop. GTK 3: app-paintable. GTK 4 has no
+// such switch (and every window has an alpha channel): a style class whose
+// rule takes the theme's window background away.
+static void LaufeySetWindowClear(GtkWidget* window, bool clear) {
+#if LAUFEY_GTK4
+  static bool installed = false;
+  if (!installed) {
+    installed = true;
+    GtkCssProvider* provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(
+        provider,
+        "window.laufey-clear { background-color: transparent;"
+        " background-image: none; }",
+        -1);
+    gtk_style_context_add_provider_for_display(
+        gtk_widget_get_display(window), GTK_STYLE_PROVIDER(provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+  }
+  if (clear)
+    gtk_widget_add_css_class(window, "laufey-clear");
+  else
+    gtk_widget_remove_css_class(window, "laufey-clear");
+#else
+  gtk_widget_set_app_paintable(window, clear ? TRUE : FALSE);
+#endif
+}
+
 static void LaufeyRestoreOpaque(GtkWidget* window, WebKitWebView* webview) {
   if (g_object_get_data(G_OBJECT(window), kTransparentKey))
     return;
-  gtk_widget_set_app_paintable(window, FALSE);
+  LaufeySetWindowClear(window, false);
   GdkRGBA white = {1.0, 1.0, 1.0, 1.0};
   webkit_web_view_set_background_color(webview, &white);
 }
@@ -2407,7 +3142,11 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
       parent_window = parent->window;
     }
 
+#if LAUFEY_GTK4
+    GtkWidget* window = gtk_window_new();
+#else
     GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+#endif
     if (parent_window) {
       // Attach above parent (X11 WM_TRANSIENT_FOR / Wayland xdg_toplevel
       // set_parent) and close cleanly when the parent is destroyed.
@@ -2429,12 +3168,15 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     if (transparent) {
       // Give the toplevel an RGBA visual (must be set before realization) so
       // the compositor blends the window's alpha. Requires a compositing WM.
+      // (GTK 4 gives every toplevel one.)
+#if !LAUFEY_GTK4
       GdkScreen* screen = gtk_widget_get_screen(window);
       GdkVisual* rgba = gdk_screen_get_rgba_visual(screen);
       if (rgba) {
         gtk_widget_set_visual(window, rgba);
       }
-      gtk_widget_set_app_paintable(window, TRUE);
+#endif
+      LaufeySetWindowClear(window, true);
       g_object_set_data(G_OBJECT(window), kTransparentKey, GINT_TO_POINTER(1));
     }
     // A blur set while the window is unmapped is applied when it maps; GTK
@@ -2446,14 +3188,41 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     if (flags & LAUFEY_WINDOW_FLAG_NO_ACTIVATE) {
       // Treat as a utility/panel window: out of taskbar & pager, and don't
       // grab focus when shown (the GTK equivalent of a non-activating panel).
+#if LAUFEY_GTK4
+      // GTK 4 has no window type or focus-on-map hints: on X11 the same is
+      // asked of the window manager once the window has its X window
+      // (nothing on Wayland, where GTK 3's hints did nothing either).
+      g_signal_connect_after(window, "realize",
+                             G_CALLBACK(+[](GtkWidget* w, gpointer) {
+                               laufey_common::X11SetUtilityWindow(w);
+                             }),
+                             nullptr);
+      laufey_common::X11SetSkipTaskbar(window, true);
+#else
       gtk_window_set_type_hint(GTK_WINDOW(window),
                                GDK_WINDOW_TYPE_HINT_UTILITY);
       gtk_window_set_skip_taskbar_hint(GTK_WINDOW(window), TRUE);
       gtk_window_set_skip_pager_hint(GTK_WINDOW(window), TRUE);
       gtk_window_set_focus_on_map(GTK_WINDOW(window), FALSE);
+#endif
     }
     gtk_window_set_default_size(GTK_WINDOW(window), width, height);
     g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), nullptr);
+#if LAUFEY_GTK4
+    // The input and geometry handlers are connected once the content box
+    // exists (LaufeyWatchWindow4, below).
+    g_signal_connect(window, "close-request",
+                     G_CALLBACK(on_window_delete_event), nullptr);
+    g_signal_connect_after(window, "realize",
+                           G_CALLBACK(on_window_realize_size_hints), nullptr);
+    // LAUFEY_APP_ICON, on X11 (main_linux.cc). After GTK maps the window
+    // too: it sets the icon of its own (none) as it realizes one.
+    g_signal_connect_after(window, "map",
+                           G_CALLBACK(+[](GtkWidget* w, gpointer) {
+                             laufey_common::X11ApplyDefaultIcon(w);
+                           }),
+                           nullptr);
+#else
     g_signal_connect(window, "delete-event", G_CALLBACK(on_window_delete_event),
                      nullptr);
     g_signal_connect(window, "key-press-event", G_CALLBACK(on_key_event),
@@ -2490,6 +3259,7 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
                      G_CALLBACK(on_window_state_size_hints), nullptr);
     g_signal_connect(window, "configure-event", G_CALLBACK(on_configure_event),
                      nullptr);
+#endif
 
     RegisterWidget(window, window_id);
 
@@ -2497,13 +3267,25 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
         webkit_user_content_manager_new();
     g_signal_connect(content_manager, "script-message-received::laufey",
                      G_CALLBACK(on_script_message), nullptr);
+#if LAUFEY_GTK4
+    webkit_user_content_manager_register_script_message_handler(
+        content_manager, "laufey", nullptr);
+#else
     webkit_user_content_manager_register_script_message_handler(content_manager,
                                                                 "laufey");
+#endif
     g_content_manager_to_laufey_id[content_manager] = window_id;
 
+#if LAUFEY_GTK4
+    WebKitWebView* webview = WEBKIT_WEB_VIEW(
+        g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", LaufeyWebContext(),
+                     "network-session", LaufeyNetworkSession(),
+                     "user-content-manager", content_manager, nullptr));
+#else
     WebKitWebView* webview = WEBKIT_WEB_VIEW(
         g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", LaufeyWebContext(),
                      "user-content-manager", content_manager, nullptr));
+#endif
     any_web_view_created_.store(true);
     // WebAuthn for the window's top frame (webauthn_bridge_linux.h).
     laufey_webauthn_gtk::Attach(webview, content_manager, window_id, 0);
@@ -2523,6 +3305,9 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     g_signal_connect(webview, "permission-request",
                      G_CALLBACK(on_permission_request),
                      GUINT_TO_POINTER(window_id));
+#if LAUFEY_GTK4
+    WatchFileDrags4(GTK_WIDGET(webview), window_id);
+#else
     g_signal_connect(webview, "drag-motion", G_CALLBACK(on_file_drag_motion),
                      GUINT_TO_POINTER(window_id));
     g_signal_connect(webview, "drag-data-received",
@@ -2532,6 +3317,7 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
                      GUINT_TO_POINTER(window_id));
     g_signal_connect(webview, "drag-drop", G_CALLBACK(on_file_drag_drop),
                      GUINT_TO_POINTER(window_id));
+#endif
 
     // Downloads get the platform save dialog (see on_download_started). The
     // bridge is installed once per WebKit context; every window shares the
@@ -2539,8 +3325,14 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     // and one dialog per download — per window.
     static std::once_flag download_bridge_once;
     std::call_once(download_bridge_once, [webview] {
+#if LAUFEY_GTK4
+      (void)webview;
+      g_signal_connect(LaufeyNetworkSession(), "download-started",
+                       G_CALLBACK(on_download_started), nullptr);
+#else
       g_signal_connect(webkit_web_view_get_context(webview), "download-started",
                        G_CALLBACK(on_download_started), nullptr);
+#endif
     });
 
     WebKitSettings* wk_settings = webkit_web_view_get_settings(webview);
@@ -2605,12 +3397,18 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     // view's natural height) never grows a non-resizable window.
     GtkWidget* vbox =
         static_cast<GtkWidget*>(laufey_common::LinuxNewContentBox());
-    gtk_container_add(GTK_CONTAINER(window), vbox);
+    laufey_gtk::SetWindowChild(window, vbox);
     // The page is the overlay's main child (its size request is the page's);
     // child web views (API 58) are overlay children above it.
     GtkWidget* overlay = gtk_overlay_new();
+#if LAUFEY_GTK4
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(webview));
+    g_object_set_data(G_OBJECT(window), kPageViewKey, webview);
+    LaufeyWatchWindow4(window, vbox);
+#else
     gtk_container_add(GTK_CONTAINER(overlay), GTK_WIDGET(webview));
-    gtk_box_pack_start(GTK_BOX(vbox), overlay, TRUE, TRUE, 0);
+#endif
+    laufey_gtk::BoxAppend(vbox, overlay, true);
 
     LinuxWindowState state;
     state.window_id = window_id;
@@ -2632,7 +3430,7 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     // shown. The load state machine still advances while unmapped, so the
     // page-load event fires regardless.
     if (!(flags & LAUFEY_WINDOW_FLAG_HIDDEN)) {
-      gtk_widget_show_all(window);
+      laufey_gtk::ShowAll(window);
     }
     created = true;
   });
@@ -2646,12 +3444,11 @@ void WebKitGTKBackend::CloseWindow(uint32_t window_id) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
-      webkit_user_content_manager_unregister_script_message_handler(
-          state->content_manager, "laufey");
+      LaufeyUnregisterScriptHandler(state->content_manager);
       g_content_manager_to_laufey_id.erase(state->content_manager);
       UnregisterWidget(state->window);
       laufey_common::ForgetWindow(window_id);
-      gtk_widget_destroy(state->window);
+      laufey_gtk::DestroyWindow(state->window);
       windows_.erase(window_id);
     }
   });
@@ -3082,8 +3879,14 @@ static void on_execute_js_finished(GObject* source, GAsyncResult* result,
   auto* cb_data = static_cast<ExecuteJsCallbackData*>(user_data);
 
   GError* error = nullptr;
+#if LAUFEY_GTK4
+  // 6.0: the value itself (a reference), no result object around it.
+  JSCValue* js_result = webkit_web_view_evaluate_javascript_finish(
+      WEBKIT_WEB_VIEW(source), result, &error);
+#else
   WebKitJavascriptResult* js_result = webkit_web_view_run_javascript_finish(
       WEBKIT_WEB_VIEW(source), result, &error);
+#endif
 
   if (error) {
     auto errVal = laufey::Value::String(error->message);
@@ -3091,7 +3894,11 @@ static void on_execute_js_finished(GObject* source, GAsyncResult* result,
     cb_data->callback(nullptr, &errLaufey, cb_data->user_data);
     g_error_free(error);
   } else if (js_result) {
+#if LAUFEY_GTK4
+    JSCValue* value = js_result;
+#else
     JSCValue* value = webkit_javascript_result_get_js_value(js_result);
+#endif
     if (jsc_value_is_null(value) || jsc_value_is_undefined(value)) {
       cb_data->callback(nullptr, nullptr, cb_data->user_data);
     } else if (jsc_value_is_boolean(value)) {
@@ -3129,7 +3936,11 @@ static void on_execute_js_finished(GObject* source, GAsyncResult* result,
         cb_data->callback(nullptr, nullptr, cb_data->user_data);
       }
     }
+#if LAUFEY_GTK4
+    g_object_unref(js_result);
+#else
     webkit_javascript_result_unref(js_result);
+#endif
   } else {
     cb_data->callback(nullptr, nullptr, cb_data->user_data);
   }
@@ -3149,12 +3960,11 @@ void WebKitGTKBackend::ExecuteJs(uint32_t window_id, const std::string& script,
       return;
     }
     if (!callback) {
-      webkit_web_view_run_javascript(state->webview, script.c_str(), nullptr,
-                                     nullptr, nullptr);
+      LaufeyRunJs(state->webview, script.c_str(), nullptr, nullptr);
     } else {
       auto* cb_data = new ExecuteJsCallbackData{callback, callback_data};
-      webkit_web_view_run_javascript(state->webview, script.c_str(), nullptr,
-                                     on_execute_js_finished, cb_data);
+      LaufeyRunJs(state->webview, script.c_str(), on_execute_js_finished,
+                  cb_data);
     }
   });
 }
@@ -3171,7 +3981,7 @@ void WebKitGTKBackend::Quit() {
   laufey_common::CancelGtkDialogsForQuit();
   g_idle_add(
       [](gpointer) -> gboolean {
-        gtk_main_quit();
+        LaufeyMainQuit();
         return G_SOURCE_REMOVE;
       },
       nullptr);
@@ -3209,7 +4019,7 @@ void WebKitGTKBackend::GetWindowSize(uint32_t window_id, int* width,
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
-      gtk_window_get_size(GTK_WINDOW(state->window), &w, &h);
+      laufey_gtk::WindowContentSize(GTK_WINDOW(state->window), &w, &h);
     }
   });
   if (width)
@@ -3225,6 +4035,19 @@ void WebKitGTKBackend::GetWindowOuterSize(uint32_t window_id, int* width,
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
+#if LAUFEY_GTK4
+      // X11: the window manager's frame. Elsewhere the surface (with GTK's
+      // own title bar and shadow, as GTK 3's frame extents had them).
+      GdkSurface* gw = laufey_gtk::SurfaceOf(state->window);
+      if (laufey_common::X11GetFrameRect(state->window, nullptr, nullptr, &w,
+                                         &h)) {
+      } else if (gw) {
+        w = gdk_surface_get_width(gw);
+        h = gdk_surface_get_height(gw);
+      } else {
+        laufey_gtk::WindowContentSize(GTK_WINDOW(state->window), &w, &h);
+      }
+#else
       GdkWindow* gw = gtk_widget_get_window(GTK_WIDGET(state->window));
       if (gw) {
         GdkRectangle ext = {0, 0, 0, 0};
@@ -3234,6 +4057,7 @@ void WebKitGTKBackend::GetWindowOuterSize(uint32_t window_id, int* width,
       } else {
         gtk_window_get_size(GTK_WINDOW(state->window), &w, &h);
       }
+#endif
     }
   });
   if (width)
@@ -3247,7 +4071,11 @@ void WebKitGTKBackend::SetWindowPosition(uint32_t window_id, int x, int y) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state && !laufey_common::LayerShellMove(state->window, x, y)) {
+#if LAUFEY_GTK4
+      laufey_common::X11MoveToplevel(state->window, x, y);
+#else
       gtk_window_move(GTK_WINDOW(state->window), x, y);
+#endif
     }
   });
 }
@@ -3259,9 +4087,22 @@ void WebKitGTKBackend::GetWindowInnerPosition(uint32_t window_id, int* x,
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state && state->webview) {
+#if LAUFEY_GTK4
+      // The X window's corner on the screen, plus where the web view is in
+      // it (below a menu bar).
+      if (laufey_common::X11GetClientPosition(state->window, &wx, &wy)) {
+        double nx = 0, ny = 0, vx = 0, vy = 0;
+        gtk_native_get_surface_transform(GTK_NATIVE(state->window), &nx, &ny);
+        gtk_widget_translate_coordinates(GTK_WIDGET(state->webview),
+                                         state->window, 0, 0, &vx, &vy);
+        wx += static_cast<int>(nx + vx);
+        wy += static_cast<int>(ny + vy);
+      }
+#else
       GdkWindow* gw = gtk_widget_get_window(GTK_WIDGET(state->webview));
       if (gw)
         gdk_window_get_origin(gw, &wx, &wy);
+#endif
     }
   });
   if (x)
@@ -3276,7 +4117,11 @@ void WebKitGTKBackend::GetWindowPosition(uint32_t window_id, int* x, int* y) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state && !laufey_common::LayerShellPosition(state->window, &wx, &wy)) {
+#if LAUFEY_GTK4
+      LaufeyWindowPosition(state->window, &wx, &wy);
+#else
       gtk_window_get_position(GTK_WINDOW(state->window), &wx, &wy);
+#endif
     }
   });
   if (x)
@@ -3300,6 +4145,29 @@ void WebKitGTKBackend::GetWindowPosition(uint32_t window_id, int* x, int* y) {
 // request is refused there (never faked by switching it to client-side
 // decorations, which would change its frame, buttons and shadow).
 
+#if LAUFEY_GTK4
+// The header bar GTK draws as `window`'s title bar, or NULL when the window
+// manager draws it (or the window is undecorated). GTK 4 adds it as a child
+// of the window (style class "titlebar") when a client-decorated window is
+// realized. GTK thread; `window` must be realized.
+static GtkHeaderBar* LaufeyClientTitlebar(GtkWidget* window) {
+  if (!gtk_window_get_decorated(GTK_WINDOW(window)))
+    return nullptr;
+  if (!gtk_widget_has_css_class(window, "csd") &&
+      !gtk_widget_has_css_class(window, "solid-csd"))
+    return nullptr;
+  for (GtkWidget* child = gtk_widget_get_first_child(window); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    if (GTK_IS_HEADER_BAR(child) && gtk_widget_has_css_class(child, "titlebar"))
+      return GTK_HEADER_BAR(child);
+  }
+  return nullptr;
+}
+
+static void LaufeySetTitlebarTitleWidget(GtkHeaderBar* bar, GtkWidget* title) {
+  gtk_header_bar_set_title_widget(bar, title);
+}
+#else
 static void LaufeyFindTitlebar(GtkWidget* widget, gpointer data) {
   GtkWidget** found = static_cast<GtkWidget**>(data);
   if (*found || !GTK_IS_HEADER_BAR(widget))
@@ -3325,6 +4193,11 @@ static GtkHeaderBar* LaufeyClientTitlebar(GtkWidget* window) {
   return found ? GTK_HEADER_BAR(found) : nullptr;
 }
 
+static void LaufeySetTitlebarTitleWidget(GtkHeaderBar* bar, GtkWidget* title) {
+  gtk_header_bar_set_custom_title(bar, title);
+}
+#endif
+
 // Whether an ordinary window of this process gets a title bar GTK draws:
 // probed once on a window that is realized but never mapped (nothing is
 // shown). The decoration mode is the display's and does not change while the
@@ -3332,10 +4205,14 @@ static GtkHeaderBar* LaufeyClientTitlebar(GtkWidget* window) {
 static bool LaufeyClientTitlebarsProbe() {
   static int probed = -1;
   if (probed < 0) {
+#if LAUFEY_GTK4
+    GtkWidget* probe = gtk_window_new();
+#else
     GtkWidget* probe = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+#endif
     gtk_widget_realize(probe);
     probed = LaufeyClientTitlebar(probe) != nullptr ? 1 : 0;
-    gtk_widget_destroy(probe);
+    laufey_gtk::DestroyWindow(probe);
   }
   return probed == 1;
 }
@@ -3368,15 +4245,15 @@ bool WebKitGTKBackend::SetWindowTitleVisibility(uint32_t window_id,
       // The bar shows the window's title again; nothing to undo under the
       // window manager's decorations.
       if (bar)
-        gtk_header_bar_set_custom_title(bar, nullptr);
+        LaufeySetTitlebarTitleWidget(bar, nullptr);
       ok = true;
       return;
     }
     if (!laufey_common::LinuxShouldTryHideTitle(bar != nullptr, frameless))
       return;
     GtkWidget* blank = gtk_label_new(nullptr);
-    gtk_widget_show(blank);
-    gtk_header_bar_set_custom_title(bar, blank);
+    gtk_widget_set_visible(blank, TRUE);
+    LaufeySetTitlebarTitleWidget(bar, blank);
     ok = true;
   });
   return ok;
@@ -3490,14 +4367,19 @@ bool WebKitGTKBackend::SetWindowBackdrop(uint32_t window_id, int backdrop,
     GdkDisplay* display = gtk_widget_get_display(window);
     if (!LaufeyBlurAvailable(display))
       return;
-#ifdef GDK_WINDOWING_X11
+#if LAUFEY_GTK4
+    // X11 blends a window's alpha only with an RGBA visual, which GTK 4
+    // gives every toplevel where the display has one.
+    if (LaufeyIsX11Display(display) && !gdk_display_is_rgba(display))
+      return;
+#elif defined(GDK_WINDOWING_X11)
     // X11 blends a window's alpha only with an RGBA visual.
     if (LaufeyIsX11Display(display) &&
         gtk_widget_get_visual(window) !=
             gdk_screen_get_rgba_visual(gtk_widget_get_screen(window)))
       return;
 #endif
-    gtk_widget_set_app_paintable(window, TRUE);
+    LaufeySetWindowClear(window, true);
     GdkRGBA clear = {0.0, 0.0, 0.0, 0.0};
     webkit_web_view_set_background_color(state->webview, &clear);
     if (!LaufeyApplyBlur(window, true)) {
@@ -3593,10 +4475,18 @@ void WebKitGTKBackend::SetWindowState(uint32_t window_id, int action) {
         gtk_window_unmaximize(window);
         break;
       case LAUFEY_WINDOW_ACTION_MINIMIZE:
+#if LAUFEY_GTK4
+        gtk_window_minimize(window);
+#else
         gtk_window_iconify(window);
+#endif
         break;
       case LAUFEY_WINDOW_ACTION_RESTORE:
+#if LAUFEY_GTK4
+        gtk_window_unminimize(window);
+#else
         gtk_window_deiconify(window);
+#endif
         break;
       case LAUFEY_WINDOW_ACTION_ENTER_FULLSCREEN:
         gtk_window_fullscreen(window);
@@ -3617,9 +4507,13 @@ uint32_t WebKitGTKBackend::GetWindowState(uint32_t window_id) {
     auto* state = GetWindow(window_id);
     if (!state)
       return;
+#if LAUFEY_GTK4
+    result = LaufeyStateFromGdk(LaufeyToplevelState(state->window));
+#else
     GdkWindow* gw = gtk_widget_get_window(state->window);
     if (gw)
       result = LaufeyStateFromGdk(gdk_window_get_state(gw));
+#endif
   });
   return result;
 }
@@ -3636,7 +4530,7 @@ void WebKitGTKBackend::SetWindowSizeConstraints(uint32_t window_id,
       return;
     LaufeyApplySizeHints(state->window, c);
     int w = 0, h = 0;
-    gtk_window_get_size(GTK_WINDOW(state->window), &w, &h);
+    laufey_gtk::WindowContentSize(GTK_WINDOW(state->window), &w, &h);
     if (laufey_common::ClampSize(c, &w, &h))
       laufey_common::LinuxResizeWindow(state->window, w, h);
   });
@@ -3664,17 +4558,24 @@ size_t WebKitGTKBackend::GetScreens(laufey_screen_t* out, size_t capacity) {
     GdkDisplay* display = gdk_display_get_default();
     if (!display)
       return;
-    int n = gdk_display_get_n_monitors(display);
+    int n = laufey_gtk::MonitorCount(display);
     bool any_primary = false;
     for (int i = 0; i < n; ++i) {
-      GdkMonitor* m = gdk_display_get_monitor(display, i);
+      GdkMonitor* m = laufey_gtk::MonitorAt(display, i);
       if (!m)
         continue;
       laufey_screen_t s = {};
       s.id = LaufeyMonitorId(display, m);
       GdkRectangle g, w;
       gdk_monitor_get_geometry(m, &g);
+#if LAUFEY_GTK4
+      // GDK 4 knows a work area only on X11; elsewhere the whole monitor
+      // (GDK 3's Wayland backend answered the same).
+      w = g;
+      laufey_common::X11MonitorWorkarea(m, &w.x, &w.y, &w.width, &w.height);
+#else
       gdk_monitor_get_workarea(m, &w);
+#endif
       s.x = g.x;
       s.y = g.y;
       s.width = g.width;
@@ -3684,7 +4585,11 @@ size_t WebKitGTKBackend::GetScreens(laufey_screen_t* out, size_t capacity) {
       s.work_width = w.width;
       s.work_height = w.height;
       s.scale_factor = gdk_monitor_get_scale_factor(m);
+#if LAUFEY_GTK4
+      s.is_primary = laufey_common::X11MonitorIsPrimary(m);
+#else
       s.is_primary = gdk_monitor_is_primary(m);
+#endif
       any_primary |= s.is_primary;
       screens.push_back(s);
     }
@@ -3705,11 +4610,15 @@ int64_t WebKitGTKBackend::GetWindowScreen(uint32_t window_id) {
     auto* state = GetWindow(window_id);
     if (!state)
       return;
-    GdkWindow* gw = gtk_widget_get_window(state->window);
+    LaufeyGdkSurface* gw = laufey_gtk::SurfaceOf(state->window);
     GdkDisplay* display = gdk_display_get_default();
     if (!gw || !display)
       return;
+#if LAUFEY_GTK4
+    GdkMonitor* m = gdk_display_get_monitor_at_surface(display, gw);
+#else
     GdkMonitor* m = gdk_display_get_monitor_at_window(display, gw);
+#endif
     if (m)
       result = LaufeyMonitorId(display, m);
   });
@@ -3726,17 +4635,23 @@ std::vector<laufey_common::NativeWindow> WebKitGTKBackend::NativeX11Windows(
     return windows;
   std::lock_guard<std::mutex> lock(windows_mutex_);
   for (auto& entry : windows_) {
-    GdkWindow* gw = entry.second.window
-                        ? gtk_widget_get_window(entry.second.window)
-                        : nullptr;
+    LaufeyGdkSurface* gw = entry.second.window
+                               ? laufey_gtk::SurfaceOf(entry.second.window)
+                               : nullptr;
     if (!gw)
       continue;
     // One scale for the whole X screen (GDK's X11 backend has no
     // per-monitor scale).
-    *scale = std::max(1, gdk_window_get_scale_factor(gw));
     laufey_common::NativeWindow w;
     w.id = entry.first;
+#if LAUFEY_GTK4
+    *scale = std::max(1, gdk_surface_get_scale_factor(gw));
+    w.handle = static_cast<uintptr_t>(
+        laufey_common::X11ToplevelXid(entry.second.window));
+#else
+    *scale = std::max(1, gdk_window_get_scale_factor(gw));
     w.handle = static_cast<uintptr_t>(gdk_x11_window_get_xid(gw));
+#endif
     windows.push_back(w);
   }
 #endif
@@ -3761,9 +4676,13 @@ bool WebKitGTKBackend::GetPointerState(laufey_pointer_state_t* out) {
     windows = NativeX11Windows(&scale);
     if (windows.empty() && display) {
       // No window yet: the scale of the primary monitor.
+#if LAUFEY_GTK4
+      GdkMonitor* m = laufey_gtk::MonitorAt(display, 0);
+#else
       GdkMonitor* m = gdk_display_get_primary_monitor(display);
       if (!m)
         m = gdk_display_get_monitor(display, 0);
+#endif
       if (m)
         scale = std::max(1, gdk_monitor_get_scale_factor(m));
     }
@@ -3793,9 +4712,26 @@ void WebKitGTKBackend::SetDisplayChangedHandler(
     GdkDisplay* display = gdk_display_get_default();
     if (!display)
       return;
-    int n = gdk_display_get_n_monitors(display);
+    int n = laufey_gtk::MonitorCount(display);
     for (int i = 0; i < n; ++i)
-      LaufeyWatchMonitor(gdk_display_get_monitor(display, i));
+      LaufeyWatchMonitor(laufey_gtk::MonitorAt(display, i));
+#if LAUFEY_GTK4
+    // GDK 4's monitors are a list model: added and removed with
+    // "items-changed".
+    g_signal_connect(gdk_display_get_monitors(display), "items-changed",
+                     G_CALLBACK(+[](GListModel* list, guint position,
+                                    guint /*removed*/, guint added, gpointer) {
+                       for (guint i = position; i < position + added; ++i) {
+                         gpointer item = g_list_model_get_item(list, i);
+                         if (item) {
+                           LaufeyWatchMonitor(GDK_MONITOR(item));
+                           g_object_unref(item);
+                         }
+                       }
+                       on_display_monitors_changed();
+                     }),
+                     nullptr);
+#else
     g_signal_connect(display, "monitor-added",
                      G_CALLBACK(+[](GdkDisplay*, GdkMonitor* m, gpointer) {
                        LaufeyWatchMonitor(m);
@@ -3807,6 +4743,7 @@ void WebKitGTKBackend::SetDisplayChangedHandler(
                        on_display_monitors_changed();
                      }),
                      nullptr);
+#endif
   });
 }
 
@@ -3821,12 +4758,20 @@ bool WebKitGTKBackend::GetWindowNormalBounds(uint32_t window_id, int* x, int* y,
       return;
     found = true;
     uint32_t s = 0;
+#if LAUFEY_GTK4
+    s = LaufeyStateFromGdk(LaufeyToplevelState(state->window));
+    if (s != 0 && laufey_common::GetCommittedNormalBounds(window_id, &b))
+      return;
+    LaufeyWindowPosition(state->window, &b.x, &b.y);
+#else
     if (GdkWindow* gw = gtk_widget_get_window(state->window))
       s = LaufeyStateFromGdk(gdk_window_get_state(gw));
     if (s != 0 && laufey_common::GetCommittedNormalBounds(window_id, &b))
       return;
     gtk_window_get_position(GTK_WINDOW(state->window), &b.x, &b.y);
-    gtk_window_get_size(GTK_WINDOW(state->window), &b.width, &b.height);
+#endif
+    laufey_gtk::WindowContentSize(GTK_WINDOW(state->window), &b.width,
+                                  &b.height);
   });
   if (!found)
     return false;
@@ -3868,7 +4813,13 @@ void WebKitGTKBackend::SetAlwaysOnTop(uint32_t window_id, bool always_on_top) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
+#if LAUFEY_GTK4
+      // GTK 4 has no keep-above: asked of the X11 window manager (nothing on
+      // Wayland, where GTK 3's hint did nothing either).
+      laufey_common::X11SetKeepAbove(state->window, always_on_top);
+#else
       gtk_window_set_keep_above(GTK_WINDOW(state->window), always_on_top);
+#endif
     }
   });
 }
@@ -3879,11 +4830,17 @@ bool WebKitGTKBackend::IsAlwaysOnTop(uint32_t window_id) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
+#if LAUFEY_GTK4
+      // As GTK 3 read it: the window manager's state of a window on screen.
+      result = gtk_widget_get_mapped(state->window) &&
+               laufey_common::X11IsKeepAbove(state->window);
+#else
       GdkWindow* gdk_window = gtk_widget_get_window(state->window);
       if (gdk_window) {
         GdkWindowState wstate = gdk_window_get_state(gdk_window);
         result = (wstate & GDK_WINDOW_STATE_ABOVE) != 0;
       }
+#endif
     }
   });
   return result;
@@ -3951,9 +4908,15 @@ uint32_t WebKitGTKBackend::OverlayCapabilities() {
                   LAUFEY_OVERLAY_CAP_INPUT_REGION |
                   LAUFEY_OVERLAY_CAP_WINDOW_LEVELS;
   gtk_invoke_sync([&] {
+#if LAUFEY_GTK4
+    GdkDisplay* display = gdk_display_get_default();
+    if (display && gdk_display_is_composited(display))
+      caps |= LAUFEY_OVERLAY_CAP_TRANSPARENT;
+#else
     GdkScreen* screen = gdk_screen_get_default();
     if (screen && gdk_screen_is_composited(screen))
       caps |= LAUFEY_OVERLAY_CAP_TRANSPARENT;
+#endif
     if (!laufey_common::LinuxIsWayland()) {
       caps |= LAUFEY_OVERLAY_CAP_SKIP_TASKBAR |
               LAUFEY_OVERLAY_CAP_ALL_WORKSPACES |
@@ -4034,7 +4997,7 @@ void WebKitGTKBackend::Show(uint32_t window_id) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
-      gtk_widget_show_all(state->window);
+      laufey_gtk::ShowAll(state->window);
     }
   });
 }
@@ -4044,7 +5007,7 @@ void WebKitGTKBackend::Hide(uint32_t window_id) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
-      gtk_widget_hide(state->window);
+      gtk_widget_set_visible(state->window, FALSE);
     }
   });
 }
@@ -4054,7 +5017,7 @@ void WebKitGTKBackend::Focus(uint32_t window_id) {
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
-      gtk_widget_show(state->window);
+      gtk_widget_set_visible(state->window, TRUE);
       gtk_window_present(GTK_WINDOW(state->window));
     }
   });
@@ -4086,14 +5049,12 @@ void WebKitGTKBackend::InvokeJsCallback(uint32_t window_id,
     std::lock_guard<std::mutex> lock(windows_mutex_);
     if (window_id == 0) {
       for (auto& [wid, state] : windows_) {
-        webkit_web_view_run_javascript(state.webview, script.c_str(), nullptr,
-                                       nullptr, nullptr);
+        LaufeyRunJs(state.webview, script.c_str(), nullptr, nullptr);
       }
     } else {
       auto* state = GetWindow(window_id);
       if (state) {
-        webkit_web_view_run_javascript(state->webview, script.c_str(), nullptr,
-                                       nullptr, nullptr);
+        LaufeyRunJs(state->webview, script.c_str(), nullptr, nullptr);
       }
     }
   });
@@ -4106,14 +5067,12 @@ void WebKitGTKBackend::ReleaseJsCallback(uint32_t window_id,
     std::lock_guard<std::mutex> lock(windows_mutex_);
     if (window_id == 0) {
       for (auto& [wid, state] : windows_) {
-        webkit_web_view_run_javascript(state.webview, script.c_str(), nullptr,
-                                       nullptr, nullptr);
+        LaufeyRunJs(state.webview, script.c_str(), nullptr, nullptr);
       }
     } else {
       auto* state = GetWindow(window_id);
       if (state) {
-        webkit_web_view_run_javascript(state->webview, script.c_str(), nullptr,
-                                       nullptr, nullptr);
+        LaufeyRunJs(state->webview, script.c_str(), nullptr, nullptr);
       }
     }
   });
@@ -4131,14 +5090,18 @@ void WebKitGTKBackend::RespondToJsCall(uint32_t window_id, uint64_t call_id,
     std::lock_guard<std::mutex> lock(windows_mutex_);
     auto* state = GetWindow(window_id);
     if (state) {
-      webkit_web_view_run_javascript(state->webview, script.c_str(), nullptr,
-                                     nullptr, nullptr);
+      LaufeyRunJs(state->webview, script.c_str(), nullptr, nullptr);
     }
   });
 }
 
 void WebKitGTKBackend::Run() {
+#if LAUFEY_GTK4
+  g_ui_loop = g_main_loop_new(nullptr, FALSE);
+  g_main_loop_run(g_ui_loop);
+#else
   gtk_main();
+#endif
 }
 
 // How long the flush may hold the end of the app, and how long WebKit keeps a
@@ -4201,8 +5164,7 @@ bool FetchLocalStorage(WebKitWebsiteDataManager* manager, gint64 deadline) {
 void WebKitGTKBackend::FlushWebStorage() {
   if (!any_web_view_created_.load())
     return;
-  WebKitWebsiteDataManager* manager =
-      webkit_web_context_get_website_data_manager(LaufeyWebContext());
+  WebKitWebsiteDataManager* manager = LaufeyWebsiteDataManager();
   if (!manager)
     return;
   gint64 deadline = g_get_monotonic_time() + kFlushWebStorageUs;
@@ -4362,6 +5324,23 @@ void WebKitGTKBackend::SetApplicationMenu(uint32_t window_id,
     if (!state || !state->vbox)
       return;
 
+#if LAUFEY_GTK4
+    // Remove the old menu bar and its accelerators.
+    if (state->menu_bar) {
+      laufey_common::RemoveGtkMenuBar(state->window, state->menu_bar);
+      laufey_gtk::BoxRemove(state->vbox, state->menu_bar);
+      state->menu_bar = nullptr;
+    }
+    if (entries.empty())
+      return;
+    // Its accelerators are bound on the window, ahead of the focused widget
+    // (the web view), as a native menu bar's.
+    GtkWidget* menu_bar = laufey_common::BuildGtkMenuBar(
+        state->window, entries, window_id, on_click, on_click_data);
+    // At the top (before the web view).
+    laufey_gtk::BoxPrepend(state->vbox, menu_bar);
+    state->menu_bar = menu_bar;
+#else
     // Remove the old menu bar and its accelerators.
     if (state->menu_bar) {
       gtk_container_remove(GTK_CONTAINER(state->vbox), state->menu_bar);
@@ -4388,6 +5367,7 @@ void WebKitGTKBackend::SetApplicationMenu(uint32_t window_id,
     gtk_box_reorder_child(GTK_BOX(state->vbox), menu_bar, 0);
     state->menu_bar = menu_bar;
     gtk_widget_show_all(menu_bar);
+#endif
   });
 }
 
@@ -4401,6 +5381,7 @@ static constexpr const char kGtkMenuItemRoleKey[] = "laufey-menu-role";
 static constexpr const char kGtkMenuItemAcceleratorKey[] =
     "laufey-menu-accelerator";
 
+#if !LAUFEY_GTK4  // GTK 4: laufey_common::SnapshotGtkMenuBar
 static void SnapshotGtkMenu(GtkWidget* shell,
                             std::vector<laufey_common::MenuSnapshotItem>* out,
                             int depth) {
@@ -4457,6 +5438,7 @@ static void SnapshotGtkMenu(GtkWidget* shell,
   }
   g_list_free(children);
 }
+#endif
 
 std::string WebKitGTKBackend::MenuSnapshot(int32_t kind, uint32_t id) {
   if (kind != LAUFEY_MENU_KIND_APPLICATION)
@@ -4467,8 +5449,13 @@ std::string WebKitGTKBackend::MenuSnapshot(int32_t kind, uint32_t id) {
     auto* state = GetWindow(id);
     if (!state || !state->menu_bar)
       return;
+#if LAUFEY_GTK4
+    std::vector<laufey_common::MenuSnapshotItem> items =
+        laufey_common::SnapshotGtkMenuBar(state->menu_bar);
+#else
     std::vector<laufey_common::MenuSnapshotItem> items;
     SnapshotGtkMenu(state->menu_bar, &items, 0);
+#endif
     json = laufey_common::MenuSnapshotJson(items);
   });
   return json;
@@ -4879,7 +5866,11 @@ void WebKitGTKBackend::BounceDock(int /*type*/) {
     for (auto& [wid, state] : windows_) {
       if (!state.window)
         continue;
+#if LAUFEY_GTK4
+      laufey_common::X11SetUrgent(state.window, true);
+#else
       gtk_window_set_urgency_hint(GTK_WINDOW(state.window), TRUE);
+#endif
     }
   });
 }

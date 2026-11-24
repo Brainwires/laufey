@@ -8,10 +8,12 @@
 #include "laufey_platform_features.h"
 #include "laufey_single_instance.h"
 #include "laufey_window.h"
+#include "laufey_overlay.h"
 #include "runtime_loader.h"
 
-#include <gtk/gtk.h>
+#include "laufey_gtk.h"
 
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -28,8 +30,12 @@ static void ActivateApp(void*) {
   GtkWindow* target = nullptr;
   for (GList* l = toplevels; l; l = l->next) {
     GtkWindow* window = GTK_WINDOW(l->data);
-    if (gtk_window_get_window_type(window) != GTK_WINDOW_TOPLEVEL ||
-        !gtk_widget_get_visible(GTK_WIDGET(window)))
+#if !LAUFEY_GTK4
+    // (GTK 4 lists toplevels only.)
+    if (gtk_window_get_window_type(window) != GTK_WINDOW_TOPLEVEL)
+      continue;
+#endif
+    if (!gtk_widget_get_visible(GTK_WIDGET(window)))
       continue;
     if (!target || gtk_window_is_active(window))
       target = window;
@@ -77,7 +83,69 @@ static int run_headless(const std::string& runtimePath) {
   return 0;
 }
 
+#if LAUFEY_GTK4
+// Layer surfaces (overlay windows on KWin and wlroots compositors) come
+// from gtk4-layer-shell, which works only from ahead of libwayland-client in
+// the link order (laufey_overlay.h, LayerShellPreloadName): loading it later
+// does nothing. So, in a Wayland session where the library is installed,
+// this process starts itself once more with the library in LD_PRELOAD, and
+// that second start takes it out of the environment again so nothing the
+// app starts (WebKit's processes, a browser) inherits it. Linking the
+// library instead would make it a requirement of every install. Nothing
+// happens on X11, without the library, or with LAUFEY_LAYER_SHELL=0.
+// `argv` is the process's own, unchanged.
+static constexpr char kLayerShellMarker[] = "LAUFEY_LAYER_SHELL_PRELOADED";
+
+static void PreloadLayerShell(char* argv[]) {
+  if (const char* previous = getenv(kLayerShellMarker)) {
+    // The second start: LD_PRELOAD as it was before the first.
+    std::string before = previous;
+    if (before.empty())
+      unsetenv("LD_PRELOAD");
+    else
+      setenv("LD_PRELOAD", before.c_str(), 1);
+    unsetenv(kLayerShellMarker);
+    return;
+  }
+  const char* name = laufey_common::LayerShellPreloadName();
+  const char* wayland = getenv("WAYLAND_DISPLAY");
+  const char* off = getenv("LAUFEY_LAYER_SHELL");
+  if (!name || !wayland || !*wayland || (off && strcmp(off, "0") == 0))
+    return;
+  // GDK_BACKEND is a comma list in priority order: only when Wayland is the
+  // display GDK will open.
+  if (const char* backend = getenv("GDK_BACKEND")) {
+    std::string first(backend);
+    first = first.substr(0, first.find(','));
+    if (!first.empty() && first != "wayland" && first != "*")
+      return;
+  }
+  void* lib = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+  if (!lib)
+    return;  // not installed: ordinary toplevels, as on other compositors
+  dlclose(lib);
+  const char* old = getenv("LD_PRELOAD");
+  std::string old_value = old ? old : "";
+  std::string preload = name;
+  if (!old_value.empty())
+    preload += ":" + old_value;
+  setenv(kLayerShellMarker, old_value.c_str(), 1);
+  setenv("LD_PRELOAD", preload.c_str(), 1);
+  execv("/proc/self/exe", argv);
+  // Could not: go on without layer surfaces.
+  if (old_value.empty())
+    unsetenv("LD_PRELOAD");
+  else
+    setenv("LD_PRELOAD", old_value.c_str(), 1);
+  unsetenv(kLayerShellMarker);
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#if LAUFEY_GTK4
+  // The process's own argv, for PreloadLayerShell.
+  char** process_argv = argv;
+#endif
   // D-Bus activation for a notification click (`<app id>.service` passes
   // --laufey-dbus-activated): noted, and left out of the copy of argv that
   // GTK and the single-instance forwarding get. The process's argv is never
@@ -129,6 +197,12 @@ int main(int argc, char* argv[]) {
     return run_headless(runtimePath);
   }
 
+#if LAUFEY_GTK4
+  // Before anything this launch holds (the single-instance lock) or shows:
+  // it may start the process over (once).
+  PreloadLayerShell(process_argv);
+#endif
+
   // Single-instance mode (docs/deep-links.md): a second launch forwards its
   // arguments to the running instance and exits here, before any web
   // engine or the runtime starts.
@@ -143,9 +217,24 @@ int main(int argc, char* argv[]) {
   // delivered.
   laufey_common::InitNotificationsAtLaunch();
 
+#if LAUFEY_GTK4
+  // GTK 4 takes the X11 WM_CLASS and the Wayland app_id from the program
+  // name when it opens the display: the app id, before gtk_init (see below).
+  {
+    std::string id = laufey_common::LaunchAppId();
+    if (id.empty()) {
+      if (const char* env = getenv("LAUFEY_APP_NAME"))
+        id = env;
+    }
+    if (!id.empty())
+      g_set_prgname(id.c_str());
+  }
+  gtk_init();
+#else
   // Ubuntu's GNOME session loads appmenu-gtk-module into every GTK3 process;
   // on Wayland it serves no global menu and logged two Gdk-CRITICALs per
   // launch (laufey_window.h, LinuxGtkModulesForDisplay). Before GTK reads it.
+  // (GTK 4 loads no GTK_MODULES.)
   if (const char* modules = getenv("GTK_MODULES")) {
     std::string kept = laufey_common::LinuxGtkModulesForDisplay(
         modules, getenv("WAYLAND_DISPLAY"), getenv("GDK_BACKEND"));
@@ -158,7 +247,9 @@ int main(int argc, char* argv[]) {
   }
 
   gtk_init(&argc, &argv);
+#endif
 
+#if !LAUFEY_GTK4
   // WebKitGTK on an X11 display: frames in shared memory
   // (WEBKIT_DMABUF_RENDERER_FORCE_SHM=1) unless the user chose a renderer
   // setting. GTK 3 can't show a GPU buffer on X11, so WebKit's UI process
@@ -177,6 +268,7 @@ int main(int argc, char* argv[]) {
       setenv("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1", 0);
     }
   }
+#endif
 
   laufey_common::SecondInstanceUiHooks single_instance_hooks;
   single_instance_hooks.post = [](void*, void (*task)(void*), void* data) {
@@ -215,7 +307,9 @@ int main(int argc, char* argv[]) {
   }
   if (!appId.empty()) {
     g_set_prgname(appId.c_str());
+#if !LAUFEY_GTK4
     gdk_set_program_class(appId.c_str());
+#endif
   }
 
   // Default icon for all windows. Wayland ignores client-set window icons (it
@@ -223,6 +317,17 @@ int main(int argc, char* argv[]) {
   // dev run under X11 shows the configured icon directly.
   if (const char* iconPath = getenv("LAUFEY_APP_ICON")) {
     if (*iconPath) {
+#if LAUFEY_GTK4
+      // GTK 4 takes window icons from the icon theme by name only: on X11
+      // the file's pixels are given to each window as it is created
+      // (X11SetDefaultIconFromFile; the backend applies it).
+      std::string error;
+      if (!laufey_common::X11SetDefaultIconFromFile(iconPath, &error) &&
+          !error.empty()) {
+        std::cerr << "Failed to load app icon '" << iconPath << "': " << error
+                  << std::endl;
+      }
+#else
       GError* error = nullptr;
       if (!gtk_window_set_default_icon_from_file(iconPath, &error)) {
         if (error) {
@@ -231,6 +336,7 @@ int main(int argc, char* argv[]) {
           g_error_free(error);
         }
       }
+#endif
     }
   }
 
