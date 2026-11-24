@@ -80,6 +80,8 @@ void Trapped(const X11Ref& ref, F&& fn) {
 // whenever it is mapped anew.
 struct X11Wanted {
   bool have_position = false;
+  // The position was given to the window manager at the first map.
+  bool placed = false;
   int x = 0, y = 0;
   bool have_above = false, above = false;
   bool have_sticky = false, sticky = false;
@@ -244,8 +246,28 @@ void ApplyWanted(void* gtk_window) {
     gdk_x11_surface_set_skip_taskbar_hint(ref.surface, wanted->skip_taskbar);
     gdk_x11_surface_set_skip_pager_hint(ref.surface, wanted->skip_taskbar);
   }
-  if (wanted->have_position) {
+  // Only at the first map: a later one (a restore from minimized) brings
+  // the window back where the window manager has it, and a move since then
+  // was made on the mapped window.
+  if (wanted->have_position && !wanted->placed) {
+    wanted->placed = true;
+    // This runs right after GDK mapped the window, before the window manager
+    // has managed it: the position goes in as the user's (USPosition, as
+    // GTK 3's gtk_window_move before a show did), so the window manager maps
+    // the window there instead of placing it and seeing it moved afterwards.
+    XSizeHints hints = {};
+    long supplied = 0;
+    bool have = false;
     Trapped(ref, [&] {
+      have = XGetWMNormalHints(ref.xdisplay, ref.xid, &hints, &supplied) != 0;
+    });
+    if (!have)
+      hints.flags = 0;
+    hints.flags |= USPosition | PPosition;
+    hints.x = wanted->x * ref.scale;
+    hints.y = wanted->y * ref.scale;
+    Trapped(ref, [&] {
+      XSetWMNormalHints(ref.xdisplay, ref.xid, &hints);
       XMoveWindow(ref.xdisplay, ref.xid, wanted->x * ref.scale,
                   wanted->y * ref.scale);
     });
@@ -265,6 +287,13 @@ X11Wanted* WantedWithMapHandler(void* gtk_window) {
     // _NET_WM_STATE and WM_NORMAL_HINTS for it).
     wanted->map_handler = g_signal_connect_after(G_OBJECT(gtk_window), "map",
                                                  G_CALLBACK(OnMapped), nullptr);
+    // A window hidden and shown again is placed anew by the window manager.
+    g_signal_connect(G_OBJECT(gtk_window), "hide",
+                     G_CALLBACK(+[](GtkWidget* w, gpointer) {
+                       if (X11Wanted* x = WantedOf(w, false))
+                         x->placed = false;
+                     }),
+                     nullptr);
   }
   return wanted;
 }

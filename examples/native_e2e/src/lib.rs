@@ -2730,6 +2730,35 @@ async fn window_api_checks() {
       wm_na("minimize (no window manager applied it)");
       w.restore();
     }
+    // A move right before a minimize, then a restore: the move is too young
+    // to have settled as the normal bounds when the window leaves the normal
+    // state, and the restore brings the window back where it was, with no
+    // geometry event. The fullscreen check below must still report the moved
+    // position (a backend that takes no geometry on the way back to normal
+    // kept the bounds from before the move: WebKitGTK on GTK 4 did).
+    #[cfg(target_os = "linux")]
+    if minimize_applied && caps.set_position() {
+      let (px, py) = w.get_position();
+      let target = (px + 60, py + 70);
+      w.set_position(target.0, target.1);
+      let moved = wait_for(
+        || {
+          let (x, y) = w.get_position();
+          (x - target.0).abs() <= 40 && (y - target.1).abs() <= 40
+        },
+        60,
+        25,
+      )
+      .await;
+      w.minimize();
+      let minimized = wait_state(&w, |s| s.minimized, 6000).await;
+      w.restore();
+      let restored = wait_state(&w, |s| !s.minimized, 6000).await;
+      check(
+        "a move right before minimize, then restore (moved, minimized, restored)",
+        moved && minimized && restored,
+      );
+    }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // fullscreen
