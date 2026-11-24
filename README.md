@@ -42,6 +42,17 @@ fn main() {
 laufey::main!(main);
 ```
 
+### Linux: GTK 4 and WebKitGTK 6.0
+
+On Linux the WebView backend builds against GTK 4 and WebKitGTK 6.0 by default
+(`libwebkitgtk-6.0-4`, `libgtk-4-1` at run time), and against GTK 3 and
+WebKitGTK 4.1 with `make webview LAUFEY_GTK=3` for distributions without
+WebKitGTK 6.0, such as Ubuntu 22.04 (`libwebkit2gtk-4.1-0`, `libgtk-3-0`). Both
+are the same engine with the same security fixes. The Winit backend uses GTK 4
+(`libgtk-4-1`) and no longer needs libappindicator or libxdo; CEF stays on GTK
+3, Chromium's toolkit. What differs between the two builds, and what a package
+depends on, is in [backends.md](docs/backends.md#gtk-4-and-gtk-3-builds-linux).
+
 ### Docs
 
 - [architecture.md](docs/architecture.md) — backend/runtime split

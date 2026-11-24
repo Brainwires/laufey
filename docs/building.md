@@ -14,8 +14,15 @@ A `Makefile` drives the build. `make help` lists every target.
   - Windows: LLVM's installer, or only `libclang.dll` (for example from the
     `libclang` wheel on PyPI, its `clang/native` folder)
 - Linux: GTK + X dev packages
-  (`libgtk-3-dev libxkbcommon-dev libxrandr-dev
-  libxrender-dev libxtst-dev`)
+  (`libgtk-4-dev libxkbcommon-dev libxrandr-dev
+  libxrender-dev libxtst-dev`),
+  and per backend:
+  - WebView: `libwebkitgtk-6.0-dev libgtk-4-dev libx11-dev` (GTK 4, the
+    default), or `libwebkit2gtk-4.1-dev libgtk-3-dev` for a GTK 3 build
+    (`make webview LAUFEY_GTK=3`; see
+    [backends.md](backends.md#gtk-4-and-gtk-3-builds-linux))
+  - CEF: `libgtk-3-dev` (Chromium's toolkit)
+  - Winit: `libgtk-4-dev`
 - Windows: Visual Studio (MSVC) Build Tools; build from a `vcvars64` shell
 
 `make check-deps` verifies the base tools.
@@ -24,7 +31,8 @@ A `Makefile` drives the build. `make help` lists every target.
 
 ```sh
 make cef        # CEF backend (downloads + builds the CEF dll wrapper first)
-make webview    # system WebView backend (WebKitGTK / WebView2)
+make webview    # system WebView backend (WebKitGTK / WebView2);
+                # Linux: LAUFEY_GTK=4 (GTK 4 + WebKitGTK 6.0) or 3
 make winit      # windowing-only backend, no web engine
 make all        # everything
 ```
