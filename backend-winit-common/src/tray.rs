@@ -3,7 +3,10 @@
 //! Cross-platform tray / status-bar icons for winit-based backends.
 //! Thin wrapper around the `tray-icon` crate (from tauri-apps, same family
 //! as `muda`). Handles macOS `NSStatusItem`, Windows `Shell_NotifyIcon`, and
-//! Linux tray via the crate's internal StatusNotifier / AppIndicator logic.
+//! on Linux a StatusNotifierItem with a `com.canonical.dbusmenu` menu,
+//! exported over the session bus by the crate's `ksni` backend (pure D-Bus:
+//! no GTK, no appindicator library, no icon files; the icon goes as an ARGB
+//! pixmap and the menu is served from muda's thread-safe menu snapshot).
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
@@ -35,14 +38,14 @@ struct TrayEntry {
   dark_png: Option<Vec<u8>>,
 }
 
-// SAFETY: `tray_icon::TrayIcon` is only touched on one thread. On macOS and
-// Windows that is the main thread: every tray op is applied there
-// (`CommonEvent::TrayTask` -> `drain_and_apply`), and so are the rect refresh
-// and the theme re-apply in `poll_tray_events`. On Linux it is the GTK
-// thread, where `drain_and_apply` hands every op; the main thread never
-// touches an icon there (the rect refresh is compiled out, and the theme
-// re-apply never fires: `is_dark_mode` is constant). Other threads read only
-// the plain fields, under `TRAYS`' lock.
+// SAFETY: `tray_icon::TrayIcon` (and the muda menu it holds) is only touched
+// on one thread. On macOS and Windows that is the main thread: every tray op
+// is applied there (`CommonEvent::TrayTask` -> `drain_and_apply`), and so
+// are the rect refresh and the theme re-apply in `poll_tray_events`. On
+// Linux it is the tray thread, where `drain_and_apply` hands every op; the
+// main thread never touches an icon there (the rect refresh is compiled out,
+// and the theme re-apply never fires: `is_dark_mode` is constant). Other
+// threads read only the plain fields, under `TRAYS`' lock.
 unsafe impl Send for TrayEntry {}
 
 static TRAYS: Mutex<Option<HashMap<u32, TrayEntry>>> = Mutex::new(None);
@@ -53,7 +56,8 @@ type TrayRect = (i32, i32, i32, i32);
 /// the winit backend uses for window positions), keyed by tray id. Refreshed
 /// on the main thread by [`poll_tray_events`]; read from any thread by the
 /// `get_tray_icon_bounds` trampoline. Always empty on Linux, where
-/// `tray-icon` can't report geometry (`rect()` is always `None`).
+/// `tray-icon` can't report geometry (`rect()` is always `None`: the
+/// StatusNotifierItem protocol has no geometry).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 static TRAY_RECTS: Mutex<Option<HashMap<u32, TrayRect>>> = Mutex::new(None);
 
@@ -79,7 +83,7 @@ pub fn tray_bounds(tray_id: u32) -> Option<(i32, i32, i32, i32)> {
 /// reports a top-left-origin rect in physical pixels; we divide by the
 /// primary monitor's `scale_factor` to land in the logical space used for
 /// window positions. Must run on the main thread. Not on Linux: there the
-/// icons belong to the GTK thread, and `rect()` is always `None` anyway.
+/// icons belong to the tray thread, and `rect()` is always `None` anyway.
 #[cfg(not(target_os = "linux"))]
 fn refresh_tray_rects(scale_factor: f64) {
   let s = if scale_factor > 0.0 {
@@ -158,27 +162,28 @@ pub fn queue_op(op: TrayOp) {
 }
 
 /// Wakes the backend's event loop; set at backend init ([`init`]). On Linux
-/// a tray menu's click arrives on the GTK thread, while the loop that
-/// dispatches it may be asleep.
+/// a tray menu's click and an icon's click arrive on the tray service's
+/// D-Bus thread, while the loop that dispatches them may be asleep.
 static WAKER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// Install the tray's event routing at backend init (`fill_common_api`),
-/// before any menu exists: the function that wakes the backend's event loop
-/// (first call wins) and, on Linux, muda's menu event handler. muda (0.17)
-/// keeps that handler in a `OnceCell` that its first menu event fills with
-/// "no handler" when none is set yet, after which setting one silently does
-/// nothing, so it cannot be installed lazily.
+/// before any menu or icon exists: the function that wakes the backend's
+/// event loop (first call wins) and, on Linux, muda's menu event handler and
+/// tray-icon's icon event handler. Both crates (muda 0.21, tray-icon 0.26)
+/// keep their handler in a `OnceLock` that the first event fills with "no
+/// handler" when none is set yet, after which setting one silently does
+/// nothing, so they cannot be installed lazily.
 pub fn init(wake: fn()) {
   let _ = WAKER.set(wake);
   #[cfg(target_os = "linux")]
-  forward_menu_events();
+  forward_events();
 }
 
 /// Drain queued ops and apply them: on the main thread, and on Linux on the
-/// GTK thread. There libappindicator and the menus muda builds for it are
-/// GTK objects, which need GTK initialized on the thread that uses them and
-/// a GLib loop on it to register with the tray host and serve the menus;
-/// the winit loop runs neither.
+/// tray thread ([`linux_tray_thread`]). There each op is a D-Bus round trip:
+/// creating an icon connects to the session bus and registers with the
+/// StatusNotifierWatcher, and every change waits for the service to emit
+/// its signal, which the winit loop must not wait on.
 pub fn drain_and_apply() {
   let ops: Vec<TrayOp> = {
     let mut q = TRAY_QUEUE.lock().unwrap();
@@ -188,43 +193,70 @@ pub fn drain_and_apply() {
     return;
   }
   #[cfg(target_os = "linux")]
-  {
-    crate::prompt::gtk_thread::spawn(move |gtk_ok| {
-      if !gtk_ok {
-        log_no_gtk();
-        return;
-      }
-      for op in ops {
-        apply(op);
-      }
-    });
-  }
+  linux_tray_thread(ops);
   #[cfg(not(target_os = "linux"))]
   for op in ops {
     apply(op);
   }
 }
 
-/// Say once on stderr that the tray can't be shown: GTK didn't start.
+/// Hand `ops` to the tray thread, started on first use, which applies them
+/// in the order they were queued. Its own thread, not the GTK one
+/// (prompt.rs): the tray needs no GTK (it shows where GTK can't open a
+/// display), and a modal prompt on the GTK thread must not hold up a tray
+/// change.
 #[cfg(target_os = "linux")]
-fn log_no_gtk() {
-  static ONCE: std::sync::Once = std::sync::Once::new();
-  ONCE.call_once(|| {
-    eprintln!("laufey: tray icon not shown: GTK could not start (no display)")
+fn linux_tray_thread(ops: Vec<TrayOp>) {
+  use std::sync::mpsc;
+  static SENDER: Mutex<Option<mpsc::Sender<Vec<TrayOp>>>> = Mutex::new(None);
+  let mut guard = SENDER.lock().unwrap_or_else(|e| e.into_inner());
+  let sender = guard.get_or_insert_with(|| {
+    let (tx, rx) = mpsc::channel::<Vec<TrayOp>>();
+    std::thread::Builder::new()
+      .name("laufey-tray".into())
+      .spawn(move || {
+        for ops in rx {
+          for op in ops {
+            // A panicking op (a crate bug) loses that op, not the thread.
+            let _ =
+              std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                apply(op)
+              }));
+          }
+        }
+      })
+      .expect("spawn the tray thread");
+    tx
   });
+  let _ = sender.send(ops);
 }
 
-/// The menu events muda delivered on the GTK thread, for
+/// Say once on stderr why a tray icon could not be created (on Linux: no
+/// session bus, or the bus refused the item's name).
+fn log_create_failed(err: &tray_icon::Error) {
+  static ONCE: std::sync::Once = std::sync::Once::new();
+  ONCE.call_once(|| eprintln!("laufey: tray icon not shown: {err}"));
+}
+
+/// The menu events muda delivered on the tray service's thread, for
 /// `crate::poll_menu_events` to dispatch on the main thread.
 #[cfg(target_os = "linux")]
 static FORWARDED_MENU_EVENTS: Mutex<Vec<tray_icon::menu::MenuEvent>> =
   Mutex::new(Vec::new());
 
-/// Route muda's menu events through [`FORWARDED_MENU_EVENTS`] and wake the
+/// The icon events (clicks: the item's `Activate` / `SecondaryActivate`)
+/// tray-icon delivered on the tray service's thread, for
+/// [`poll_tray_events`] to dispatch on the main thread.
+#[cfg(target_os = "linux")]
+static FORWARDED_TRAY_EVENTS: Mutex<Vec<TrayIconEvent>> =
+  Mutex::new(Vec::new());
+
+/// Route muda's menu events through [`FORWARDED_MENU_EVENTS`] and
+/// tray-icon's icon events through [`FORWARDED_TRAY_EVENTS`], and wake the
 /// event loop for each (once per process, from [`init`]): the loop polls
 /// them only when it wakes.
 #[cfg(target_os = "linux")]
-fn forward_menu_events() {
+fn forward_events() {
   static ONCE: std::sync::Once = std::sync::Once::new();
   ONCE.call_once(|| {
     tray_icon::menu::MenuEvent::set_event_handler(Some(
@@ -235,10 +267,16 @@ fn forward_menu_events() {
         }
       },
     ));
+    TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+      FORWARDED_TRAY_EVENTS.lock().unwrap().push(event);
+      if let Some(wake) = WAKER.get() {
+        wake();
+      }
+    }));
   });
 }
 
-/// Take the menu events forwarded from the GTK thread (none elsewhere).
+/// Take the menu events forwarded from the tray thread (none elsewhere).
 pub fn take_forwarded_menu_events() -> Vec<tray_icon::menu::MenuEvent> {
   #[cfg(target_os = "linux")]
   {
@@ -248,14 +286,29 @@ pub fn take_forwarded_menu_events() -> Vec<tray_icon::menu::MenuEvent> {
   Vec::new()
 }
 
+/// The icon events since the last call: tray-icon's channel, and on Linux
+/// the ones forwarded from the tray service's thread.
+fn take_tray_events() -> Vec<TrayIconEvent> {
+  let rx: &TrayIconEventReceiver = TrayIconEvent::receiver();
+  #[allow(unused_mut)]
+  let mut events: Vec<TrayIconEvent> = rx.try_iter().collect();
+  #[cfg(target_os = "linux")]
+  events.append(&mut FORWARDED_TRAY_EVENTS.lock().unwrap());
+  events
+}
+
 fn apply(op: TrayOp) {
   match op {
     TrayOp::Create { tray_id } => apply_create(tray_id),
     TrayOp::Destroy { tray_id } => {
-      let mut guard = trays();
-      if let Some(map) = guard.as_mut() {
-        map.remove(&tray_id);
-      }
+      let removed = {
+        let mut guard = trays();
+        guard.as_mut().and_then(|map| map.remove(&tray_id))
+      };
+      // Dropped outside `TRAYS`' lock: on Linux dropping the icon waits for
+      // its D-Bus service to stop, which the main thread's reads must not
+      // wait behind.
+      drop(removed);
     }
     TrayOp::SetIcon { tray_id, png } => {
       {
@@ -320,7 +373,13 @@ fn apply_create(tray_id: u32) {
     .with_id(tray_icon::TrayIconId::new(tray_id.to_string()))
     .with_tooltip(attrs.tooltip.unwrap_or_default())
     .build();
-  let Ok(icon) = built else { return };
+  let icon = match built {
+    Ok(icon) => icon,
+    Err(err) => {
+      log_create_failed(&err);
+      return;
+    }
+  };
   let mut guard = trays();
   let map = guard.get_or_insert_with(HashMap::new);
   map.insert(
@@ -596,8 +655,7 @@ pub fn poll_tray_events(scale_factor: f64) {
     }
   }
 
-  let rx: &TrayIconEventReceiver = TrayIconEvent::receiver();
-  while let Ok(event) = rx.try_recv() {
+  for event in take_tray_events() {
     let (tray_id, is_double) = match event {
       TrayIconEvent::Click {
         ref id,

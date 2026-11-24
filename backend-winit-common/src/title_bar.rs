@@ -403,8 +403,8 @@ mod linux {
 
   /// What GSettings answers (nothing for a schema that isn't installed).
   pub(super) fn gsettings() -> Settings {
-    use gtk::gio;
-    use gtk::gio::prelude::*;
+    use gtk4::gio;
+    use gtk4::gio::prelude::*;
     let open = |id: &str| -> Option<gio::Settings> {
       let schema = gio::SettingsSchemaSource::default()?.lookup(id, true)?;
       Some(gio::Settings::new_full(

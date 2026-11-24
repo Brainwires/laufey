@@ -340,16 +340,16 @@ mod linux {
 
 /// The process's GTK thread, started on first use: GTK may only ever be used
 /// from the thread that initialized it, and the runtime calls in on
-/// whichever thread it likes. It serves the in-process dialogs and, on
-/// Linux, the tray (libappindicator and its menus, tray.rs). Where GTK
-/// started, the thread iterates GLib between jobs, so the tray's D-Bus
-/// registration and its menus' events are served while no job runs; a job
-/// wakes it. A job that panics is caught there; a `run` caller gets `None`.
+/// whichever thread it likes. It serves the in-process dialogs (GTK 4; the
+/// tray needs no GTK, tray.rs). Where GTK started, the thread iterates GLib
+/// between jobs, so GTK's own sources (the display connection, a closed
+/// dialog's teardown) are served while no job runs; a job wakes it. A job
+/// that panics is caught there; a `run` caller gets `None`.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod gtk_thread {
   use std::panic::{catch_unwind, AssertUnwindSafe};
   use std::sync::mpsc;
-  use std::sync::{Condvar, Mutex};
+  use std::sync::Mutex;
 
   type Job = Box<dyn FnOnce(bool) + Send>;
 
@@ -360,10 +360,11 @@ pub(crate) mod gtk_thread {
 
   /// Whether GTK starts on the GTK thread: not when it can't open a
   /// display, nor when something else in the process already initialized it
-  /// on another thread (gtk-rs would panic).
+  /// on another thread (gtk4-rs would panic). `gtk4::init` also acquires
+  /// GLib's default main context for this thread, which [`iterate`] runs.
   #[cfg(target_os = "linux")]
   fn init_gtk() -> bool {
-    catch_unwind(|| !gtk::is_initialized() && gtk::init().is_ok())
+    catch_unwind(|| !gtk4::is_initialized() && gtk4::init().is_ok())
       .unwrap_or(false)
   }
 
@@ -377,35 +378,25 @@ pub(crate) mod gtk_thread {
   /// next iteration).
   #[cfg(target_os = "linux")]
   fn wake() {
-    gtk::glib::MainContext::default().wakeup();
+    gtk4::glib::MainContext::default().wakeup();
   }
 
   #[cfg(not(target_os = "linux"))]
   fn wake() {}
 
   /// One GLib iteration, waiting for an event (a source, or [`wake`]).
+  /// GTK 4 has no main loop of its own (`gtk_main_iteration_do` is gone):
+  /// its sources are the default context's.
   #[cfg(target_os = "linux")]
   fn iterate() {
-    gtk::main_iteration_do(true);
+    gtk4::glib::MainContext::default().iteration(true);
   }
 
   #[cfg(not(target_os = "linux"))]
   fn iterate() {}
 
-  /// Whether GTK started on the GTK thread, once the thread has tried.
-  fn started() -> &'static (Mutex<Option<bool>>, Condvar) {
-    static STARTED: (Mutex<Option<bool>>, Condvar) =
-      (Mutex::new(None), Condvar::new());
-    &STARTED
-  }
-
   fn serve(rx: mpsc::Receiver<Job>) {
     let gtk_ok = init_gtk();
-    {
-      let (state, cv) = started();
-      *state.lock().unwrap_or_else(|e| e.into_inner()) = Some(gtk_ok);
-      cv.notify_all();
-    }
     let run_job = |job: Job| {
       // A panicking job drops its result sender: a `run` caller sees None,
       // and the thread serves the next one.
@@ -447,24 +438,6 @@ pub(crate) mod gtk_thread {
     sent
   }
 
-  /// Whether GTK is usable on the GTK thread, starting the thread if it
-  /// hasn't been. Waits only for GTK's initialization, never behind a queued
-  /// job (a modal dialog).
-  pub(crate) fn usable() -> bool {
-    let (state, cv) = started();
-    if let Some(ok) = *state.lock().unwrap_or_else(|e| e.into_inner()) {
-      return ok;
-    }
-    if !spawn(|_| {}) {
-      return false;
-    }
-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let guard = cv
-      .wait_while(guard, |s| s.is_none())
-      .unwrap_or_else(|e| e.into_inner());
-    guard.unwrap_or(false)
-  }
-
   /// Run `job` on the GTK thread (its argument: GTK is usable there) and
   /// wait for its result. `None` when the job panicked or the thread is
   /// gone.
@@ -491,63 +464,98 @@ pub(crate) static GTK_AUTO_ANSWER: std::sync::Mutex<
 
 /// The in-process GTK dialog: a message dialog (with an entry for a
 /// prompt), its text as plain text. Runs on the GTK thread.
+///
+/// GTK 4 has no `gtk_dialog_run`: the dialog is presented and the thread
+/// runs GLib's default context (the one `gtk4::init` acquired here) until
+/// the dialog answers, which is what `gtk_dialog_run`'s nested loop did.
+/// GtkMessageDialog is deprecated from GTK 4.10 in favour of GtkAlertDialog
+/// (4.10+, no entry), but it is in every GTK 4 and still has the entry slot,
+/// the default response and Escape as a cancel (GtkDialog's close binding
+/// answers GTK_RESPONSE_DELETE_EVENT, as in GTK 3); GTK 4 has no keep-above,
+/// so `present` raises it instead.
 #[cfg(target_os = "linux")]
+#[allow(deprecated)]
 fn gtk_dialog(
   kind: Kind,
   title: &str,
   message: &str,
   default_value: &str,
 ) -> DialogOutcome {
-  use gtk::prelude::*;
+  use gtk4::prelude::*;
+  use std::cell::Cell;
+  use std::rc::Rc;
   let (message_type, buttons) = match kind {
-    Kind::Alert => (gtk::MessageType::Info, gtk::ButtonsType::Ok),
-    Kind::Confirm => (gtk::MessageType::Question, gtk::ButtonsType::OkCancel),
-    Kind::Prompt => (gtk::MessageType::Question, gtk::ButtonsType::OkCancel),
+    Kind::Alert => (gtk4::MessageType::Info, gtk4::ButtonsType::Ok),
+    Kind::Confirm => (gtk4::MessageType::Question, gtk4::ButtonsType::OkCancel),
+    Kind::Prompt => (gtk4::MessageType::Question, gtk4::ButtonsType::OkCancel),
   };
   // The "text" property: plain text (use-markup stays false).
-  let dialog = gtk::MessageDialog::new(
-    None::<&gtk::Window>,
-    gtk::DialogFlags::MODAL,
+  let dialog = gtk4::MessageDialog::new(
+    None::<&gtk4::Window>,
+    gtk4::DialogFlags::MODAL,
     message_type,
     buttons,
     message,
   );
-  dialog.set_title(title);
-  dialog.set_default_response(gtk::ResponseType::Ok);
-  dialog.set_keep_above(true);
+  dialog.set_title(Some(title));
+  dialog.set_default_response(gtk4::ResponseType::Ok);
+  // GTK 4 widgets are visible by default: no show() for the entry.
   let entry = (kind == Kind::Prompt).then(|| {
-    let entry = gtk::Entry::new();
+    let entry = gtk4::Entry::new();
     entry.set_text(default_value);
     entry.set_activates_default(true);
-    dialog.content_area().add(&entry);
-    entry.show();
+    dialog.content_area().append(&entry);
     entry
   });
+  // The first answer wins; a dialog destroyed without one (nothing in
+  // laufey does that) reads as dismissed, so the loop below always ends.
+  let response: Rc<Cell<Option<gtk4::ResponseType>>> = Rc::new(Cell::new(None));
+  {
+    let response = response.clone();
+    dialog.connect_response(move |_, r| {
+      if response.get().is_none() {
+        response.set(Some(r));
+      }
+    });
+  }
+  {
+    let response = response.clone();
+    dialog.connect_destroy(move |_| {
+      if response.get().is_none() {
+        response.set(Some(gtk4::ResponseType::DeleteEvent));
+      }
+    });
+  }
   #[cfg(test)]
   if let Some((ok, text)) = GTK_AUTO_ANSWER.lock().unwrap().take() {
     let (d, e) = (dialog.clone(), entry.clone());
-    gtk::glib::timeout_add_local_once(
+    gtk4::glib::timeout_add_local_once(
       std::time::Duration::from_millis(100),
       move || {
         if let (Some(e), Some(text)) = (e, text) {
           e.set_text(&text);
         }
         d.response(if ok {
-          gtk::ResponseType::Ok
+          gtk4::ResponseType::Ok
         } else {
-          gtk::ResponseType::Cancel
+          gtk4::ResponseType::Cancel
         });
       },
     );
   }
-  let response = dialog.run();
-  let text = entry.map(|e| e.text().to_string());
-  // SAFETY: the dialog is ours and no reference to it outlives this call.
-  unsafe { dialog.destroy() };
-  while gtk::events_pending() {
-    gtk::main_iteration();
+  dialog.present();
+  let context = gtk4::glib::MainContext::default();
+  while response.get().is_none() {
+    context.iteration(true);
   }
-  match (kind, response == gtk::ResponseType::Ok) {
+  let response = response.get().unwrap_or(gtk4::ResponseType::DeleteEvent);
+  let text = entry.map(|e| e.text().to_string());
+  dialog.destroy();
+  // Let the unmap and teardown run before the next job.
+  while context.pending() {
+    context.iteration(false);
+  }
+  match (kind, response == gtk4::ResponseType::Ok) {
     // An alert closed any way was seen.
     (Kind::Alert, _) => DialogOutcome::Confirmed(None),
     (_, true) => DialogOutcome::Confirmed(text),
@@ -1220,33 +1228,6 @@ mod tests {
   }
 
   #[test]
-  fn gtk_usable_waits_only_for_gtk_init() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-    // It tells what the thread's jobs are told (never true off Linux).
-    let ok = gtk_thread::usable();
-    assert_eq!(gtk_thread::run(|gtk_ok| gtk_ok), Some(ok));
-    if cfg!(not(target_os = "linux")) {
-      assert!(!ok);
-    }
-    // A job holding the thread (a modal dialog) doesn't hold up the answer.
-    let (held_tx, held_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    assert!(gtk_thread::spawn(move |_| {
-      let _ = held_tx.send(());
-      let _ = release_rx.recv_timeout(Duration::from_secs(10));
-    }));
-    held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-      let _ = tx.send(gtk_thread::usable());
-    });
-    let answer = rx.recv_timeout(Duration::from_secs(5));
-    let _ = release_tx.send(());
-    assert_eq!(answer, Ok(ok));
-  }
-
-  #[test]
   fn gtk_jobs_run_in_queue_order() {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     for i in 0..20 {
@@ -1258,10 +1239,10 @@ mod tests {
     assert_eq!(*seen.lock().unwrap(), (0..20).collect::<Vec<_>>());
   }
 
-  /// Where GTK starts, the GTK thread serves GLib between jobs (the tray's
-  /// D-Bus registration and menus need it), and GTK widgets can be built in
-  /// a job (the tray menu panicked "GTK has not been initialized" when built
-  /// on the winit thread).
+  /// Where GTK starts, the GTK thread serves GLib between jobs (GTK's own
+  /// sources run while no dialog is up), and GTK widgets can be built in a
+  /// job (a widget built on another thread panics "GTK has not been
+  /// initialized").
   #[cfg(target_os = "linux")]
   #[test]
   fn gtk_thread_serves_glib_between_jobs() {
@@ -1274,8 +1255,8 @@ mod tests {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     assert!(gtk_thread::spawn(move |_| {
-      let _menu = gtk::Menu::new();
-      gtk::glib::timeout_add_local_once(
+      let _label = gtk4::Label::new(None);
+      gtk4::glib::timeout_add_local_once(
         std::time::Duration::from_millis(50),
         move || {
           let _ = tx.send(());
@@ -1336,7 +1317,7 @@ mod tests {
       Some(DialogOutcome::Confirmed(None))
     );
     // The asking thread never initialized GTK.
-    assert!(!gtk::is_initialized_main_thread());
+    assert!(!gtk4::is_initialized_main_thread());
   }
 
   #[test]
