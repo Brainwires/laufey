@@ -211,10 +211,17 @@ elseif(PLATFORM_LINUX)
   )
 
   find_package(PkgConfig REQUIRED)
-  pkg_check_modules(WEBKITGTK REQUIRED webkit2gtk-4.1)
-  # gtk+-unix-print-3.0: the printer lookup behind print_to_pdf (its
-  # header only; the symbols are libgtk-3's own).
-  pkg_check_modules(GTK REQUIRED gtk+-3.0 gtk+-unix-print-3.0)
+  # LAUFEY_GTK (backend-common/CMakeLists.txt): 4 builds against GTK 4 and
+  # WebKitGTK 6.0, 3 against GTK 3 and webkit2gtk-4.1 (the same engine and
+  # release, on the older toolkit). The *-unix-print modules: the printer
+  # lookup behind print_to_pdf (a header only; the symbols are libgtk's own).
+  if(LAUFEY_GTK STREQUAL "4")
+    pkg_check_modules(WEBKITGTK REQUIRED webkitgtk-6.0)
+    pkg_check_modules(GTK REQUIRED gtk4 gtk4-unix-print)
+  else()
+    pkg_check_modules(WEBKITGTK REQUIRED webkit2gtk-4.1)
+    pkg_check_modules(GTK REQUIRED gtk+-3.0 gtk+-unix-print-3.0)
+  endif()
 
   # No appindicator build dependency: the tray in backend-common
   # dlopen()s the Ayatana or legacy appindicator library at runtime.

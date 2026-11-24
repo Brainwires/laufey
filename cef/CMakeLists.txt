@@ -45,6 +45,10 @@ endif()
 # Each platform branch links laufey_backend_common below. enable_testing()
 # registers backend-common's unit tests with `ctest --test-dir cef/build`.
 enable_testing()
+# Chromium links GTK 3 on Linux, and GTK 3 and 4 can't share a process: the
+# CEF backend's backend-common is always the GTK 3 build, whatever LAUFEY_GTK
+# the webview backend is built with.
+set(LAUFEY_GTK "3" CACHE STRING "GTK major version (always 3 for CEF)" FORCE)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../backend-common
                  ${CMAKE_BINARY_DIR}/backend-common)
 
