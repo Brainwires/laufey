@@ -13,12 +13,22 @@
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
-#include <gtk/gtk.h>
+
+#include "laufey_gtk.h"
+#if LAUFEY_GTK4
+#ifdef GDK_WINDOWING_X11
+#include <gdk/x11/gdkx.h>
+#endif
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/wayland/gdkwayland.h>
+#endif
+#else
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
 #ifdef GDK_WINDOWING_WAYLAND
 #include <gdk/gdkwayland.h>
+#endif
 #endif
 
 #include "laufey_backend_common.h"
@@ -276,6 +286,158 @@ bool IsWayland(GdkDisplay* display) {
 // Drag out
 // ===========================================================================
 
+#if LAUFEY_GTK4
+
+// GTK 4: a GdkDrag started on the window's surface from the pointer, with
+// the files as a GdkFileList (which GDK offers as text/uri-list). The drag
+// ends with "dnd-finished" after a drop, or "cancel".
+struct LinuxDrag {
+  std::unique_ptr<DragOutRequest> req;
+  GdkDrag* drag = nullptr;
+  gulong performed_id = 0, finished_id = 0, cancel_id = 0;
+  bool performed = false;
+};
+
+LinuxDrag* g_drag = nullptr;
+
+void EndDrag(int result) {
+  LinuxDrag* d = g_drag;
+  if (!d)
+    return;
+  g_drag = nullptr;
+  if (d->drag) {
+    if (d->performed_id)
+      g_signal_handler_disconnect(d->drag, d->performed_id);
+    if (d->finished_id)
+      g_signal_handler_disconnect(d->drag, d->finished_id);
+    if (d->cancel_id)
+      g_signal_handler_disconnect(d->drag, d->cancel_id);
+    g_object_unref(d->drag);
+  }
+  d->req->Finish(result);
+  delete d;
+}
+
+void OnDropPerformed(GdkDrag* drag, gpointer) {
+  if (g_drag && drag == g_drag->drag)
+    g_drag->performed = true;
+}
+
+void OnDndFinished(GdkDrag* drag, gpointer) {
+  if (g_drag && drag == g_drag->drag)
+    EndDrag(g_drag->performed ? LAUFEY_DRAG_RESULT_DROPPED
+                              : LAUFEY_DRAG_RESULT_CANCELLED);
+}
+
+void OnDragCancel(GdkDrag* drag, GdkDragCancelReason, gpointer) {
+  if (g_drag && drag == g_drag->drag)
+    EndDrag(LAUFEY_DRAG_RESULT_CANCELLED);
+}
+
+// The seat's pointer and where it is on `surface`, with the buttons held.
+GdkDevice* PointerOn(GdkDisplay* display, GdkSurface* surface, double* x,
+                     double* y, GdkModifierType* mask) {
+  GdkSeat* seat = gdk_display_get_default_seat(display);
+  GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
+  *x = *y = 0;
+  *mask = static_cast<GdkModifierType>(0);
+  if (pointer)
+    gdk_surface_get_device_position(surface, pointer, x, y, mask);
+  return pointer;
+}
+
+// Whether a Wayland drag has an origin: see the GTK 3 PointerOverOwnSurface
+// below. GDK 4 names the surface under the pointer the same way.
+bool PointerOverOwnSurface(GdkDevice* pointer) {
+  return pointer &&
+         gdk_device_get_surface_at_position(pointer, nullptr, nullptr);
+}
+
+}  // namespace
+
+bool CanStartFileDragLinux() {
+  bool ok = false;
+  GtkRunSync([&] { ok = gdk_display_get_default() != nullptr; });
+  return ok;
+}
+
+void StartFileDragLinux(std::function<void*()> source_widget,
+                        DragOutRequest* req) {
+  GtkRunAsync([source_widget, req] {
+    GtkWidget* widget =
+        source_widget ? static_cast<GtkWidget*>(source_widget()) : nullptr;
+    std::unique_ptr<DragOutRequest> owned(req);
+    GdkDisplay* display = gdk_display_get_default();
+    GdkSurface* surface = widget ? laufey_gtk::SurfaceOf(widget) : nullptr;
+    // A window that closed meanwhile, or no window: GDK 4 drags from a
+    // surface (GTK 3's windowless source was for CEF, which is never GTK 4).
+    if (!display || g_drag || !surface) {
+      owned->Finish(LAUFEY_DRAG_RESULT_FAILED);
+      return;
+    }
+    double x = 0, y = 0;
+    GdkModifierType mask = static_cast<GdkModifierType>(0);
+    GdkDevice* pointer = PointerOn(display, surface, &x, &y, &mask);
+    // As in GTK 3: X11 needs the button held, and Wayland (which reports no
+    // pointer state outside an event) a surface of ours under the pointer.
+    if (!pointer || (IsWayland(display) ? !PointerOverOwnSurface(pointer)
+                                        : !(mask & GDK_BUTTON1_MASK))) {
+      owned->Finish(LAUFEY_DRAG_RESULT_FAILED);
+      return;
+    }
+    GSList* files = nullptr;
+    for (const auto& p : owned->paths)
+      files = g_slist_prepend(files, g_file_new_for_path(p.c_str()));
+    files = g_slist_reverse(files);
+    GdkFileList* list = gdk_file_list_new_from_list(files);
+    g_slist_free_full(files, g_object_unref);
+    GdkContentProvider* content =
+        gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST, list);
+    g_boxed_free(GDK_TYPE_FILE_LIST, list);
+
+    auto* d = new LinuxDrag();
+    d->req = std::move(owned);
+    g_drag = d;
+    d->drag =
+        gdk_drag_begin(surface, pointer, content, GDK_ACTION_COPY, x, y);
+    g_object_unref(content);
+    if (!d->drag) {
+      EndDrag(LAUFEY_DRAG_RESULT_FAILED);
+      return;
+    }
+    d->performed_id = g_signal_connect(d->drag, "drop-performed",
+                                       G_CALLBACK(OnDropPerformed), nullptr);
+    d->finished_id = g_signal_connect(d->drag, "dnd-finished",
+                                      G_CALLBACK(OnDndFinished), nullptr);
+    d->cancel_id =
+        g_signal_connect(d->drag, "cancel", G_CALLBACK(OnDragCancel), nullptr);
+
+    GdkPaintable* icon = nullptr;
+    int hot_x = 0, hot_y = 0;
+    if (!d->req->icon_png.empty()) {
+      GBytes* bytes =
+          g_bytes_new(d->req->icon_png.data(), d->req->icon_png.size());
+      if (GdkTexture* texture = gdk_texture_new_from_bytes(bytes, nullptr)) {
+        hot_x = gdk_texture_get_width(texture) / 2;
+        hot_y = gdk_texture_get_height(texture) / 2;
+        icon = GDK_PAINTABLE(texture);
+      }
+      g_bytes_unref(bytes);
+    }
+    if (!icon) {
+      icon = GDK_PAINTABLE(gtk_icon_theme_lookup_icon(
+          gtk_icon_theme_get_for_display(display), "text-x-generic", nullptr,
+          32, 1, GTK_TEXT_DIR_NONE, static_cast<GtkIconLookupFlags>(0)));
+    }
+    if (icon) {
+      gtk_drag_icon_set_from_paintable(d->drag, icon, hot_x, hot_y);
+      g_object_unref(icon);
+    }
+  });
+}
+
+#else  // GTK 3
+
 struct LinuxDrag {
   std::unique_ptr<DragOutRequest> req;
   GtkWidget* source = nullptr;
@@ -461,6 +623,8 @@ void StartFileDragLinux(std::function<void*()> source_widget,
   });
 }
 
+#endif  // LAUFEY_GTK4
+
 // ===========================================================================
 // File dialogs
 // ===========================================================================
@@ -524,6 +688,13 @@ class LinuxFileDialog : public FileDialogPlatform {
       return false;
     GtkFileChooser* chooser = GTK_FILE_CHOOSER(native_);
     gtk_file_chooser_set_select_multiple(chooser, req_.Multiple());
+#if LAUFEY_GTK4
+    // GTK 4's chooser has no show-hidden, local-only or overwrite
+    // confirmation switch: hidden files are the user's toggle (Ctrl+H), it
+    // lists local files, and it always confirms an overwrite.
+    if (req_.kind == LAUFEY_FILE_DIALOG_SAVE)
+      gtk_file_chooser_set_create_folders(chooser, TRUE);
+#else
     gtk_file_chooser_set_show_hidden(
         chooser, (req_.flags & LAUFEY_FILE_DIALOG_SHOW_HIDDEN) != 0);
     gtk_file_chooser_set_local_only(chooser, TRUE);
@@ -532,6 +703,7 @@ class LinuxFileDialog : public FileDialogPlatform {
           chooser, (req_.flags & LAUFEY_FILE_DIALOG_NO_OVERWRITE_CONFIRM) == 0);
       gtk_file_chooser_set_create_folders(chooser, TRUE);
     }
+#endif
     if (action != GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER) {
       for (const auto& f : req_.filters) {
         GtkFileFilter* filter = gtk_file_filter_new();
@@ -549,7 +721,7 @@ class LinuxFileDialog : public FileDialogPlatform {
     std::string dir, name;
     SplitDefaultPath(req_.default_path, &dir, &name);
     if (!dir.empty())
-      gtk_file_chooser_set_current_folder(chooser, dir.c_str());
+      SetFolder(chooser, dir);
     if (!name.empty() && req_.kind == LAUFEY_FILE_DIALOG_SAVE)
       gtk_file_chooser_set_current_name(chooser, name.c_str());
     g_signal_connect(native_, "response", G_CALLBACK(OnResponseThunk), this);
@@ -578,11 +750,26 @@ class LinuxFileDialog : public FileDialogPlatform {
         std::string dir, name;
         SplitDefaultPath(path, &dir, &name);
         if (!dir.empty())
-          gtk_file_chooser_set_current_folder(chooser, dir.c_str());
+          SetFolder(chooser, dir);
         if (!name.empty())
           gtk_file_chooser_set_current_name(chooser, name.c_str());
+#if LAUFEY_GTK4
+        // As below: GTK 4 changes folder some main-loop turns later.
+        test_path_ = path;
+#endif
       } else {
+#if LAUFEY_GTK4
+        // GTK 4's chooser selects a file from outside only once its folder
+        // has loaded, some main-loop turns later, and says nothing when it
+        // has: the dialog is pointed at the path, and the path itself is
+        // what the accept reports (test_path_).
+        GFile* file = g_file_new_for_path(path.c_str());
+        gtk_file_chooser_set_file(chooser, file, nullptr);
+        g_object_unref(file);
+        test_path_ = path;
+#else
         gtk_file_chooser_set_filename(chooser, path.c_str());
+#endif
       }
     }
     // The chooser loads the folder asynchronously before the selection is
@@ -594,6 +781,16 @@ class LinuxFileDialog : public FileDialogPlatform {
   }
 
  private:
+  static void SetFolder(GtkFileChooser* chooser, const std::string& dir) {
+#if LAUFEY_GTK4
+    GFile* folder = g_file_new_for_path(dir.c_str());
+    gtk_file_chooser_set_current_folder(chooser, folder, nullptr);
+    g_object_unref(folder);
+#else
+    gtk_file_chooser_set_current_folder(chooser, dir.c_str());
+#endif
+  }
+
   static gboolean AcceptNowThunk(gpointer data) {
     auto* self = static_cast<LinuxFileDialog*>(data);
     self->accept_timer_ = 0;
@@ -621,7 +818,24 @@ class LinuxFileDialog : public FileDialogPlatform {
       accept_timer_ = 0;
     }
     std::vector<std::string> paths;
-    if (response == GTK_RESPONSE_ACCEPT) {
+    if (response == GTK_RESPONSE_ACCEPT && !test_path_.empty()) {
+      paths.push_back(test_path_);
+    } else if (response == GTK_RESPONSE_ACCEPT) {
+#if LAUFEY_GTK4
+      GListModel* files = gtk_file_chooser_get_files(GTK_FILE_CHOOSER(native_));
+      guint n = files ? g_list_model_get_n_items(files) : 0;
+      for (guint i = 0; i < n; i++) {
+        GFile* file = G_FILE(g_list_model_get_item(files, i));
+        if (gchar* path = file ? g_file_get_path(file) : nullptr) {
+          paths.emplace_back(path);
+          g_free(path);
+        }
+        if (file)
+          g_object_unref(file);
+      }
+      if (files)
+        g_object_unref(files);
+#else
       GSList* files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(native_));
       for (GSList* l = files; l; l = l->next) {
         if (l->data)
@@ -629,6 +843,7 @@ class LinuxFileDialog : public FileDialogPlatform {
         g_free(l->data);
       }
       g_slist_free(files);
+#endif
     }
     FileDialogFinish(id_,
                      response == GTK_RESPONSE_ACCEPT
@@ -641,6 +856,8 @@ class LinuxFileDialog : public FileDialogPlatform {
   GtkWindow* parent_;
   FileDialogRequest req_;
   GtkFileChooserNative* native_ = nullptr;
+  // GTK 4 only: the path TestAccept was given.
+  std::string test_path_;
   bool done_ = false;
   guint accept_timer_ = 0;
 };
@@ -715,11 +932,42 @@ void WithPortalFileChooserVersion(std::function<void(uint32_t)> then) {
 // "wayland:<handle>" once GDK has exported the toplevel (xdg-foreign); "" for
 // none. Calls `done` exactly once, on the GTK thread.
 void PortalParentFor(GtkWindow* window, std::function<void(std::string)> done) {
-  GdkWindow* gdk = window ? gtk_widget_get_window(GTK_WIDGET(window)) : nullptr;
+  LaufeyGdkSurface* gdk =
+      window ? laufey_gtk::SurfaceOf(GTK_WIDGET(window)) : nullptr;
   if (!gdk) {
     done("");
     return;
   }
+#if LAUFEY_GTK4
+#ifdef GDK_WINDOWING_X11
+  if (GDK_IS_X11_SURFACE(gdk)) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "x11:%lx",
+                  static_cast<unsigned long>(gdk_x11_surface_get_xid(gdk)));
+    done(buf);
+    return;
+  }
+#endif
+#ifdef GDK_WINDOWING_WAYLAND
+  if (GDK_IS_WAYLAND_TOPLEVEL(gdk)) {
+    auto* pending = new std::function<void(std::string)>(std::move(done));
+    if (gdk_wayland_toplevel_export_handle(
+            GDK_TOPLEVEL(gdk),
+            [](GdkToplevel*, const char* handle, gpointer data) {
+              std::unique_ptr<std::function<void(std::string)>> d(
+                  static_cast<std::function<void(std::string)>*>(data));
+              (*d)(handle ? std::string("wayland:") + handle : std::string());
+            },
+            pending, nullptr)) {
+      return;
+    }
+    // No xdg-foreign on this compositor: an app-level dialog.
+    std::unique_ptr<std::function<void(std::string)>> d(pending);
+    (*d)("");
+    return;
+  }
+#endif
+#else  // GTK 3
 #ifdef GDK_WINDOWING_X11
   if (GDK_IS_X11_WINDOW(gdk)) {
     char buf[32];
@@ -748,6 +996,7 @@ void PortalParentFor(GtkWindow* window, std::function<void(std::string)> done) {
     return;
   }
 #endif
+#endif  // LAUFEY_GTK4
   done("");
 }
 
@@ -794,14 +1043,18 @@ struct PortalRequest {
   guint subscription = 0;
   bool done = false;
   bool cancelled = false;         // closed before the portal answered
-  GdkWindow* exported = nullptr;  // a Wayland export to drop at the end
+  LaufeyGdkSurface* exported = nullptr;  // a Wayland export to drop at the end
 
   ~PortalRequest() {
     if (subscription)
       g_dbus_connection_signal_unsubscribe(bus, subscription);
 #ifdef GDK_WINDOWING_WAYLAND
     if (exported) {
+#if LAUFEY_GTK4
+      gdk_wayland_toplevel_unexport_handle(GDK_TOPLEVEL(exported));
+#else
       gdk_wayland_window_unexport_handle(exported);
+#endif
       g_object_unref(exported);
     }
 #endif
@@ -977,9 +1230,9 @@ class LinuxChooserDialog : public FileDialogPlatform {
     PortalParentFor(parent, [this, alive, state, parent](std::string handle) {
 #ifdef GDK_WINDOWING_WAYLAND
       if (handle.rfind("wayland:", 0) == 0 && parent) {
-        GdkWindow* gdk = gtk_widget_get_window(GTK_WIDGET(parent));
+        LaufeyGdkSurface* gdk = laufey_gtk::SurfaceOf(GTK_WIDGET(parent));
         if (gdk)
-          state->exported = static_cast<GdkWindow*>(g_object_ref(gdk));
+          state->exported = static_cast<LaufeyGdkSurface*>(g_object_ref(gdk));
       }
 #else
       (void)parent;
