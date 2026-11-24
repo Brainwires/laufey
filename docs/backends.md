@@ -670,8 +670,9 @@ What differs in a GTK 4 build:
 - **Window position, keep-above, sticky, the utility type, a maximum size.** GTK
   4 has no API for these. On X11 laufey asks the X server and the window manager
   itself (`_NET_WM_STATE`, `_NET_WM_WINDOW_TYPE`, `WM_NORMAL_HINTS`), so they
-  work as before; a position or state set before a window is shown is applied
-  right after it is mapped (GTK 3 applied it as it mapped). On Wayland they did
+  work as before: a position set before a window is shown goes to the window
+  manager as the user's (`USPosition`) when the window is first mapped, and a
+  state set before then is asked for right after the map. On Wayland they did
   nothing in GTK 3 either, except the maximum size, which GDK 3 gave the
   compositor: in a GTK 4 build a window resized past its maximum on Wayland is
   put back to it afterwards.
