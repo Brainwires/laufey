@@ -32,7 +32,8 @@ static const char kOwn[] =
     "GlicActorUi,AutofillActorMode,LensOverlay,KillOnInvalidNavigationHeaders,"
     "AperitifHelpers";
 static const char kHost[] =
-    "MacAppCodeSignClone,KeychainKeyProviderUserDataDirProtection";
+    "MacAppCodeSignClone,KeychainKeyProviderUserDataDirProtection,"
+    "MacActivateWidgetOnFocusRequest";
 static const std::string kAll = std::string(kQuiet) + "," + kOwn + "," + kHost;
 
 static void TestFeatureListNames() {
@@ -51,7 +52,8 @@ static void TestMerge() {
   EXPECT(CefOwnDisabledFeatures().size() == 5);
   EXPECT((CefHostDisabledFeatures() ==
           Names{"MacAppCodeSignClone",
-                "KeychainKeyProviderUserDataDirProtection"}));
+                "KeychainKeyProviderUserDataDirProtection",
+                "MacActivateWidgetOnFocusRequest"}));
   // The app's own disabled features come first and are kept as written.
   EXPECT(MergeQuietDisabledFeatures("Foo<Trial", "") == "Foo<Trial," + kAll);
   EXPECT(MergeQuietDisabledFeatures("Foo,", "") == "Foo," + kAll);
@@ -149,6 +151,27 @@ static void TestCookieKeyStaysV10() {
                     "KeychainKeyProviderUserDataDirProtection") == 0);
 }
 
+static void TestOverlayFocusNeverActivatesParent() {
+  // macOS, Chromium 158+: with MacActivateWidgetOnFocusRequest on, focusing a
+  // View while its top-level Widget is inactive activates that Widget. A
+  // child web view's overlay window is key while its parent is not, so the
+  // parent took key back on every click into the view (the page lost the
+  // mousedown / mouseup) and kept the keys typed into it
+  // (laufey_cef_network_quiet.h, CefHostDisabledFeatures). Every launch's
+  // --disable-features turns it off, a deep-link launch's included.
+  for (const char* disable : {"", "Foo", kAll.c_str(), kOwn}) {
+    const Names names =
+        FeatureListNames(MergeQuietDisabledFeatures(disable, ""));
+    EXPECT(std::count(names.begin(), names.end(),
+                      "MacActivateWidgetOnFocusRequest") == 1);
+  }
+  // An app that enables it keeps it.
+  const Names kept = FeatureListNames(
+      MergeQuietDisabledFeatures("", "MacActivateWidgetOnFocusRequest"));
+  EXPECT(std::count(kept.begin(), kept.end(),
+                    "MacActivateWidgetOnFocusRequest") == 0);
+}
+
 static void TestGaiaUrl() {
   // An http(s) origin with no path: what Chromium's --gaia-url accepts.
   EXPECT(std::string(kCefQuietGaiaUrl) == "https://localhost:9");
@@ -205,6 +228,7 @@ int main() {
   TestDeepLinkKeepsCefDefaults();
   TestNoCodeSignClone();
   TestCookieKeyStaysV10();
+  TestOverlayFocusNeverActivatesParent();
   TestGaiaUrl();
   TestLocalHunspellDictionaries();
   TestDictionariesToSeed();

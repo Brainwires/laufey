@@ -106,6 +106,31 @@ const std::vector<std::string>& CefOwnDisabledFeatures();
 //     Chrome's default one, and the app's own item already keeps another
 //     app's (or Chrome's) launch from its key.
 //
+//   MacActivateWidgetOnFocusRequest  (macOS, Chromium 158+;
+//   ui/views/views_features.cc, ui/views/focus/focus_manager.cc,
+//   ui/views/widget/native_widget_mac.mm)
+//     On by default from Chromium 158: FocusManager::SetFocusedViewWithReason
+//     activates (makes key) the top-level Widget when a View is focused while
+//     that Widget is inactive. Up to Chromium 156 that branch was compiled out
+//     on macOS. A child web view (child_webview.cc) is a CEF overlay: a
+//     TYPE_CONTROL child Widget in a child NSWindow of the laufey window,
+//     which shares the top-level Widget's FocusManager. laufey makes the
+//     overlay's NSWindow key on a mouse-down (before AppKit dispatches the
+//     click) and on focus(); the parent then resigns key, the FocusManager
+//     stores and clears its focus, and the overlay Widget's activation
+//     restores it (NativeWidgetMac::OnWindowKeyStatusChanged). With the
+//     feature on, that restore finds the top-level Widget inactive and calls
+//     Widget::Activate() on it: the parent window takes key back from the
+//     overlay at once. AppKit then treats the mouse-down as the click that
+//     makes the overlay key, and RenderWidgetHostViewCocoa doesn't accept
+//     first mouse, so the page gets no mousedown / mouseup (moves and wheels,
+//     which need no key window, still reach it), and keys typed afterwards go
+//     to the parent window's page instead of the focused web view. Off, a
+//     View in an inactive Widget is focused without activating it, as in
+//     Chromium 156. Windows and Linux never had the macOS exemption (their
+//     overlays are Aura children of the window, not windows of their own), so
+//     the name is unknown and ignored there.
+//
 // Unknown feature names are ignored, so the list is the same everywhere.
 const std::vector<std::string>& CefHostDisabledFeatures();
 

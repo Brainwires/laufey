@@ -37,10 +37,12 @@ const std::vector<std::string>& CefHostDisabledFeatures() {
   // laufey_cef_network_quiet.h: a launch right after another one must not
   // resolve its executable's path into the previous launch's dying clone,
   // and cookies stay under the "v10" key laufey's keychain item and its
-  // migration (laufey_cef_keychain.h) are built on.
+  // migration (laufey_cef_keychain.h) are built on, and focusing a child web
+  // view's overlay never hands the key window back to its parent window.
   static const std::vector<std::string> features = {
       "MacAppCodeSignClone",
       "KeychainKeyProviderUserDataDirProtection",
+      "MacActivateWidgetOnFocusRequest",
   };
   return features;
 }

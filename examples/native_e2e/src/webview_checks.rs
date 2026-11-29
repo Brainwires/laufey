@@ -11,7 +11,9 @@
 //! A backend without web views (Winit) must say so and refuse to create one.
 //! Evaluate also runs on a page whose CSP refuses eval; BLUR and hiding a
 //! focused view hand the focus back with their FOCUS "reason"; "forwardKeys"
-//! entries marked '!' are accepted where reported.
+//! entries marked '!' are accepted where reported. On macOS CEF a click
+//! into a view reaches its page and leaves the view's overlay window key,
+//! and a key typed then reaches the view's page (input_reaches_view).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -29,6 +31,16 @@ const PAGE_A: &str = "<!doctype html><title>webview-a</title>\
 <script>console.warn('webview-a says hi')</script>\
 <a id=next href=\"/b\">next</a>";
 const PAGE_B: &str = "<!doctype html><title>webview-b</title><p>b</p>";
+// A text field filling the view; the page counts its mouse-downs and -ups in
+// a data attribute (evaluate runs in an isolated world: the page's globals
+// are not visible there, its DOM is).
+const PAGE_INPUT: &str = "<!doctype html><title>webview-input</title>\
+<body style=\"margin:0\"><input id=t style=\"box-sizing:border-box;\
+width:100%;height:100vh;font-size:40px\"><script>\
+const g={mousedown:0,mouseup:0};\
+const put=()=>document.documentElement.dataset.got=JSON.stringify(g);\
+addEventListener('mousedown',()=>{g.mousedown++;put()},true);\
+addEventListener('mouseup',()=>{g.mouseup++;put()},true);put();</script>";
 // Served with a CSP that refuses eval (and every script).
 const PAGE_CSP: &str = "<!doctype html><title>webview-csp</title><p>csp</p>";
 const CSP_HEADER: &str =
@@ -59,6 +71,8 @@ fn serve() -> Option<String> {
         let path = line.split_whitespace().nth(1).unwrap_or("/");
         let (body, extra) = if path.starts_with("/b") {
           (PAGE_B, "")
+        } else if path.starts_with("/input") {
+          (PAGE_INPUT, "")
         } else if path.starts_with("/csp") {
           (PAGE_CSP, CSP_HEADER)
         } else {
@@ -352,6 +366,8 @@ pub async fn run(w: &Window) {
   }
 
   focus_reasons(view, &events, caps).await;
+
+  input_reaches_view(w, &base, caps).await;
 
   if caps.capture() {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -780,6 +796,122 @@ async fn focus_reasons(
     "[e2e] INFO focus events in the focus checks: {}",
     count(events, WebViewEventKind::FocusChange) - before
   );
+}
+
+/// macOS CEF: a click into a web view reaches its page and leaves the view's
+/// overlay window key, and a key typed then reaches the page, never the
+/// window's own page. Chromium 158 turned on MacActivateWidgetOnFocusRequest,
+/// which gave the key window back to the laufey window as soon as the
+/// overlay became key: AppKit then took the mouse-down as the click that
+/// activates the overlay (the page saw no mousedown / mouseup) and the keys
+/// went to the window (laufey_cef_network_quiet.h, CefHostDisabledFeatures).
+/// Input goes through -[NSApplication sendEvent:] (no Post Event permission
+/// needed) to the window the window server would pick at the point.
+#[cfg(target_os = "macos")]
+async fn input_reaches_view(
+  w: &Window,
+  base: &str,
+  caps: laufey::WebViewCapabilities,
+) {
+  use crate::overlay_checks::mac;
+  if caps.engine() != Some(laufey::WebViewEngine::Cef) || !caps.evaluate() {
+    na("input into a web view (macOS CEF with evaluate only)");
+    return;
+  }
+  let (events, sink) = recorder();
+  let (bx, by, bw, bh) = (40.0, 50.0, 320.0, 120.0);
+  let Ok(view) = laufey::create_webview(
+    w.id(),
+    &WebViewOptions {
+      url: format!("{base}/input"),
+      bounds: bounds(bx, by, bw, bh),
+      partition: Some("ephemeral:e2e-input".into()),
+      ..Default::default()
+    },
+    sink,
+  ) else {
+    check("input into a web view: create_webview", false);
+    return;
+  };
+  if !saw(&events, WebViewEventKind::Load, "\"complete\"", 20).await {
+    check("input into a web view: its page loads", false);
+    view.close();
+    return;
+  }
+  // The window in front and the app active, as a person clicking it.
+  w.focus();
+  for _ in 0..40 {
+    if mac::app_active() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  if !mac::app_active() {
+    na("input into a web view (the app never became active here)");
+    view.close();
+    return;
+  }
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let (ix, iy) = w.get_inner_position();
+  let (sx, sy) = (ix as f64 + bx + bw / 2.0, iy as f64 + by + bh / 2.0);
+  let clicked =
+    laufey::spawn_on_ui_thread(move || mac::click_at_screen(sx, sy))
+      .await
+      .ok()
+      .flatten();
+  let Some(click) = clicked else {
+    na("input into a web view (another app's window covers it)");
+    view.close();
+    return;
+  };
+  eprintln!("[e2e] INFO click into a web view: {click:?}");
+  check(
+    "macOS CEF: a web view is drawn in an overlay window of its own",
+    click.child_window,
+  );
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let key_later =
+    laufey::spawn_on_ui_thread(move || mac::key_at_screen(sx, sy))
+      .await
+      .unwrap_or(false);
+  check(
+    "a click into a web view leaves its overlay window key (the laufey \
+window never takes it back)",
+    click.key_before_click && click.key_after_click && key_later,
+  );
+  let got = evaluate(view, "document.documentElement.dataset.got || ''")
+    .await
+    .unwrap_or_default();
+  eprintln!("[e2e] INFO the web view's page counted {got}");
+  check(
+    "a click into a web view reaches its page (mousedown and mouseup)",
+    got.contains("mousedown\\\":1") && got.contains("mouseup\\\":1"),
+  );
+  // The click focused the text field; type "k" (kVK_ANSI_K).
+  let typed = laufey::spawn_on_ui_thread(|| mac::type_key(c"k", 40))
+    .await
+    .unwrap_or(false);
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let value = evaluate(view, "document.getElementById('t').value")
+    .await
+    .unwrap_or_default();
+  eprintln!("[e2e] INFO the web view's text field holds {value}");
+  check(
+    "a key typed after a click into a web view reaches its page",
+    typed && value == "\"k\"",
+  );
+  // Give the keyboard back to the window's page for the checks after this.
+  view.blur();
+  view.close();
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn input_reaches_view(
+  _w: &Window,
+  _base: &str,
+  _caps: laufey::WebViewCapabilities,
+) {
+  na("input into a web view (a macOS CEF check)");
 }
 
 /// LAUFEY_E2E_ONLY=devtools-off: with the app's DevTools off a web view's
