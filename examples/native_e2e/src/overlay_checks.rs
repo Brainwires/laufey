@@ -923,6 +923,232 @@ context:eventNumber:clickCount:pressure:"
     true
   }
 
+  /// The app's window the window server would hand a click at (x, y)
+  /// (laufey's top-left screen points): the frontmost window under the point
+  /// (`+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`), and
+  /// the point in its own coordinates (from its bottom-left). A child web
+  /// view's overlay window on CEF, the view's window itself elsewhere. None
+  /// when the frontmost window there is another app's. Main thread.
+  fn window_at_screen(x: f64, y: f64) -> Option<(*mut c_void, CGPoint)> {
+    unsafe {
+      let height = CGDisplayBounds(CGMainDisplayID()).size.height;
+      let screen = CGPoint { x, y: height - y };
+      let at: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        CGPoint,
+        isize,
+      ) -> isize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+      let number = at(
+        objc_getClass(c"NSWindow".as_ptr()),
+        sel_registerName(
+          c"windowNumberAtPoint:belowWindowWithWindowNumber:".as_ptr(),
+        ),
+        screen,
+        0,
+      );
+      let app = send0(
+        objc_getClass(c"NSApplication".as_ptr()),
+        c"sharedApplication",
+      );
+      let by_number: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        isize,
+      ) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+      let window = by_number(
+        app,
+        sel_registerName(c"windowWithWindowNumber:".as_ptr()),
+        number,
+      );
+      if window.is_null() {
+        return None;
+      }
+      let convert: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        CGPoint,
+      ) -> CGPoint =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+      let local = convert(
+        window,
+        sel_registerName(c"convertPointFromScreen:".as_ptr()),
+        screen,
+      );
+      Some((window, local))
+    }
+  }
+
+  /// What `click_at_screen` found and did.
+  #[derive(Debug, Clone, Copy)]
+  pub struct ScreenClick {
+    /// The window under the point is a child window (a CEF web view's
+    /// overlay), not the laufey window itself.
+    pub child_window: bool,
+    /// That window was key right after it was made key, before the click.
+    pub key_before_click: bool,
+    /// It was still key after the click.
+    pub key_after_click: bool,
+  }
+
+  /// A left click at (x, y), laufey's top-left screen points, as a person's:
+  /// the window under the point (window_at_screen) is made key, as the
+  /// backends do on a mouse-down (laufey's CEF backend makes a web view's
+  /// overlay key before AppKit dispatches the click), then a mouse-down and a
+  /// mouse-up built as the window server delivers them go through
+  /// `-[NSApplication sendEvent:]`, as app_click. A window that is not key
+  /// when the mouse-down arrives takes it as the click that activates it:
+  /// the page never sees it. None when another app's window is in front.
+  /// Main thread.
+  pub fn click_at_screen(x: f64, y: f64) -> Option<ScreenClick> {
+    let (window, local) = window_at_screen(x, y)?;
+    unsafe {
+      let app = send0(
+        objc_getClass(c"NSApplication".as_ptr()),
+        c"sharedApplication",
+      );
+      let child_window = !send0(window, c"parentWindow").is_null();
+      send0(window, c"makeKeyWindow");
+      let key_before_click = send_bool(window, c"isKeyWindow");
+      let number = send_usize(window, c"windowNumber") as isize;
+      let uptime = send_f64(
+        send0(objc_getClass(c"NSProcessInfo".as_ptr()), c"processInfo"),
+        c"systemUptime",
+      );
+      #[allow(clippy::type_complexity)]
+      let make: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        CGPoint,
+        usize,
+        f64,
+        isize,
+        *mut c_void,
+        isize,
+        isize,
+        f32,
+      ) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+      let sel = sel_registerName(
+        c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:\
+context:eventNumber:clickCount:pressure:"
+          .as_ptr(),
+      );
+      let class = objc_getClass(c"NSEvent".as_ptr());
+      // NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp.
+      for (i, kind) in [1usize, 2].into_iter().enumerate() {
+        let event = make(
+          class,
+          sel,
+          kind,
+          local,
+          0,
+          uptime + i as f64 * 0.05,
+          number,
+          std::ptr::null_mut(),
+          0,
+          1,
+          if kind == 1 { 1.0 } else { 0.0 },
+        );
+        if event.is_null() {
+          return None;
+        }
+        send_ptr(app, c"sendEvent:", event);
+      }
+      Some(ScreenClick {
+        child_window,
+        key_before_click,
+        key_after_click: send_bool(window, c"isKeyWindow"),
+      })
+    }
+  }
+
+  /// Whether the window under (x, y) (window_at_screen) is the key window.
+  /// Main thread.
+  pub fn key_at_screen(x: f64, y: f64) -> bool {
+    window_at_screen(x, y)
+      .is_some_and(|(window, _)| unsafe { send_bool(window, c"isKeyWindow") })
+  }
+
+  /// Types `chars` (one key, no modifiers; `key_code` its virtual key code)
+  /// through `-[NSApplication sendEvent:]`: a key-down and a key-up built as
+  /// the window server delivers them, which AppKit hands to the key window.
+  /// False when there is no key window. Main thread.
+  pub fn type_key(chars: &CStr, key_code: u16) -> bool {
+    unsafe {
+      let app = send0(
+        objc_getClass(c"NSApplication".as_ptr()),
+        c"sharedApplication",
+      );
+      let key_window = send0(app, c"keyWindow");
+      if key_window.is_null() {
+        return false;
+      }
+      let number = send_usize(key_window, c"windowNumber") as isize;
+      let uptime = send_f64(
+        send0(objc_getClass(c"NSProcessInfo".as_ptr()), c"processInfo"),
+        c"systemUptime",
+      );
+      let string_with: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_char,
+      ) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+      let text = string_with(
+        objc_getClass(c"NSString".as_ptr()),
+        sel_registerName(c"stringWithUTF8String:".as_ptr()),
+        chars.as_ptr(),
+      );
+      #[allow(clippy::type_complexity)]
+      let make: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        CGPoint,
+        usize,
+        f64,
+        isize,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        bool,
+        u16,
+      ) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+      let sel = sel_registerName(
+        c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:\
+context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"
+          .as_ptr(),
+      );
+      let class = objc_getClass(c"NSEvent".as_ptr());
+      // NSEventTypeKeyDown, NSEventTypeKeyUp.
+      for (i, kind) in [10usize, 11].into_iter().enumerate() {
+        let event = make(
+          class,
+          sel,
+          kind,
+          CGPoint { x: 0.0, y: 0.0 },
+          0,
+          uptime + i as f64 * 0.05,
+          number,
+          std::ptr::null_mut(),
+          text,
+          text,
+          false,
+          key_code,
+        );
+        if event.is_null() {
+          return false;
+        }
+        send_ptr(app, c"sendEvent:", event);
+      }
+      true
+    }
+  }
+
   /// Posts a left click where the cursor is (needs the Post Event
   /// permission; without it the events are dropped). Any thread.
   pub fn post_click_at_cursor() {

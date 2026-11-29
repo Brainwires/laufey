@@ -451,6 +451,25 @@ index. What CEF 157 and 158 changed for the host:
   reading the default profile's cookies. A laufey profile is never Chrome's
   default one, and the app's own keychain item already keeps other programs away
   from its key.
+- Chromium 158 turns on `MacActivateWidgetOnFocusRequest` (macOS,
+  `ui/views/views_features.cc`). Up to Chromium 156 `FocusManager` never
+  activated an inactive widget on macOS when one of its views took the focus;
+  with the feature it does (`FocusManager::SetFocusedViewWithReason`). A child
+  web view is a CEF overlay: a child widget in a child `NSWindow` of the laufey
+  window, sharing the window's `FocusManager`. When laufey made the overlay key
+  (on a mouse-down, and on `focus()`), the overlay's activation restored the
+  stored focus, found the laufey window's widget inactive and activated it, so
+  the laufey window took the key window straight back. AppKit then took the
+  mouse-down as the click that makes the overlay key
+  (`RenderWidgetHostViewCocoa` doesn't accept first mouse), so the view's page
+  got no `mousedown` / `mouseup` while moves and wheels still reached it, and
+  keys typed into a focused view went to the window's own page. The packaged app
+  e2e on both Mac architectures failed four web view input checks.
+  `CefHostDisabledFeatures()` now disables the feature, which restores Chromium
+  156's behavior; the native e2e's `input_reaches_view` (`webview_checks.rs`)
+  clicks into a view and types into it on macOS CEF. Windows and Linux always
+  activated the widget this way, and their overlays are Aura children of the
+  window rather than windows of their own, so they are unaffected.
 - API 15800 is additive for the host: a new `CefInputHandler`
   (`CefClient::GetInputHandler`), `CefBrowserHost::SendKeyboardEvent` /
   `SendMouseEvent` / `SendGestureEvent` / `SendWheelEvent` taking the new
