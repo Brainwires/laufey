@@ -434,6 +434,23 @@ index. What CEF 157 and 158 changed for the host:
   launch's strip drops it with the rest of `--disable-features`, so
   `CefOwnDisabledFeatures()` now re-adds it (on every platform; Chromium ignores
   a feature name it doesn't know).
+- Chromium 158 turns on `KeychainKeyProviderUserDataDirProtection` (macOS,
+  `chrome/common/chrome_features.cc`). With it, a browser whose user data
+  directory isn't Chrome's default one, which is every laufey profile, marks the
+  `v10` cookie key unavailable (`UnavailableKeyProvider("v10")` in
+  `chrome/browser/browser_process_impl.cc`). It encrypts new cookies under a
+  `v11` key derived from the same keychain password with the PBKDF2 salt
+  `pepper` instead of `saltysalt`. Two things broke. Cookies an earlier laufey
+  wrote no longer opened. And the move from the mock keychain to the app's own
+  `"<app id> Safe Storage"` item re-keys only `v10` rows, so it moved none and
+  the profile's cookies were lost at the switch (`native-e2e-keychain.sh`: "0
+  moved from the mock keychain", then no cookie; `storage-e2e-run.sh`: the
+  stored cookie had a `v11` prefix). `CefHostDisabledFeatures()` now disables
+  the feature, so the key stays `v10`, as in Chromium 156. An app that enables
+  the feature keeps it. The protection keeps a non-default Chrome profile from
+  reading the default profile's cookies. A laufey profile is never Chrome's
+  default one, and the app's own keychain item already keeps other programs away
+  from its key.
 - API 15800 is additive for the host: a new `CefInputHandler`
   (`CefClient::GetInputHandler`), `CefBrowserHost::SendKeyboardEvent` /
   `SendMouseEvent` / `SendGestureEvent` / `SendWheelEvent` taking the new

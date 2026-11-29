@@ -90,6 +90,22 @@ const std::vector<std::string>& CefOwnDisabledFeatures();
 //     bundle in place (laufey has no updater of its own, docs/
 //     distribution.md).
 //
+//   KeychainKeyProviderUserDataDirProtection  (macOS, Chromium 158+;
+//   chrome/browser/browser_process_impl.cc, chrome/common/chrome_features.cc)
+//     On by default from Chromium 158: a browser whose user data directory
+//     is not Chrome's default one (every laufey profile) marks the "v10"
+//     OSCrypt key unavailable and encrypts with a "v11" key, derived from the
+//     same keychain password with the PBKDF2 salt "pepper" instead of
+//     "saltysalt". Cookies a Chromium 156 laufey wrote ("v10") would no
+//     longer open, laufey's move from the mock keychain to the app's own
+//     "<app id> Safe Storage" item (MigrateCefCookiesToAppKeychain) re-keys
+//     only "v10" rows, so a profile's cookies were lost at that switch, and
+//     platform_features' "basic" (the mock-keychain key) would describe the
+//     wrong key. The protection keeps a non-default Chrome profile from
+//     reading the default profile's cookies; a laufey app's profile is never
+//     Chrome's default one, and the app's own item already keeps another
+//     app's (or Chrome's) launch from its key.
+//
 // Unknown feature names are ignored, so the list is the same everywhere.
 const std::vector<std::string>& CefHostDisabledFeatures();
 

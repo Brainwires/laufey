@@ -31,7 +31,8 @@ static const char kQuiet[] =
 static const char kOwn[] =
     "GlicActorUi,AutofillActorMode,LensOverlay,KillOnInvalidNavigationHeaders,"
     "AperitifHelpers";
-static const char kHost[] = "MacAppCodeSignClone";
+static const char kHost[] =
+    "MacAppCodeSignClone,KeychainKeyProviderUserDataDirProtection";
 static const std::string kAll = std::string(kQuiet) + "," + kOwn + "," + kHost;
 
 static void TestFeatureListNames() {
@@ -48,7 +49,9 @@ static void TestMerge() {
   EXPECT(MergeQuietDisabledFeatures("", "") == kAll);
   EXPECT(CefQuietDisabledFeatures().size() == 3);
   EXPECT(CefOwnDisabledFeatures().size() == 5);
-  EXPECT(CefHostDisabledFeatures() == Names{"MacAppCodeSignClone"});
+  EXPECT((CefHostDisabledFeatures() ==
+          Names{"MacAppCodeSignClone",
+                "KeychainKeyProviderUserDataDirProtection"}));
   // The app's own disabled features come first and are kept as written.
   EXPECT(MergeQuietDisabledFeatures("Foo<Trial", "") == "Foo<Trial," + kAll);
   EXPECT(MergeQuietDisabledFeatures("Foo,", "") == "Foo," + kAll);
@@ -124,6 +127,28 @@ static void TestNoCodeSignClone() {
   EXPECT(std::count(kept.begin(), kept.end(), "MacAppCodeSignClone") == 0);
 }
 
+static void TestCookieKeyStaysV10() {
+  // macOS, Chromium 158+: with KeychainKeyProviderUserDataDirProtection on,
+  // a profile outside Chrome's default user data directory (every laufey
+  // profile) seals cookies under a "v11" key (salt "pepper") and treats the
+  // "v10" key as unavailable, so cookies written by an earlier laufey, and
+  // the ones the move to the app's own keychain item re-keys ("v10" only),
+  // no longer open (laufey_cef_network_quiet.h, CefHostDisabledFeatures).
+  // Every launch's --disable-features turns it off, a deep-link launch's
+  // included.
+  for (const char* disable : {"", "Foo", kAll.c_str(), kOwn}) {
+    const Names names =
+        FeatureListNames(MergeQuietDisabledFeatures(disable, ""));
+    EXPECT(std::count(names.begin(), names.end(),
+                      "KeychainKeyProviderUserDataDirProtection") == 1);
+  }
+  // An app that enables it keeps it.
+  const Names kept = FeatureListNames(MergeQuietDisabledFeatures(
+      "", "KeychainKeyProviderUserDataDirProtection"));
+  EXPECT(std::count(kept.begin(), kept.end(),
+                    "KeychainKeyProviderUserDataDirProtection") == 0);
+}
+
 static void TestGaiaUrl() {
   // An http(s) origin with no path: what Chromium's --gaia-url accepts.
   EXPECT(std::string(kCefQuietGaiaUrl) == "https://localhost:9");
@@ -179,6 +204,7 @@ int main() {
   TestMerge();
   TestDeepLinkKeepsCefDefaults();
   TestNoCodeSignClone();
+  TestCookieKeyStaysV10();
   TestGaiaUrl();
   TestLocalHunspellDictionaries();
   TestDictionariesToSeed();
