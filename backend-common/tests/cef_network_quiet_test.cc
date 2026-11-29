@@ -29,7 +29,8 @@ using Names = std::vector<std::string>;
 static const char kQuiet[] =
     "NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch";
 static const char kOwn[] =
-    "GlicActorUi,AutofillActorMode,LensOverlay,KillOnInvalidNavigationHeaders";
+    "GlicActorUi,AutofillActorMode,LensOverlay,KillOnInvalidNavigationHeaders,"
+    "AperitifHelpers";
 static const char kHost[] = "MacAppCodeSignClone";
 static const std::string kAll = std::string(kQuiet) + "," + kOwn + "," + kHost;
 
@@ -46,7 +47,7 @@ static void TestMerge() {
   // Nothing on the command line: every default, in order.
   EXPECT(MergeQuietDisabledFeatures("", "") == kAll);
   EXPECT(CefQuietDisabledFeatures().size() == 3);
-  EXPECT(CefOwnDisabledFeatures().size() == 4);
+  EXPECT(CefOwnDisabledFeatures().size() == 5);
   EXPECT(CefHostDisabledFeatures() == Names{"MacAppCodeSignClone"});
   // The app's own disabled features come first and are kept as written.
   EXPECT(MergeQuietDisabledFeatures("Foo<Trial", "") == "Foo<Trial," + kAll);
@@ -72,9 +73,9 @@ static void TestMerge() {
 // CEF's own default --disable-features entries (features that crash Chrome's
 // browser initialization or break CEF APIs), spelled out here rather than
 // read from CefOwnDisabledFeatures() so a list that loses one fails too.
-static const char* const kCefOwn[] = {"GlicActorUi", "AutofillActorMode",
-                                      "LensOverlay",
-                                      "KillOnInvalidNavigationHeaders"};
+static const char* const kCefOwn[] = {
+    "GlicActorUi", "AutofillActorMode", "LensOverlay",
+    "KillOnInvalidNavigationHeaders", "AperitifHelpers"};
 
 static void TestDeepLinkKeepsCefDefaults() {
   // A deep-link launch whose command line carries --disable-features (a
@@ -97,7 +98,7 @@ static void TestDeepLinkKeepsCefDefaults() {
   // Nothing is lost when the switch survives either (an ordinary launch:
   // CEF's entries are already there and are not repeated).
   EXPECT(FeatureListNames(MergeQuietDisabledFeatures(kOwn, "")).size() ==
-         4 + CefQuietDisabledFeatures().size() +
+         5 + CefQuietDisabledFeatures().size() +
              CefHostDisabledFeatures().size());
 }
 

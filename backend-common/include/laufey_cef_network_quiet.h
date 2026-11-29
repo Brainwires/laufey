@@ -50,20 +50,24 @@ namespace laufey_common {
 const std::vector<std::string>& CefQuietDisabledFeatures();
 
 // The Chromium features CEF itself adds to --disable-features before the
-// host's command line hook runs (CEF 156, branch 8078,
+// host's command line hook runs (CEF 158, branch 8127,
 // libcef/common/chrome/chrome_main_delegate_cef.cc,
-// ChromeMainDelegateCef::BasicStartupComplete, lines 360-400; the same list
-// as CEF 149 and 150, branches 7827 and 7871): GlicActorUi,
-// AutofillActorMode and LensOverlay crash Chrome's browser initialization
-// under CEF, KillOnInvalidNavigationHeaders breaks CefFrame::LoadRequest with
-// custom headers. A deep-link launch whose command line carries
-// --disable-features drops that switch, CEF's entries included
-// (LaufeyStripDeepLinkSwitches), and the browser then crashes at startup in
-// tabs::TabInterface::GetFromContents, so MergeQuietDisabledFeatures adds
-// them back. Not mirrored: EnableHangWatcher (CEF disables it only with
-// multi_threaded_message_loop, which laufey doesn't use) and Windows'
-// TcpSocketIoCompletionPortWin (off by default in Chromium 149 to 156, so
-// CEF adds nothing). Re-check the list at every CEF update.
+// ChromeMainDelegateCef::BasicStartupComplete, lines 358-400; CEF 149 to 156,
+// branches 7827 to 8078, had the same list without AperitifHelpers):
+// GlicActorUi, AutofillActorMode and LensOverlay crash Chrome's browser
+// initialization under CEF, KillOnInvalidNavigationHeaders breaks
+// CefFrame::LoadRequest with custom headers, and AperitifHelpers (macOS,
+// enabled by default from Chromium 158) would launch Aperitif helper
+// executables, which a CEF app bundle doesn't have. A deep-link launch whose
+// command line carries --disable-features drops that switch, CEF's entries
+// included (LaufeyStripDeepLinkSwitches), and the browser then crashes at
+// startup in tabs::TabInterface::GetFromContents (or, on macOS from Chromium
+// 158, launches helpers that don't exist), so MergeQuietDisabledFeatures adds
+// them back. The list is the same on every platform: Chromium ignores a
+// feature name it doesn't know. Not mirrored: EnableHangWatcher (CEF disables
+// it only with multi_threaded_message_loop, which laufey doesn't use) and
+// Windows' TcpSocketIoCompletionPortWin (off by default in Chromium 149 to
+// 158, so CEF adds nothing). Re-check the list at every CEF update.
 const std::vector<std::string>& CefOwnDisabledFeatures();
 
 // The Chromium features the CEF host disables for its own correctness rather

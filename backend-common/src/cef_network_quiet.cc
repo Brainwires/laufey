@@ -21,12 +21,14 @@ const std::vector<std::string>& CefQuietDisabledFeatures() {
 }
 
 const std::vector<std::string>& CefOwnDisabledFeatures() {
-  // CEF 8078 chrome_main_delegate_cef.cc:360-400 (laufey_cef_network_quiet.h).
+  // CEF 8127 chrome_main_delegate_cef.cc:358-400 (laufey_cef_network_quiet.h).
   static const std::vector<std::string> features = {
       "GlicActorUi",
       "AutofillActorMode",
       "LensOverlay",
       "KillOnInvalidNavigationHeaders",
+      // macOS only in CEF; an unknown name elsewhere, which Chromium ignores.
+      "AperitifHelpers",
   };
   return features;
 }
