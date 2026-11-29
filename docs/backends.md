@@ -9,7 +9,7 @@ features that a given engine can't express on a given OS (see
 
 | Backend                                                           | Engine        | Process model | Bundled | JS bridge |
 | ----------------------------------------------------------------- | ------------- | ------------- | ------- | --------- |
-| [CEF](https://github.com/littledivy/laufey/tree/main/cef)         | Chromium 156  | multi-process | yes     | yes       |
+| [CEF](https://github.com/littledivy/laufey/tree/main/cef)         | Chromium 158  | multi-process | yes     | yes       |
 | [WebView](https://github.com/littledivy/laufey/tree/main/webview) | system native | single        | no      | yes       |
 | [Winit](https://github.com/littledivy/laufey/tree/main/winit)     | none          | single        | n/a     | no        |
 
@@ -19,7 +19,7 @@ There is also an **iOS** backend (UIKit + WKWebView, statically linked) — see
 
 ## CEF
 
-Embeds Chromium 156 (CEF 156.0.31, Chromium 156.0.8078.100) through the Chromium
+Embeds Chromium 158 (CEF 158.0.6, Chromium 158.0.8127.89) through the Chromium
 Embedded Framework and runs Chromium's real multi-process architecture — a
 browser process plus renderer, GPU, and utility subprocesses, with the same
 rendering and DevTools you get in Chrome. The engine is bundled into the app, so
@@ -415,9 +415,50 @@ beside each archive. What CEF 151 to 156 changed for the host:
 
 CEF's own default `--disable-features` list and the features the network-quiet
 defaults turn off (`NetworkTimeServiceQuerying`, `AimEnabled`,
-`PreconnectToSearch`, all still on by default) are unchanged from 150; CEF 156
-also adds `--disable-signin-promo-on-avatar-pill-for-testing` before the hook,
-which a deep-link launch's strip doesn't touch.
+`PreconnectToSearch`, all still on by default) are unchanged from 150 to 156
+(CEF 158 adds `AperitifHelpers` on macOS, below); CEF 156 and 158 also add
+`--disable-signin-promo-on-avatar-pill-for-testing` before the hook, which a
+deep-link launch's strip doesn't touch.
+
+It then moved to CEF 158.0.6 (Chromium 158.0.8127.89, CEF branch 8127, API
+version 15800), the newest CEF stable build published for all six platforms (CEF
+published no 157 build; 158.0.3, its first 158 stable build, came out on
+2026-11-20 and 158.0.6 on 2026-11-25). Chrome stable is 159, so the pin is one
+major behind and `cef/staleness-waiver` is gone. The six SHA-256s match the
+`.sha256` files CEF publishes beside each archive and the `.sha1` values in its
+index. What CEF 157 and 158 changed for the host:
+
+- CEF disables Chromium's `AperitifHelpers` feature on macOS before the host's
+  command line hook: Chromium 158 turns it on by default, and it launches
+  Aperitif helper executables a CEF app bundle doesn't have. A deep-link
+  launch's strip drops it with the rest of `--disable-features`, so
+  `CefOwnDisabledFeatures()` now re-adds it (on every platform; Chromium ignores
+  a feature name it doesn't know).
+- API 15800 is additive for the host: a new `CefInputHandler`
+  (`CefClient::GetInputHandler`), `CefBrowserHost::SendKeyboardEvent` /
+  `SendMouseEvent` / `SendGestureEvent` / `SendWheelEvent` taking the new
+  `CefKeyboardInputEvent` / `CefMouseInputEvent` / `CefGestureInputEvent` /
+  `CefWheelInputEvent` structs, `OnKeyboardEvent` on `CefWindowDelegate` and
+  `CefTextfieldDelegate`, `TS_EVICTED_FOR_MEMORY` and
+  `CEF_COMPONENT_UPDATE_ERROR_UPDATE_DISABLED`. All have defaults, so no
+  override changes. The input enums (`cef_event_flags_t`,
+  `cef_key_event_type_t`, `cef_mouse_button_type_t`, `cef_pointer_type_t`) moved
+  to `include/internal/cef_types_input.h`, which `cef_types.h` includes.
+- `cef_command_ids.h` dropped `IDC_UNFOCUS_TAB_GROUP`,
+  `IDC_SHOW_READING_MODE_SIDE_PANEL` and `IDC_SKILLS_MENU`, none of which the
+  host names.
+- On Linux, `cef_variables.cmake` links X11 only when the distribution's
+  `cef_config.h` defines `CEF_X11`; the Linux distributions do, so the host
+  still links it through `CEF_STANDARD_LIBS`.
+- Chromium 158's `hunspell_dictionaries` moved from `cee14e31` to `eb106bd5`,
+  and `hy`, `gl` (`-1-1`) and `de-DE`, `fr-FR`, `hu-HU`, `nb-NO`, `nl-NL`,
+  `pt-BR`, `ro-RO`, `ta-IN` (`-3-1`) have new dictionary versions (English is
+  still `-10-2`), so a distribution's bundled `.bdic` files for those languages
+  must be refreshed.
+- Chromium's auto de-elevation (`MaybeAutoDeElevate` in
+  `chrome/app/chrome_main_delegate.cc`) is unchanged from 156, and
+  `NetworkTimeServiceQuerying`, `MacAppCodeSignClone` and Windows'
+  `TcpSocketIoCompletionPortWin` keep their 156 defaults.
 
 ### CEF bump cadence
 
@@ -455,7 +496,7 @@ When a bump is blocked (no CEF build for every platform yet, a regression the
 host must work around first), commit a waiver as `cef/staleness-waiver`:
 
 ```text
-pin: 156.0.31+ge603d97+chromium-156.0.8078.100
+pin: 158.0.6+g23f1736+chromium-158.0.8127.89
 expires: 2026-12-01
 reason: CEF 159 has no Windows arm64 build yet (tracking issue link)
 ```
