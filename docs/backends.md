@@ -476,6 +476,15 @@ index. What CEF 157 and 158 changed for the host:
   `chrome/app/chrome_main_delegate.cc`) is unchanged from 156, and
   `NetworkTimeServiceQuerying`, `MacAppCodeSignClone` and Windows'
   `TcpSocketIoCompletionPortWin` keep their 156 defaults.
+- The Windows navigation e2e's first check failed once on CEF 158 with the
+  window still on `about:blank` after 21 s. That launch's proxy warm-up
+  (`laufey_cef_proxy.h`) took 16 s, where every other launch took 1 to 3 s, and
+  the navigation committed just after the check gave up. Chromium holds every
+  request, loopback ones included, until its resolver has initialized. The run
+  gave no sign that CEF's navigation handling had changed, so the e2e now logs
+  when `OnBeforeBrowse` sees each top-level navigation (`LAUFEY_TIMING`). When
+  the first check fails, it also prints when the loopback server read the
+  request and whether the page loads later.
 
 ### CEF bump cadence
 

@@ -27,8 +27,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use laufey::{NavigationAnswer, Value, Window};
 
@@ -38,6 +38,15 @@ const PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
 <title>navigation</title></head><body>navigation</body></html>";
 
 type Hits = Arc<Mutex<Vec<String>>>;
+
+/// Each request the server read, with when (ms since [`clock`] started), for
+/// the INFO line a slow first navigation prints.
+static HIT_TIMES: Mutex<Vec<(u128, String)>> = Mutex::new(Vec::new());
+
+fn clock() -> &'static Instant {
+  static START: OnceLock<Instant> = OnceLock::new();
+  START.get_or_init(Instant::now)
+}
 
 /// The request target of an HTTP/1.1 request head.
 fn path_of(head: &str) -> String {
@@ -63,6 +72,10 @@ fn serve(mut stream: TcpStream, port: u16, hits: &Hits) {
     }
   }
   let path = path_of(&String::from_utf8_lossy(&buf));
+  HIT_TIMES
+    .lock()
+    .unwrap()
+    .push((clock().elapsed().as_millis(), path.clone()));
   hits.lock().unwrap().push(path.clone());
   let response = match path.as_str() {
     "/redirect" => format!(
@@ -91,6 +104,7 @@ fn serve(mut stream: TcpStream, port: u16, hits: &Hits) {
 
 /// A loopback HTTP server on its own thread: its port and the paths asked.
 fn start_server() -> Option<(u16, Hits)> {
+  clock();
   let listener = TcpListener::bind("127.0.0.1:0").ok()?;
   let port = listener.local_addr().ok()?.port();
   let hits: Hits = Arc::new(Mutex::new(Vec::new()));
@@ -174,11 +188,42 @@ pub async fn run() {
   let other = format!("http://localhost:{port}");
   let seen = Mutex::new(Vec::<String>::new());
 
+  let asked = clock().elapsed().as_millis();
   let win = Window::new(480, 320).load(&format!("{own}/"));
   let first = wait_location(&win, &format!("{own}/"), 100).await;
+  let first_ok = first.as_deref() == Some(format!("{own}/").as_str());
+  if !first_ok {
+    // Diagnostics only (the check below decides): when the server read the
+    // request (never: it is still held in the browser, e.g. behind proxy
+    // resolution, whose warm-up LAUFEY_TIMING logs; or refused), and whether
+    // the document arrives later at all.
+    let waited = clock().elapsed().as_millis() - asked;
+    let served: Vec<String> = HIT_TIMES
+      .lock()
+      .unwrap()
+      .iter()
+      .map(|(t, p)| format!("{p} at +{} ms", t.saturating_sub(asked)))
+      .collect();
+    println!(
+      "[e2e] INFO navigation: after {waited} ms the window is at {first:?}; \
+       the server read {served:?}"
+    );
+    let later = wait_location(&win, &format!("{own}/"), 150).await;
+    let served: Vec<String> = HIT_TIMES
+      .lock()
+      .unwrap()
+      .iter()
+      .map(|(t, p)| format!("{p} at +{} ms", t.saturating_sub(asked)))
+      .collect();
+    println!(
+      "[e2e] INFO navigation: {} ms after the load was asked the window is \
+       at {later:?}; the server read {served:?}",
+      clock().elapsed().as_millis() - asked
+    );
+  }
   check(
     &format!("navigation: the embedder's own navigation loads ({first:?})"),
-    first.as_deref() == Some(format!("{own}/").as_str()),
+    first_ok,
   );
 
   // Same origin.

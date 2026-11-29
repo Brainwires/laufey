@@ -560,6 +560,13 @@ bool LaufeyHandler::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
                        (transition & TT_DIRECT_LOAD_FLAG) != 0 && !is_redirect))
     return false;
   bool embedder = will.TakeEmbedderNavigation(window_id, url);
+  // LAUFEY_TIMING: when the browser starts a top-level navigation, so a slow
+  // first load shows whether it was held before this (the guard never saw
+  // it) or after (the network: proxy resolution, the server).
+  if (laufey_common::TimingEnabled())
+    laufey_common::Timing(std::string("before browse main ") + url +
+                          (embedder ? " (embedder)" : "") +
+                          (is_redirect ? " (redirect)" : ""));
   bool history = (transition & TT_FORWARD_BACK_FLAG) ||
                  (transition & TT_SOURCE_MASK) == TT_RELOAD;
   // A non-GET navigation (a form POST) is never held: started again it
