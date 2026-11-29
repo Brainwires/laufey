@@ -50,20 +50,24 @@ namespace laufey_common {
 const std::vector<std::string>& CefQuietDisabledFeatures();
 
 // The Chromium features CEF itself adds to --disable-features before the
-// host's command line hook runs (CEF 156, branch 8078,
+// host's command line hook runs (CEF 158, branch 8127,
 // libcef/common/chrome/chrome_main_delegate_cef.cc,
-// ChromeMainDelegateCef::BasicStartupComplete, lines 360-400; the same list
-// as CEF 149 and 150, branches 7827 and 7871): GlicActorUi,
-// AutofillActorMode and LensOverlay crash Chrome's browser initialization
-// under CEF, KillOnInvalidNavigationHeaders breaks CefFrame::LoadRequest with
-// custom headers. A deep-link launch whose command line carries
-// --disable-features drops that switch, CEF's entries included
-// (LaufeyStripDeepLinkSwitches), and the browser then crashes at startup in
-// tabs::TabInterface::GetFromContents, so MergeQuietDisabledFeatures adds
-// them back. Not mirrored: EnableHangWatcher (CEF disables it only with
-// multi_threaded_message_loop, which laufey doesn't use) and Windows'
-// TcpSocketIoCompletionPortWin (off by default in Chromium 149 to 156, so
-// CEF adds nothing). Re-check the list at every CEF update.
+// ChromeMainDelegateCef::BasicStartupComplete, lines 358-400; CEF 149 to 156,
+// branches 7827 to 8078, had the same list without AperitifHelpers):
+// GlicActorUi, AutofillActorMode and LensOverlay crash Chrome's browser
+// initialization under CEF, KillOnInvalidNavigationHeaders breaks
+// CefFrame::LoadRequest with custom headers, and AperitifHelpers (macOS,
+// enabled by default from Chromium 158) would launch Aperitif helper
+// executables, which a CEF app bundle doesn't have. A deep-link launch whose
+// command line carries --disable-features drops that switch, CEF's entries
+// included (LaufeyStripDeepLinkSwitches), and the browser then crashes at
+// startup in tabs::TabInterface::GetFromContents (or, on macOS from Chromium
+// 158, launches helpers that don't exist), so MergeQuietDisabledFeatures adds
+// them back. The list is the same on every platform: Chromium ignores a
+// feature name it doesn't know. Not mirrored: EnableHangWatcher (CEF disables
+// it only with multi_threaded_message_loop, which laufey doesn't use) and
+// Windows' TcpSocketIoCompletionPortWin (off by default in Chromium 149 to
+// 158, so CEF adds nothing). Re-check the list at every CEF update.
 const std::vector<std::string>& CefOwnDisabledFeatures();
 
 // The Chromium features the CEF host disables for its own correctness rather
@@ -85,6 +89,22 @@ const std::vector<std::string>& CefOwnDisabledFeatures();
 //     guards a browser that keeps running after an updater has replaced its
 //     bundle in place (laufey has no updater of its own, docs/
 //     distribution.md).
+//
+//   KeychainKeyProviderUserDataDirProtection  (macOS, Chromium 158+;
+//   chrome/browser/browser_process_impl.cc, chrome/common/chrome_features.cc)
+//     On by default from Chromium 158: a browser whose user data directory
+//     is not Chrome's default one (every laufey profile) marks the "v10"
+//     OSCrypt key unavailable and encrypts with a "v11" key, derived from the
+//     same keychain password with the PBKDF2 salt "pepper" instead of
+//     "saltysalt". Cookies a Chromium 156 laufey wrote ("v10") would no
+//     longer open, laufey's move from the mock keychain to the app's own
+//     "<app id> Safe Storage" item (MigrateCefCookiesToAppKeychain) re-keys
+//     only "v10" rows, so a profile's cookies were lost at that switch, and
+//     platform_features' "basic" (the mock-keychain key) would describe the
+//     wrong key. The protection keeps a non-default Chrome profile from
+//     reading the default profile's cookies; a laufey app's profile is never
+//     Chrome's default one, and the app's own item already keeps another
+//     app's (or Chrome's) launch from its key.
 //
 // Unknown feature names are ignored, so the list is the same everywhere.
 const std::vector<std::string>& CefHostDisabledFeatures();

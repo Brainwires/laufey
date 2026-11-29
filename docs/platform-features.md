@@ -151,6 +151,14 @@ cookies. So the CEF backend does one of two things:
   would ask for access after each one. Treat cookies on disk as readable by
   anything that can read the profile.
 
+Both keep Chromium's `v10` cookie key (PBKDF2 of the keychain password with the
+salt `saltysalt`). Chromium 158 seals the cookies of any profile outside
+Chrome's default user data directory under a `v11` key instead
+(`KeychainKeyProviderUserDataDirProtection`), and then no longer opens `v10`
+cookies, which would lose the cookies of a profile written by an earlier laufey
+and of one migrated to the app's own item. So the host disables that feature in
+the browser process. An app that names it in `--enable-features` keeps it.
+
 An explicit `--password-store` on the command line is kept as given. An explicit
 `--password-store=basic` on a profile with cookies encrypted with the OS key is
 honoured too, with a warning on stderr that Chromium will delete them.

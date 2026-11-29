@@ -9,7 +9,7 @@ features that a given engine can't express on a given OS (see
 
 | Backend                                                           | Engine        | Process model | Bundled | JS bridge |
 | ----------------------------------------------------------------- | ------------- | ------------- | ------- | --------- |
-| [CEF](https://github.com/littledivy/laufey/tree/main/cef)         | Chromium 156  | multi-process | yes     | yes       |
+| [CEF](https://github.com/littledivy/laufey/tree/main/cef)         | Chromium 158  | multi-process | yes     | yes       |
 | [WebView](https://github.com/littledivy/laufey/tree/main/webview) | system native | single        | no      | yes       |
 | [Winit](https://github.com/littledivy/laufey/tree/main/winit)     | none          | single        | n/a     | no        |
 
@@ -19,7 +19,7 @@ There is also an **iOS** backend (UIKit + WKWebView, statically linked) — see
 
 ## CEF
 
-Embeds Chromium 156 (CEF 156.0.31, Chromium 156.0.8078.100) through the Chromium
+Embeds Chromium 158 (CEF 158.0.6, Chromium 158.0.8127.89) through the Chromium
 Embedded Framework and runs Chromium's real multi-process architecture — a
 browser process plus renderer, GPU, and utility subprocesses, with the same
 rendering and DevTools you get in Chrome. The engine is bundled into the app, so
@@ -415,9 +415,76 @@ beside each archive. What CEF 151 to 156 changed for the host:
 
 CEF's own default `--disable-features` list and the features the network-quiet
 defaults turn off (`NetworkTimeServiceQuerying`, `AimEnabled`,
-`PreconnectToSearch`, all still on by default) are unchanged from 150; CEF 156
-also adds `--disable-signin-promo-on-avatar-pill-for-testing` before the hook,
-which a deep-link launch's strip doesn't touch.
+`PreconnectToSearch`, all still on by default) are unchanged from 150 to 156
+(CEF 158 adds `AperitifHelpers` on macOS, below); CEF 156 and 158 also add
+`--disable-signin-promo-on-avatar-pill-for-testing` before the hook, which a
+deep-link launch's strip doesn't touch.
+
+It then moved to CEF 158.0.6 (Chromium 158.0.8127.89, CEF branch 8127, API
+version 15800), the newest CEF stable build published for all six platforms (CEF
+published no 157 build; 158.0.3, its first 158 stable build, came out on
+2026-11-20 and 158.0.6 on 2026-11-25). Chrome stable is 159, so the pin is one
+major behind and `cef/staleness-waiver` is gone. The six SHA-256s match the
+`.sha256` files CEF publishes beside each archive and the `.sha1` values in its
+index. What CEF 157 and 158 changed for the host:
+
+- CEF disables Chromium's `AperitifHelpers` feature on macOS before the host's
+  command line hook: Chromium 158 turns it on by default, and it launches
+  Aperitif helper executables a CEF app bundle doesn't have. A deep-link
+  launch's strip drops it with the rest of `--disable-features`, so
+  `CefOwnDisabledFeatures()` now re-adds it (on every platform; Chromium ignores
+  a feature name it doesn't know).
+- Chromium 158 turns on `KeychainKeyProviderUserDataDirProtection` (macOS,
+  `chrome/common/chrome_features.cc`). With it, a browser whose user data
+  directory isn't Chrome's default one, which is every laufey profile, marks the
+  `v10` cookie key unavailable (`UnavailableKeyProvider("v10")` in
+  `chrome/browser/browser_process_impl.cc`). It encrypts new cookies under a
+  `v11` key derived from the same keychain password with the PBKDF2 salt
+  `pepper` instead of `saltysalt`. Two things broke. Cookies an earlier laufey
+  wrote no longer opened. And the move from the mock keychain to the app's own
+  `"<app id> Safe Storage"` item re-keys only `v10` rows, so it moved none and
+  the profile's cookies were lost at the switch (`native-e2e-keychain.sh`: "0
+  moved from the mock keychain", then no cookie; `storage-e2e-run.sh`: the
+  stored cookie had a `v11` prefix). `CefHostDisabledFeatures()` now disables
+  the feature, so the key stays `v10`, as in Chromium 156. An app that enables
+  the feature keeps it. The protection keeps a non-default Chrome profile from
+  reading the default profile's cookies. A laufey profile is never Chrome's
+  default one, and the app's own keychain item already keeps other programs away
+  from its key.
+- API 15800 is additive for the host: a new `CefInputHandler`
+  (`CefClient::GetInputHandler`), `CefBrowserHost::SendKeyboardEvent` /
+  `SendMouseEvent` / `SendGestureEvent` / `SendWheelEvent` taking the new
+  `CefKeyboardInputEvent` / `CefMouseInputEvent` / `CefGestureInputEvent` /
+  `CefWheelInputEvent` structs, `OnKeyboardEvent` on `CefWindowDelegate` and
+  `CefTextfieldDelegate`, `TS_EVICTED_FOR_MEMORY` and
+  `CEF_COMPONENT_UPDATE_ERROR_UPDATE_DISABLED`. All have defaults, so no
+  override changes. The input enums (`cef_event_flags_t`,
+  `cef_key_event_type_t`, `cef_mouse_button_type_t`, `cef_pointer_type_t`) moved
+  to `include/internal/cef_types_input.h`, which `cef_types.h` includes.
+- `cef_command_ids.h` dropped `IDC_UNFOCUS_TAB_GROUP`,
+  `IDC_SHOW_READING_MODE_SIDE_PANEL` and `IDC_SKILLS_MENU`, none of which the
+  host names.
+- On Linux, `cef_variables.cmake` links X11 only when the distribution's
+  `cef_config.h` defines `CEF_X11`; the Linux distributions do, so the host
+  still links it through `CEF_STANDARD_LIBS`.
+- Chromium 158's `hunspell_dictionaries` moved from `cee14e31` to `eb106bd5`,
+  and `hy`, `gl` (`-1-1`) and `de-DE`, `fr-FR`, `hu-HU`, `nb-NO`, `nl-NL`,
+  `pt-BR`, `ro-RO`, `ta-IN` (`-3-1`) have new dictionary versions (English is
+  still `-10-2`), so a distribution's bundled `.bdic` files for those languages
+  must be refreshed.
+- Chromium's auto de-elevation (`MaybeAutoDeElevate` in
+  `chrome/app/chrome_main_delegate.cc`) is unchanged from 156, and
+  `NetworkTimeServiceQuerying`, `MacAppCodeSignClone` and Windows'
+  `TcpSocketIoCompletionPortWin` keep their 156 defaults.
+- The Windows navigation e2e's first check failed once on CEF 158 with the
+  window still on `about:blank` after 21 s. That launch's proxy warm-up
+  (`laufey_cef_proxy.h`) took 16 s, where every other launch took 1 to 3 s, and
+  the navigation committed just after the check gave up. Chromium holds every
+  request, loopback ones included, until its resolver has initialized. The run
+  gave no sign that CEF's navigation handling had changed, so the e2e now logs
+  when `OnBeforeBrowse` sees each top-level navigation (`LAUFEY_TIMING`). When
+  the first check fails, it also prints when the loopback server read the
+  request and whether the page loads later.
 
 ### CEF bump cadence
 
@@ -455,7 +522,7 @@ When a bump is blocked (no CEF build for every platform yet, a regression the
 host must work around first), commit a waiver as `cef/staleness-waiver`:
 
 ```text
-pin: 156.0.31+ge603d97+chromium-156.0.8078.100
+pin: 158.0.6+g23f1736+chromium-158.0.8127.89
 expires: 2026-12-01
 reason: CEF 159 has no Windows arm64 build yet (tracking issue link)
 ```

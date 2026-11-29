@@ -21,21 +21,26 @@ const std::vector<std::string>& CefQuietDisabledFeatures() {
 }
 
 const std::vector<std::string>& CefOwnDisabledFeatures() {
-  // CEF 8078 chrome_main_delegate_cef.cc:360-400 (laufey_cef_network_quiet.h).
+  // CEF 8127 chrome_main_delegate_cef.cc:358-400 (laufey_cef_network_quiet.h).
   static const std::vector<std::string> features = {
       "GlicActorUi",
       "AutofillActorMode",
       "LensOverlay",
       "KillOnInvalidNavigationHeaders",
+      // macOS only in CEF; an unknown name elsewhere, which Chromium ignores.
+      "AperitifHelpers",
   };
   return features;
 }
 
 const std::vector<std::string>& CefHostDisabledFeatures() {
   // laufey_cef_network_quiet.h: a launch right after another one must not
-  // resolve its executable's path into the previous launch's dying clone.
+  // resolve its executable's path into the previous launch's dying clone,
+  // and cookies stay under the "v10" key laufey's keychain item and its
+  // migration (laufey_cef_keychain.h) are built on.
   static const std::vector<std::string> features = {
       "MacAppCodeSignClone",
+      "KeychainKeyProviderUserDataDirProtection",
   };
   return features;
 }

@@ -29,8 +29,10 @@ using Names = std::vector<std::string>;
 static const char kQuiet[] =
     "NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch";
 static const char kOwn[] =
-    "GlicActorUi,AutofillActorMode,LensOverlay,KillOnInvalidNavigationHeaders";
-static const char kHost[] = "MacAppCodeSignClone";
+    "GlicActorUi,AutofillActorMode,LensOverlay,KillOnInvalidNavigationHeaders,"
+    "AperitifHelpers";
+static const char kHost[] =
+    "MacAppCodeSignClone,KeychainKeyProviderUserDataDirProtection";
 static const std::string kAll = std::string(kQuiet) + "," + kOwn + "," + kHost;
 
 static void TestFeatureListNames() {
@@ -46,8 +48,10 @@ static void TestMerge() {
   // Nothing on the command line: every default, in order.
   EXPECT(MergeQuietDisabledFeatures("", "") == kAll);
   EXPECT(CefQuietDisabledFeatures().size() == 3);
-  EXPECT(CefOwnDisabledFeatures().size() == 4);
-  EXPECT(CefHostDisabledFeatures() == Names{"MacAppCodeSignClone"});
+  EXPECT(CefOwnDisabledFeatures().size() == 5);
+  EXPECT((CefHostDisabledFeatures() ==
+          Names{"MacAppCodeSignClone",
+                "KeychainKeyProviderUserDataDirProtection"}));
   // The app's own disabled features come first and are kept as written.
   EXPECT(MergeQuietDisabledFeatures("Foo<Trial", "") == "Foo<Trial," + kAll);
   EXPECT(MergeQuietDisabledFeatures("Foo,", "") == "Foo," + kAll);
@@ -72,9 +76,9 @@ static void TestMerge() {
 // CEF's own default --disable-features entries (features that crash Chrome's
 // browser initialization or break CEF APIs), spelled out here rather than
 // read from CefOwnDisabledFeatures() so a list that loses one fails too.
-static const char* const kCefOwn[] = {"GlicActorUi", "AutofillActorMode",
-                                      "LensOverlay",
-                                      "KillOnInvalidNavigationHeaders"};
+static const char* const kCefOwn[] = {
+    "GlicActorUi", "AutofillActorMode", "LensOverlay",
+    "KillOnInvalidNavigationHeaders", "AperitifHelpers"};
 
 static void TestDeepLinkKeepsCefDefaults() {
   // A deep-link launch whose command line carries --disable-features (a
@@ -97,7 +101,7 @@ static void TestDeepLinkKeepsCefDefaults() {
   // Nothing is lost when the switch survives either (an ordinary launch:
   // CEF's entries are already there and are not repeated).
   EXPECT(FeatureListNames(MergeQuietDisabledFeatures(kOwn, "")).size() ==
-         4 + CefQuietDisabledFeatures().size() +
+         5 + CefQuietDisabledFeatures().size() +
              CefHostDisabledFeatures().size());
 }
 
@@ -121,6 +125,28 @@ static void TestNoCodeSignClone() {
   const Names kept =
       FeatureListNames(MergeQuietDisabledFeatures("", "MacAppCodeSignClone"));
   EXPECT(std::count(kept.begin(), kept.end(), "MacAppCodeSignClone") == 0);
+}
+
+static void TestCookieKeyStaysV10() {
+  // macOS, Chromium 158+: with KeychainKeyProviderUserDataDirProtection on,
+  // a profile outside Chrome's default user data directory (every laufey
+  // profile) seals cookies under a "v11" key (salt "pepper") and treats the
+  // "v10" key as unavailable, so cookies written by an earlier laufey, and
+  // the ones the move to the app's own keychain item re-keys ("v10" only),
+  // no longer open (laufey_cef_network_quiet.h, CefHostDisabledFeatures).
+  // Every launch's --disable-features turns it off, a deep-link launch's
+  // included.
+  for (const char* disable : {"", "Foo", kAll.c_str(), kOwn}) {
+    const Names names =
+        FeatureListNames(MergeQuietDisabledFeatures(disable, ""));
+    EXPECT(std::count(names.begin(), names.end(),
+                      "KeychainKeyProviderUserDataDirProtection") == 1);
+  }
+  // An app that enables it keeps it.
+  const Names kept = FeatureListNames(MergeQuietDisabledFeatures(
+      "", "KeychainKeyProviderUserDataDirProtection"));
+  EXPECT(std::count(kept.begin(), kept.end(),
+                    "KeychainKeyProviderUserDataDirProtection") == 0);
 }
 
 static void TestGaiaUrl() {
@@ -178,6 +204,7 @@ int main() {
   TestMerge();
   TestDeepLinkKeepsCefDefaults();
   TestNoCodeSignClone();
+  TestCookieKeyStaysV10();
   TestGaiaUrl();
   TestLocalHunspellDictionaries();
   TestDictionariesToSeed();

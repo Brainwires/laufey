@@ -47,18 +47,18 @@ else
   LIB_EXT := .a
 endif
 
-CEF_VERSION := 156.0.31
-CEF_FULL_VERSION := 156.0.31+ge603d97+chromium-156.0.8078.100
+CEF_VERSION := 158.0.6
+CEF_FULL_VERSION := 158.0.6+g23f1736+chromium-158.0.8127.89
 CEF_URL_VERSION := $(subst +,%2B,$(CEF_FULL_VERSION))
 CEF_DOWNLOAD_URL := https://cef-builds.spotifycdn.com/cef_binary_$(CEF_URL_VERSION)_$(CEF_ARCH)_minimal.tar.bz2
 # SHA-256 of each platform's minimal distribution (cef/flake.nix pins the macOS
 # ones too). Update them with CEF_FULL_VERSION.
-CEF_SHA256_macosarm64 := 1bd39ff38db20baa5b52768919d6599aafb4aacbc7fd192458496749a0630ee8
-CEF_SHA256_macosx64 := 58ffeec9beff9f0f57cca19fa950674f9756c1b28ba595129ba613806633b6fa
-CEF_SHA256_linuxarm64 := 6c6898a58a11733ba097b5b850aff38287d0df17e4d9b9209ceff47eba087cd3
-CEF_SHA256_linux64 := a6c3452c47f344f9f125c71dfc9d8965149bac7c8df1e23ffd80442a28ce1b62
-CEF_SHA256_windowsarm64 := 2aa778651c3720e9ee1a53e568540d65cabfe94cc371a5cb6b64f5c3ec5b51bc
-CEF_SHA256_windows64 := c691636862b5f6bab05e76d77bd1b57799659552a25a5bc8b7eaa365de6e63fd
+CEF_SHA256_macosarm64 := 53f687e1a662820c352ceb884e342ddcf5ff1610bc166c4ae09f1e0cbb278d9d
+CEF_SHA256_macosx64 := 8452a95fd8d90fdcd70450efc10ad46a6dc34b19bbebd6f294d6a7d8c475edf6
+CEF_SHA256_linuxarm64 := e5f8178a4fa59355a0fb6e7309e6e7028352ac4653cc9eb7886a947941e043c1
+CEF_SHA256_linux64 := c0bac72cf0bc15e49940d5e59768c6c83f5a0b883e7ae01b025bf3bb6963db07
+CEF_SHA256_windowsarm64 := d4d72a2e7a49f1937769c363e81f44fd9a5794bd1ad05fee778311198c0768b7
+CEF_SHA256_windows64 := 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
 CEF_SHA256 := $(CEF_SHA256_$(CEF_ARCH))
 CEF_DIR := $(CURDIR)/vendor/cef/$(CEF_FULL_VERSION)/$(CEF_ARCH)
 CEF_TARBALL := $(CEF_DIR)/cef-minimal.tar.bz2
