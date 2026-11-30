@@ -42,4 +42,14 @@ ignore = [
   "RUSTSEC-2026-0370",
   "RUSTSEC-2026-0371",
   "RUSTSEC-2026-0372",
+  # curve25519-dalek 4.1.3 (RUSTSEC-2026-0620), in webauthn-linux/Cargo.lock
+  # through libwebauthn 0.10 and snow 0.10 (caBLE's Noise handshake, X25519):
+  # wrong scalar multiplication on attacker-chosen points in the AVX-512 backend
+  # only. In 4.0.0-4.1.3 that backend is compiled only on a nightly toolchain;
+  # this tree builds on stable (rust-toolchain.toml, 1.99.1), so the serial /
+  # AVX2 backends run and the bug is not compiled in; X25519 is unaffected in
+  # any case. The patched 5.1.0 is a major libwebauthn / snow have not taken.
+  # Drop this when they do, or before ever building on nightly. The same
+  # reasoning as the Denext-Deno fork's ignore (its DENEXT.md item 583).
+  "RUSTSEC-2026-0620",
 ]
