@@ -31,6 +31,10 @@ struct TrayEntry {
   laufey_tray_event_fn event_fn;
   void* event_data;
   NSTrackingArea* hover_area;
+  // The tooltip text, handed to AppKit by LaufeyCommonTrayTarget's
+  // view:stringForToolTip:point:userData: (see SetTrayTooltipMac).
+  NSString* tooltip;
+  NSToolTipTag tooltip_tag;
   NSImage* light_image;
   NSImage* dark_image;
 };
@@ -45,7 +49,7 @@ std::atomic<uint32_t> g_next_tray_id{1};
 }  // namespace
 }  // namespace laufey_common
 
-@interface LaufeyCommonTrayTarget : NSObject
+@interface LaufeyCommonTrayTarget : NSObject <NSViewToolTipOwner>
 + (instancetype)shared;
 - (void)trayClicked:(id)sender;
 @end
@@ -99,6 +103,35 @@ static void LaufeyEmitTrayEvent(uint32_t tray_id, int32_t kind,
   if (tray)
     LaufeyEmitTrayEvent([tray unsignedIntValue], LAUFEY_TRAY_EVENT_MOUSE_LEAVE,
                         LAUFEY_MOUSE_BUTTON_LEFT, [NSEvent modifierFlags]);
+}
+
+// The tray's tooltip, asked for by AppKit each time it is about to show it.
+// It answers only when the pointer really is on the status bar button: the
+// window on top at the pointer is the button's, and the pointer is inside
+// the button. AppKit's tooltip panel floats above every app, and with the
+// app in the background a tooltip registered as a plain `toolTip` was also
+// shown when the pointer crossed a patch of one of the app's OTHER windows
+// (covered by another app's window, or hidden): a Chromium view keeps
+// tracking the pointer there, and AppKit matched those positions against
+// the button's tooltip rectangle. A nil answer shows nothing.
+- (NSString*)view:(NSView*)view
+    stringForToolTip:(NSToolTipTag)tag
+               point:(NSPoint)point
+            userData:(void*)data {
+  uint32_t tray_id = (uint32_t)(uintptr_t)data;
+  auto& map = laufey_common::TrayMap();
+  auto it = map.find(tray_id);
+  if (it == map.end() || !it->second.tooltip) return nil;
+  NSWindow* window = [view window];
+  if (!window || ![window isVisible]) return nil;
+  NSPoint mouse = [NSEvent mouseLocation];
+  NSInteger top = [NSWindow windowNumberAtPoint:mouse
+                    belowWindowWithWindowNumber:0];
+  if (top != [window windowNumber]) return nil;
+  NSRect on_screen =
+      [window convertRectToScreen:[view convertRect:[view bounds] toView:nil]];
+  if (!NSPointInRect(mouse, on_screen)) return nil;
+  return it->second.tooltip;
 }
 
 - (void)trayClicked:(id)sender {
@@ -269,7 +302,22 @@ void SetTrayTooltipMac(uint32_t tray_id, const char* tooltip_or_null) {
     auto& map = TrayMap();
     auto it = map.find(tray_id);
     if (it == map.end() || !it->second.item) return;
-    [[it->second.item button] setToolTip:tip];
+    TrayEntry& entry = it->second;
+    NSStatusBarButton* button = [entry.item button];
+    entry.tooltip = [tip copy];
+    if (!button) return;
+    // Never a plain `toolTip` (see view:stringForToolTip:point:userData:):
+    // one rectangle over the button, whose text is asked for when AppKit is
+    // about to show it, so a new text needs no re-registration.
+    if (tip && !entry.tooltip_tag) {
+      entry.tooltip_tag =
+          [button addToolTipRect:[button bounds]
+                           owner:[LaufeyCommonTrayTarget shared]
+                        userData:(void*)(uintptr_t)tray_id];
+    } else if (!tip && entry.tooltip_tag) {
+      [button removeToolTip:entry.tooltip_tag];
+      entry.tooltip_tag = 0;
+    }
   });
 }
 
