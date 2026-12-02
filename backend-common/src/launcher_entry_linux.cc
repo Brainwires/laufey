@@ -11,8 +11,13 @@
 // so the app id must name an installed desktop entry. The signal is sent
 // from the shared session-bus connection: Plasma clears a badge when its
 // sender leaves the bus, which is what should happen when the app quits.
+//
+// The dock progress bar (laufey_dock_progress.h) rides the same signal:
+// {progress, progress-visible}. A dock keeps the properties an Update leaves
+// out, so the badge and the bar are sent apart.
 
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_launch_config.h"
 #include "laufey_notifications.h"
 
@@ -67,8 +72,11 @@ GDBusConnection* SessionBus() {
   return g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
 }
 
-// Whether a launcher shows counts here; `reason` why not.
-bool Available(GDBusConnection* conn, std::string* reason) {
+// Whether a launcher shows counts (and the progress bar) here; `reason` why
+// not, with what the badge falls back to when `badge`.
+bool Available(GDBusConnection* conn, std::string* reason, bool badge = true) {
+  const char* fallback =
+      badge ? "; the badge is a \"(N) \" prefix on the window title" : "";
   std::string app_id = LaunchAppId();
   if (!IsValidApplicationId(app_id)) {
     *reason = "no app id to name the launcher by";
@@ -81,16 +89,17 @@ bool Available(GDBusConnection* conn, std::string* reason) {
   if (!NameHasOwner(conn, "com.canonical.Unity") &&
       !NameHasOwner(conn, "org.kde.plasmashell")) {
     *reason =
-        "no dock reads launcher badges (com.canonical.Unity.LauncherEntry: "
-        "Ubuntu's dock, Dash to Dock or Plasma's task manager); the badge is "
-        "a \"(N) \" prefix on the window title";
+        std::string(
+            "no dock reads launcher badges (com.canonical.Unity.LauncherEntry: "
+            "Ubuntu's dock, Dash to Dock or Plasma's task manager)") +
+        fallback;
     return false;
   }
   if (!DesktopEntryInstalled(app_id)) {
     *reason = "no " + app_id +
               ".desktop is installed for the dock to match (the .deb and "
-              ".rpm install it); the badge is a \"(N) \" prefix on the "
-              "window title";
+              ".rpm install it)" +
+              fallback;
     return false;
   }
   return true;
@@ -119,6 +128,23 @@ void EmitUpdate(GDBusConnection* conn, const std::string& app_id,
   g_variant_builder_add(&props, "{sv}", "count",
                         g_variant_new_int64(count < 0 ? 0 : count));
   g_variant_builder_add(&props, "{sv}", "count-visible",
+                        g_variant_new_boolean(visible));
+  g_dbus_connection_emit_signal(
+      conn, nullptr, path.c_str(), "com.canonical.Unity.LauncherEntry",
+      "Update", g_variant_new("(sa{sv})", uri.c_str(), &props), nullptr);
+  g_dbus_connection_flush_sync(conn, nullptr, nullptr);
+}
+
+void EmitProgress(GDBusConnection* conn, const std::string& app_id,
+                  double progress, bool visible) {
+  std::string uri = "application://" + app_id + ".desktop";
+  std::string path =
+      "/com/canonical/unity/launcherentry/" + NotificationTagId(app_id);
+  GVariantBuilder props;
+  g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&props, "{sv}", "progress",
+                        g_variant_new_double(progress));
+  g_variant_builder_add(&props, "{sv}", "progress-visible",
                         g_variant_new_boolean(visible));
   g_dbus_connection_emit_signal(
       conn, nullptr, path.c_str(), "com.canonical.Unity.LauncherEntry",
@@ -159,6 +185,34 @@ bool SetLauncherEntryBadge(const std::string& badge) {
   if (conn)
     g_object_unref(conn);
   return shown;
+}
+
+bool LauncherEntryProgressAvailable(std::string* reason) {
+  GDBusConnection* conn = SessionBus();
+  std::string why;
+  bool ok = Available(conn, &why, /*badge=*/false);
+  if (conn)
+    g_object_unref(conn);
+  if (reason)
+    *reason = ok ? std::string() : why;
+  return ok;
+}
+
+bool SetLauncherEntryProgress(const DockProgress& progress) {
+  std::lock_guard<std::mutex> lock(BadgeMutex());
+  GDBusConnection* conn = SessionBus();
+  std::string why;
+  bool available = Available(conn, &why, /*badge=*/false);
+  if (available) {
+    // INDETERMINATE has no launcher form: no bar rather than a made-up one.
+    bool visible = progress.state == LAUFEY_DOCK_PROGRESS_NORMAL ||
+                   progress.state == LAUFEY_DOCK_PROGRESS_ERROR ||
+                   progress.state == LAUFEY_DOCK_PROGRESS_PAUSED;
+    EmitProgress(conn, LaunchAppId(), visible ? progress.value : 0, visible);
+  }
+  if (conn)
+    g_object_unref(conn);
+  return available;
 }
 
 }  // namespace laufey_common

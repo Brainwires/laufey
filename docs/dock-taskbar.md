@@ -34,6 +34,40 @@ hint on Linux. The dock menu is the Dock menu on macOS and the taskbar button's
 jump list on Windows (the CEF and WebView2 backends); the ability to hide the
 dock icon and the reopen callback exist only on macOS.
 
+## The progress bar (API 61)
+
+`set_dock_progress` puts a progress bar on the app's icon, the way a browser
+shows a download: app-scoped like the badge, so it needs no window, outlasts
+every window closing and shows on windows created later.
+
+```rust
+use laufey::DockProgressMode;
+
+laufey::set_dock_progress(Some(0.4), DockProgressMode::Normal); // 0..1, clamped
+laufey::set_dock_progress(Some(0.4), DockProgressMode::Paused); // yellow
+laufey::set_dock_progress(None, DockProgressMode::Normal);      // remove it
+```
+
+- **macOS**: the Dock tile's content view draws the app icon with a bar along
+  its bottom (blue; red for `Error`, yellow for `Paused`; a segment moving back
+  and forth for `Indeterminate`), and `None` puts the plain icon back. The badge
+  is drawn over it by the Dock, so both show.
+- **Windows** (CEF, WebView2): `ITaskbarList3::SetProgressValue` /
+  `SetProgressState` on the taskbar button of every top-level window
+  (`TBPF_NORMAL`, `TBPF_INDETERMINATE`, `TBPF_ERROR`, `TBPF_PAUSED`,
+  `TBPF_NOPROGRESS`). A window applies the current state again whenever the
+  shell creates its button (`TaskbarButtonCreated`), so one opened after the
+  call, or after Explorer restarts, shows it too.
+- **Linux** (CEF, WebKitGTK): the launcher's `progress` / `progress-visible`
+  over `com.canonical.Unity.LauncherEntry`, where a dock reads it (the same
+  docks and desktop entry as the badge). The launcher has no colours, so `Error`
+  and `Paused` show the value as `Normal` does, and `Indeterminate` hides the
+  bar. Without such a dock there is no fallback.
+
+`platform_features` reports which applies (`progress`: `"dock"`, `"taskbar"`,
+`"launcher-entry"` or `null`, and `progressReason` on Linux). `NULL` on Winit:
+the call is a no-op there.
+
 ## The Dock menu (macOS)
 
 `set_dock_menu` takes the same template as the application menu, so a Dock menu

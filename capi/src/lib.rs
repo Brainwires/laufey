@@ -95,7 +95,7 @@ mod build_support_tests;
 /// (`github.com/denoland/laufey/releases/tag/v{VERSION}`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const LAUFEY_API_VERSION: u32 = 60;
+pub const LAUFEY_API_VERSION: u32 = 61;
 
 /// Creation-time window style flags for [`Window::new_with_options`].
 /// Mirror the `LAUFEY_WINDOW_FLAG_*` constants in `laufey.h`.
@@ -2736,6 +2736,100 @@ pub fn bounce_dock(kind: DockBounceType) {
       DockBounceType::Critical => ffi::LAUFEY_DOCK_BOUNCE_CRITICAL as c_int,
     };
     unsafe { f(api.backend_data, ty) };
+  }
+}
+
+/// How [`set_dock_progress`] shows its bar (API 61).
+///
+/// `Error` and `Paused` show the value in red / yellow (macOS, Windows; the
+/// Linux launcher has no colours). `Indeterminate` ignores the value: a
+/// moving segment on macOS, Windows' marquee, no bar on Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockProgressMode {
+  #[default]
+  Normal,
+  Indeterminate,
+  Error,
+  Paused,
+}
+
+/// The `(progress, state)` pair `set_dock_progress` hands the backend:
+/// `None` removes the bar; a value is clamped to 0..1 (NaN reads as 0).
+fn dock_progress_args(
+  value: Option<f64>,
+  mode: DockProgressMode,
+) -> (f64, c_int) {
+  let Some(value) = value else {
+    return (0.0, ffi::LAUFEY_DOCK_PROGRESS_NONE as c_int);
+  };
+  let value = if value.is_nan() {
+    0.0
+  } else {
+    value.clamp(0.0, 1.0)
+  };
+  let state = match mode {
+    DockProgressMode::Normal => ffi::LAUFEY_DOCK_PROGRESS_NORMAL,
+    DockProgressMode::Indeterminate => ffi::LAUFEY_DOCK_PROGRESS_INDETERMINATE,
+    DockProgressMode::Error => ffi::LAUFEY_DOCK_PROGRESS_ERROR,
+    DockProgressMode::Paused => ffi::LAUFEY_DOCK_PROGRESS_PAUSED,
+  };
+  (value, state as c_int)
+}
+
+/// Show a progress bar on the app's dock icon (macOS) or taskbar button
+/// (Windows), or on its launcher where a Linux dock reads
+/// `com.canonical.Unity.LauncherEntry` (see [`platform_features`]'s
+/// `progress`). `value` is 0..1 (clamped); `None` removes the bar. App-scoped
+/// like the badge: it needs no window and outlasts every window closing.
+/// A no-op on a backend without it (Winit).
+pub fn set_dock_progress(value: Option<f64>, mode: DockProgressMode) {
+  let api = api();
+  if let Some(f) = api.set_dock_progress {
+    let (progress, state) = dock_progress_args(value, mode);
+    unsafe { f(api.backend_data, progress, state) };
+  }
+}
+
+#[cfg(test)]
+mod dock_progress_tests {
+  use super::*;
+
+  #[test]
+  fn none_removes_the_bar_and_values_are_clamped() {
+    let none = ffi::LAUFEY_DOCK_PROGRESS_NONE as c_int;
+    let normal = ffi::LAUFEY_DOCK_PROGRESS_NORMAL as c_int;
+    assert_eq!(
+      dock_progress_args(None, DockProgressMode::Error),
+      (0.0, none)
+    );
+    assert_eq!(
+      dock_progress_args(Some(0.25), DockProgressMode::Normal),
+      (0.25, normal)
+    );
+    assert_eq!(
+      dock_progress_args(Some(1.5), DockProgressMode::Normal),
+      (1.0, normal)
+    );
+    assert_eq!(
+      dock_progress_args(Some(-1.0), DockProgressMode::Normal),
+      (0.0, normal)
+    );
+    assert_eq!(
+      dock_progress_args(Some(f64::NAN), DockProgressMode::Normal),
+      (0.0, normal)
+    );
+    assert_eq!(
+      dock_progress_args(Some(0.5), DockProgressMode::Indeterminate).1,
+      ffi::LAUFEY_DOCK_PROGRESS_INDETERMINATE as c_int
+    );
+    assert_eq!(
+      dock_progress_args(Some(0.5), DockProgressMode::Error).1,
+      ffi::LAUFEY_DOCK_PROGRESS_ERROR as c_int
+    );
+    assert_eq!(
+      dock_progress_args(Some(0.5), DockProgressMode::Paused).1,
+      ffi::LAUFEY_DOCK_PROGRESS_PAUSED as c_int
+    );
   }
 }
 

@@ -466,6 +466,8 @@ std::string PlatformFeaturesToJson(const PlatformFeatures& f) {
   }
   out += ",\"badge\":" + StringOrNull(f.badge);
   out += ",\"badgeReason\":" + StringOrNull(f.badge_reason);
+  out += ",\"progress\":" + StringOrNull(f.progress);
+  out += ",\"progressReason\":" + StringOrNull(f.progress_reason);
   out += ",\"fileChooser\":" + StringOrNull(f.file_chooser);
   out += ",\"fileChooserReason\":" + StringOrNull(f.file_chooser_reason);
   out += ",\"windowBlur\":" + StringOrNull(f.window_blur);
@@ -729,9 +731,11 @@ PlatformFeatures ProbePlatformFeatures() {
 #if defined(__APPLE__)
   f.os = "macos";
   f.badge = "dock";
+  f.progress = "dock";
 #elif defined(_WIN32)
   f.os = "windows";
   f.badge = "title";
+  f.progress = "taskbar";
   SetOsMediaConsent(&f, ProbeOsMediaConsent(LAUFEY_MEDIA_CAPTURE_MICROPHONE),
                     ProbeOsMediaConsent(LAUFEY_MEDIA_CAPTURE_CAMERA));
 #else

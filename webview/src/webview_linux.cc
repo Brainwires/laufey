@@ -8,6 +8,7 @@
 #include "laufey_window.h"
 #include "laufey_window_blur.h"
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_media_capture.h"
 #include "laufey_will_navigate.h"
 #include "laufey_title_options.h"
@@ -1531,6 +1532,10 @@ class WebKitGTKBackend : public LaufeyBackend {
 
   void BounceDock(int type) override;
   void SetDockBadge(const char* badge_or_null) override;
+  // The launcher's progress, where a dock reads LauncherEntry.
+  void SetDockProgress(double progress, int state) override {
+    laufey_common::SetDockProgress(progress, state);
+  }
 
   uint32_t CreateTrayIcon() override;
   void DestroyTrayIcon(uint32_t tray_id) override;

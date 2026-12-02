@@ -15,6 +15,7 @@
 #include "app.h"
 #include "custom_schemes.h"
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_io.h"
 #include "laufey_jump_list.h"
 #include "laufey_launch_config.h"
@@ -2584,6 +2585,14 @@ static void Backend_PrintToPdf(void* data, uint32_t window_id,
 
 // --- InitializeBackendApi ---
 
+// The dock progress bar (API 61), every OS: backend-common keeps the state
+// and applies it (the Dock tile, each window's taskbar button, the Linux
+// launcher).
+static void Backend_SetDockProgress(void* /*data*/, double progress,
+                                    int state) {
+  laufey_common::SetDockProgress(progress, state);
+}
+
 static uint32_t Backend_CreateWindowImpl(void* data, uint32_t flags) {
   // Once the app is quitting or the loop is ending, a new window would
   // outlive the loop: nothing would close it, and CefShutdown would run with
@@ -4358,6 +4367,8 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.set_dock_badge = Backend_SetDockBadge_TitlePrefix;
   // Menu/visible/reopen: left nullptr (no clean Linux analog).
 #endif
+
+  backend_api_.set_dock_progress = Backend_SetDockProgress;
 
   // Single instance (API >= 36), every OS: forwarded launches from
   // laufey_single_instance (see docs/deep-links.md).

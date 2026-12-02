@@ -35,6 +35,7 @@ set(LAUFEY_COMMON_SRCS
   src/parse_options.cc
   src/keymap_vk.cc
   src/title_badge.cc
+  src/dock_progress.cc
   src/laufey_value.cc
   src/test_hooks.cc
   src/scheme_registry.cc
@@ -146,6 +147,7 @@ elseif(WIN32)
     src/shortcuts_win.cc
     src/login_item_win.cc
     src/jump_list_win.cc
+    src/dock_progress_win.cc
     src/title_bar_win.cc
     src/overlay_win.cc
     src/quit_request_win.cc
@@ -405,6 +407,11 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_title_options_test tests/title_options_test.cc)
   target_link_libraries(laufey_title_options_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_title_options_test COMMAND laufey_title_options_test)
+
+  # The dock progress bar (API 61): the arguments made safe (no OS API).
+  add_executable(laufey_dock_progress_test tests/dock_progress_test.cc)
+  target_link_libraries(laufey_dock_progress_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_dock_progress_test COMMAND laufey_dock_progress_test)
 
   # Child web views (API 58): options, URL / partition rules, event JSON,
   # the evaluate envelope and the registry (no OS API).

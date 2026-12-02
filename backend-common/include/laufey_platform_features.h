@@ -151,6 +151,11 @@ struct PlatformFeatures {
   // and why not a launcher (Linux).
   std::string badge;
   std::string badge_reason;
+  // How the dock progress bar (set_dock_progress, API 61) shows: "dock"
+  // (macOS), "taskbar" (Windows), "launcher-entry" (Linux, where a dock
+  // reads com.canonical.Unity.LauncherEntry), or empty with why not (Linux).
+  std::string progress;
+  std::string progress_reason;
 
   // xdg-desktop-portal interface -> version ("Notification" -> 2). An
   // interface the portal lacks is absent from the map.

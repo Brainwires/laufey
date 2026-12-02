@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_io.h"
 #include "laufey_notifications.h"
 #include "laufey_passkey.h"
@@ -721,6 +722,9 @@ PlatformFeatures ProbePlatformFeatures() {
   f.notification_server_caps = facts.server_caps;
   f.badge =
       LauncherEntryAvailable(&f.badge_reason) ? "launcher-entry" : "title";
+  f.progress = LauncherEntryProgressAvailable(&f.progress_reason)
+                   ? "launcher-entry"
+                   : "";
   f.tray_xembed = XEmbedTrayPresent(f.session_type);
   f.tray_library = AppIndicatorLibraryAvailableLinux();
   // KWin's blur, on a connection of its own (the effect can be toggled).

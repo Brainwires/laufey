@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 60;
+pub const LAUFEY_API_VERSION: u32 = 61;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1126,6 +1126,9 @@ pub struct LaufeyBackendApi {
     Option<unsafe extern "C" fn(*mut c_void, *mut u32, usize) -> usize>,
   pub get_pointer_state:
     Option<unsafe extern "C" fn(*mut c_void, *mut LaufeyPointerState) -> bool>,
+  // --- Dock progress (API >= 61); NULL on Winit (platform_features reports
+  // `progress: null`).
+  pub set_dock_progress: Option<unsafe extern "C" fn(*mut c_void, f64, i32)>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2144,6 +2147,7 @@ pub fn create_api_base() -> LaufeyBackendApi {
     menu_snapshot: None,
     get_window_z_order: None,
     get_pointer_state: None,
+    set_dock_progress: None,
   }
 }
 

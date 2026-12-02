@@ -2,6 +2,7 @@
 
 #include "runtime_loader.h"
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_controller_retry.h"
 #include "laufey_devtools_windows.h"
 #include "laufey_quit_request.h"
@@ -809,6 +810,11 @@ class WebView2Backend : public LaufeyBackend {
 
   void BounceDock(int type) override;
   void SetDockBadge(const char* badge_or_null) override;
+  // ITaskbarList3 on every window's taskbar button (TrackTaskbarProgressWin
+  // in CreateWindowEx follows each one).
+  void SetDockProgress(double progress, int state) override {
+    laufey_common::SetDockProgress(progress, state);
+  }
   // The jump list's Tasks (laufey_jump_list.h); parsed here, written on a
   // worker thread of its own.
   void SetDockMenu(laufey_value_t* menu_template,
@@ -1556,6 +1562,9 @@ void WebView2Backend::CreateWindowEx(uint32_t window_id, int width, int height,
     std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
     windows_[window_id] = state;
   }
+  // The dock progress bar on its taskbar button, from when the shell makes
+  // the button.
+  laufey_common::TrackTaskbarProgressWin(hwnd);
 
   InitializeWebViewForWindow(window_id, hwnd);
 

@@ -632,6 +632,8 @@ class LaufeyBackend {
   // given operation inherit silently. The canonical macOS implementation is
   // in WKWebViewBackend; Windows/Linux override Bounce only.
   virtual void SetDockBadge(const char* /*badge_or_null*/) {}
+  // The progress bar (API 61; laufey_common::SetDockProgress, any thread).
+  virtual void SetDockProgress(double /*progress*/, int /*state*/) {}
   virtual void BounceDock(int /*type*/) {}
   virtual void SetDockMenu(laufey_value_t* /*menu_template*/,
                            const laufey_backend_api_t* /*api*/,

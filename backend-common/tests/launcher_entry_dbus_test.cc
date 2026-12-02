@@ -10,7 +10,9 @@
 //   - both: a count is an Update(application://<app id>.desktop,
 //     {count, count-visible}), an empty badge hides it, and a badge that
 //     isn't a number falls back (false) after hiding the count shown;
-//   - org.kde.plasmashell counts as a dock too (Plasma's task manager).
+//   - org.kde.plasmashell counts as a dock too (Plasma's task manager);
+//   - the dock progress bar: an Update(..., {progress, progress-visible})
+//     with no count in it, hidden for NONE and INDETERMINATE.
 // Exits 77 (skipped) without dbus-daemon.
 
 #include <gio/gio.h>
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 
 using namespace laufey_common;
 
@@ -44,6 +47,9 @@ struct Update {
   std::string uri;
   int64_t count = -1;
   bool visible = false;
+  bool has_progress = false;
+  double progress = -1;
+  bool progress_visible = false;
 };
 std::mutex g_mutex;
 std::vector<Update> g_updates;
@@ -61,6 +67,14 @@ void OnUpdate(GDBusConnection*, const gchar*, const gchar*, const gchar*,
   gboolean visible = FALSE;
   if (g_variant_lookup(props, "count-visible", "b", &visible))
     u.visible = visible;
+  gdouble progress = -1;
+  if (g_variant_lookup(props, "progress", "d", &progress)) {
+    u.has_progress = true;
+    u.progress = progress;
+  }
+  gboolean progress_visible = FALSE;
+  if (g_variant_lookup(props, "progress-visible", "b", &progress_visible))
+    u.progress_visible = progress_visible;
   g_variant_unref(props);
   std::lock_guard<std::mutex> lock(g_mutex);
   g_updates.push_back(u);
@@ -157,6 +171,12 @@ int main() {
   EXPECT(!LauncherEntryAvailable(&reason));
   EXPECT(Contains(reason, "no dock reads launcher badges"));
   EXPECT(!SetLauncherEntryBadge("3"));
+  // The progress bar: the same reason, without the badge's fallback.
+  EXPECT(!LauncherEntryProgressAvailable(&reason));
+  EXPECT(Contains(reason, "no dock reads launcher badges"));
+  EXPECT(!Contains(reason, "the badge is"));
+  EXPECT(!SetLauncherEntryProgress(
+      NormalizeDockProgress(0.5, LAUFEY_DOCK_PROGRESS_NORMAL)));
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   EXPECT(UpdateCount() == 0);
 
@@ -197,6 +217,30 @@ int main() {
   EXPECT(SetLauncherEntryBadge("5"));
   EXPECT(WaitFor([] { return UpdateCount() == 5; }));
   EXPECT(LastUpdate().count == 5 && LastUpdate().visible);
+
+  // The progress bar, in Updates of its own (the dock keeps the count).
+  EXPECT(LauncherEntryProgressAvailable(&reason) && reason.empty());
+  EXPECT(SetLauncherEntryProgress(
+      NormalizeDockProgress(0.25, LAUFEY_DOCK_PROGRESS_NORMAL)));
+  EXPECT(WaitFor([] { return UpdateCount() == 6; }));
+  u = LastUpdate();
+  EXPECT(u.uri == "application://dev.laufey.badgetest.desktop");
+  EXPECT(u.has_progress && u.progress == 0.25 && u.progress_visible);
+  EXPECT(u.count == -1);
+  // Clamped; ERROR shows the value (the launcher has no colours).
+  EXPECT(SetLauncherEntryProgress(
+      NormalizeDockProgress(4, LAUFEY_DOCK_PROGRESS_ERROR)));
+  EXPECT(WaitFor([] { return UpdateCount() == 7; }));
+  EXPECT(LastUpdate().progress == 1 && LastUpdate().progress_visible);
+  // INDETERMINATE has no launcher form: hidden.
+  EXPECT(SetLauncherEntryProgress(
+      NormalizeDockProgress(0.5, LAUFEY_DOCK_PROGRESS_INDETERMINATE)));
+  EXPECT(WaitFor([] { return UpdateCount() == 8; }));
+  EXPECT(LastUpdate().has_progress && !LastUpdate().progress_visible);
+  EXPECT(SetLauncherEntryProgress(
+      NormalizeDockProgress(0, LAUFEY_DOCK_PROGRESS_NONE)));
+  EXPECT(WaitFor([] { return UpdateCount() == 9; }));
+  EXPECT(!LastUpdate().progress_visible);
 
   std::printf("laufey_launcher_entry_dbus_test: ok\n");
   std::fflush(stdout);

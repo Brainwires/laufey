@@ -5,6 +5,7 @@
 #include "custom_schemes.h"
 #include "runtime_loader.h"
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_bridge_origin.h"
 #include "laufey_cef_commit_gate.h"
 #include "laufey_cef_profile_lock.h"
@@ -244,6 +245,8 @@ void LaufeyWindowDelegate::OnWindowCreated(CefRefPtr<CefWindow> window) {
     laufey_common::WinSubclassForStateChanges(reinterpret_cast<void*>(handle),
                                               laufey_id_,
                                               CefScheduleWindowStateRecheck);
+    // The dock progress bar on its taskbar button.
+    laufey_common::TrackTaskbarProgressWin(reinterpret_cast<void*>(handle));
 #elif defined(__linux__)
     if (no_activate) {
       ConfigureLinuxWindowAsPanel(handle);

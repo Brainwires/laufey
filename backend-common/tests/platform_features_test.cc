@@ -550,7 +550,8 @@ int main() {
          "\"notificationScheduleWhileClosed\":false,"
          "\"notificationScheduleReason\":null,"
          "\"notificationServerCapabilities\":null,\"badge\":null,"
-         "\"badgeReason\":null,\"fileChooser\":null,"
+         "\"badgeReason\":null,\"progress\":null,\"progressReason\":null,"
+         "\"fileChooser\":null,"
          "\"fileChooserReason\":null,\"windowBlur\":null,"
          "\"windowBlurReason\":null,\"passkeys\":null,"
          "\"passkeysReason\":null,\"microphoneAccess\":null,"
@@ -627,6 +628,7 @@ int main() {
     l.notification_server_caps = {"actions", "body-markup"};
     l.badge = "title";
     l.badge_reason = "no dock reads launcher badges";
+    l.progress_reason = "no dock reads launcher badges";
     std::string lj = PlatformFeaturesToJson(l);
     EXPECT(Contains(lj, "\"notificationTransport\":\"portal\""));
     EXPECT(Contains(lj,
@@ -640,6 +642,8 @@ int main() {
                     "\"notificationServerCapabilities\":[\"actions\","
                     "\"body-markup\"]"));
     EXPECT(Contains(lj, "\"badge\":\"title\",\"badgeReason\":\"no dock"));
+    // The progress bar (API 61): null with the reason.
+    EXPECT(Contains(lj, "\"progress\":null,\"progressReason\":\"no dock"));
   }
   {
     PlatformFeatures k = f;

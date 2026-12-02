@@ -826,6 +826,12 @@ static void Backend_SetDockBadge(void* data, const char* badge_or_null) {
   }
 }
 
+static void Backend_SetDockProgress(void* data, double progress, int state) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->SetDockProgress(progress, state);
+}
+
 static void Backend_BounceDock(void* data, int type) {
   RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
   if (LaufeyBackend* backend = loader->GetBackend()) {
@@ -2102,6 +2108,7 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.write_clipboard_text = Backend_WriteClipboardText;
 
   backend_api_.set_dock_badge = Backend_SetDockBadge;
+  backend_api_.set_dock_progress = Backend_SetDockProgress;
   backend_api_.bounce_dock = Backend_BounceDock;
   backend_api_.set_dock_menu = Backend_SetDockMenu;
   backend_api_.set_dock_visible = Backend_SetDockVisible;

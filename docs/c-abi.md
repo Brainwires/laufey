@@ -88,7 +88,9 @@ The pointers group into:
   process). See [devtools.md](devtools.md).
 - **Dialogs** — `show_dialog`, `string_free`.
 - **Dock / taskbar** — `set_dock_badge`, `bounce_dock`, `set_dock_menu`,
-  `set_dock_visible`, `set_dock_reopen_handler`.
+  `set_dock_visible`, `set_dock_reopen_handler`; API 61 adds `set_dock_progress`
+  (a progress bar on the icon, `LAUFEY_DOCK_PROGRESS_*`; see
+  [dock-taskbar.md](dock-taskbar.md#the-progress-bar-api-61)), `NULL` on Winit.
 - **Deep links** (API ≥ 35) — `set_open_url_handler`, macOS-only and buffered
   until a handler registers (see [deep-links.md](deep-links.md)).
 - **Single instance** (API ≥ 36) — `set_second_instance_handler`: a later launch

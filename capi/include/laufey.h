@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 60
+#define LAUFEY_API_VERSION 61
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -914,6 +914,15 @@ typedef struct laufey_test_input {
 // NSRequestUserAttentionType so the ABI passes through unchanged.
 #define LAUFEY_DOCK_BOUNCE_INFORMATIONAL 10
 #define LAUFEY_DOCK_BOUNCE_CRITICAL 0
+
+// Dock / taskbar progress states for set_dock_progress (API >= 61). NONE
+// removes the bar; INDETERMINATE shows activity without a value; ERROR and
+// PAUSED show the value in red / yellow (Windows' TBPF_ERROR / TBPF_PAUSED).
+#define LAUFEY_DOCK_PROGRESS_NONE 0
+#define LAUFEY_DOCK_PROGRESS_NORMAL 1
+#define LAUFEY_DOCK_PROGRESS_INDETERMINATE 2
+#define LAUFEY_DOCK_PROGRESS_ERROR 3
+#define LAUFEY_DOCK_PROGRESS_PAUSED 4
 
 // How many deep-link URLs a backend buffers while no open-url handler is
 // registered (see set_open_url_handler). A cold start delivers one; the cap
@@ -3472,6 +3481,23 @@ struct laufey_backend_api {
   // a client learns the pointer's position only inside its own surfaces;
   // Winit). Any thread (it waits for the UI thread).
   bool (*get_pointer_state)(void* backend_data, laufey_pointer_state_t* out);
+
+  // --- Dock progress (API >= 61) ---------------------------------------------
+  //
+  // A progress bar on the app's dock / taskbar icon, app-scoped like the
+  // badge and kept with no window open. `state` is LAUFEY_DOCK_PROGRESS_*;
+  // `progress` is 0..1 (clamped; NaN reads as 0) and ignored for NONE and
+  // INDETERMINATE. An unknown state removes the bar. macOS: the Dock tile
+  // draws the app icon with a bar along its bottom (red for ERROR, yellow
+  // for PAUSED, a moving segment for INDETERMINATE); the badge stays on top.
+  // Windows: ITaskbarList3 SetProgressState / SetProgressValue on the
+  // taskbar button of every top-level window; a window created later gets
+  // the current state once its button exists. Linux: the launcher's
+  // `progress` / `progress-visible` (com.canonical.Unity.LauncherEntry, where
+  // a dock reads it, as for the badge; no colours, and INDETERMINATE hides
+  // the bar). platform_features' `progress` says which applies. Any thread.
+  // NULL on Winit.
+  void (*set_dock_progress)(void* backend_data, double progress, int state);
 };
 
 #ifdef __cplusplus

@@ -9,6 +9,7 @@
 
 #import <objc/message.h>
 #include "laufey_backend_common.h"
+#include "laufey_dock_progress.h"
 #include "laufey_quit_request.h"
 #include "laufey_media_capture.h"
 #include "laufey_will_navigate.h"
@@ -191,6 +192,9 @@ class WKWebViewBackend : public LaufeyBackend {
   }
 
   void SetDockBadge(const char* badge_or_null) override;
+  void SetDockProgress(double progress, int state) override {
+    laufey_common::SetDockProgress(progress, state);
+  }
   void BounceDock(int type) override;
   void SetDockMenu(laufey_value_t* menu_template,
                    const laufey_backend_api_t* api,
