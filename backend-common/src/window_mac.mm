@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 
+#include "laufey_backdrop_options.h"
 #include "laufey_hidden_window_mac.h"
 #include "laufey_launch_config.h"
 #include "laufey_title_options.h"
@@ -191,6 +192,10 @@ void ApplyTrafficLights(NSWindow* w, int x, int y) {
 
 const char kEffectViewKey = 0;
 const char kDrewBackgroundKey = 0;
+// The window's own opacity / background colour while rounded corners made it
+// clear (set_window_backdrop_ex), to put back when they go.
+const char kRoundedOpaqueKey = 0;
+const char kRoundedBackgroundKey = 0;
 
 bool IsKnownMaterial(int m) {
   switch (m) {
@@ -212,6 +217,68 @@ bool IsKnownMaterial(int m) {
     default:
       return false;
   }
+}
+
+// A resizable rounded rectangle for NSVisualEffectView.maskImage: the corners
+// keep `radius` and the middle stretches, so the mask follows the window as
+// it resizes (the standard way to round vibrancy; a layer cornerRadius on
+// the effect view itself breaks its blur).
+NSImage* RoundedMaskImage(CGFloat radius) {
+  CGFloat edge = 2 * radius + 1;
+  NSImage* image = [NSImage imageWithSize:NSMakeSize(edge, edge)
+                                  flipped:NO
+                           drawingHandler:^BOOL(NSRect rect) {
+                             [[NSColor blackColor] setFill];
+                             [[NSBezierPath bezierPathWithRoundedRect:rect
+                                                              xRadius:radius
+                                                              yRadius:radius]
+                                 fill];
+                             return YES;
+                           }];
+  image.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
+  image.resizingMode = NSImageResizingModeStretch;
+  return image;
+}
+
+// Rounds (radius > 0) or squares (radius <= 0) the effect view's mask and
+// the web view's layer, then has AppKit recompute the window's shadow from
+// the new shape (now and once the layers have drawn).
+void ApplyBackdropCorners(NSWindow* w, NSVisualEffectView* effect, NSView* web,
+                          CGFloat radius) {
+  bool round = radius > 0;
+  if (effect)
+    effect.maskImage = round ? RoundedMaskImage(radius) : nil;
+  // The corners outside the mask must show what is behind the window, so an
+  // opaque window turns clear while rounded (and back after).
+  NSNumber* saved_opaque = objc_getAssociatedObject(w, &kRoundedOpaqueKey);
+  if (round && !saved_opaque) {
+    objc_setAssociatedObject(w, &kRoundedOpaqueKey, @(w.opaque),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(w, &kRoundedBackgroundKey, w.backgroundColor,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    w.opaque = NO;
+    w.backgroundColor = [NSColor clearColor];
+  } else if (!round && saved_opaque) {
+    w.opaque = saved_opaque.boolValue;
+    NSColor* background = objc_getAssociatedObject(w, &kRoundedBackgroundKey);
+    if (background)
+      w.backgroundColor = background;
+    objc_setAssociatedObject(w, &kRoundedOpaqueKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(w, &kRoundedBackgroundKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  if (round)
+    web.wantsLayer = YES;
+  if (web.layer) {
+    web.layer.cornerRadius = round ? radius : 0;
+    web.layer.masksToBounds = round ? YES : NO;
+  }
+  [w invalidateShadow];
+  __weak NSWindow* weak = w;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [weak invalidateShadow];
+  });
 }
 
 bool g_display_watcher_installed = false;
@@ -727,6 +794,12 @@ void MacReapplyTrafficLightPosition(void* nswindow) {
 }
 
 bool MacSetVibrancy(void* nswindow, void* webview, int backdrop, int material) {
+  return MacSetVibrancyEx(nswindow, webview, backdrop, material,
+                          LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW, -1);
+}
+
+bool MacSetVibrancyEx(void* nswindow, void* webview, int backdrop,
+                      int material, int state, double corner_radius) {
   NSWindow* w = (__bridge NSWindow*)nswindow;
   NSView* web = (__bridge NSView*)webview;
   if (!w || !web)
@@ -735,6 +808,8 @@ bool MacSetVibrancy(void* nswindow, void* webview, int backdrop, int material) {
   if (backdrop == LAUFEY_BACKDROP_NONE) {
     if (!effect)
       return true;
+    // The corners go with the backdrop.
+    ApplyBackdropCorners(w, effect, web, 0);
     [web removeFromSuperview];
     [w setContentView:web];
     [w makeFirstResponder:web];
@@ -780,6 +855,16 @@ bool MacSetVibrancy(void* nswindow, void* webview, int backdrop, int material) {
     }
   }
   effect.material = static_cast<NSVisualEffectMaterial>(material);
+  // FollowsWindowActiveState shows the flat inactive material in a window
+  // that is not key, which a never-key overlay never is; Active blurs always.
+  effect.state =
+      static_cast<NSVisualEffectState>(NormalizeVibrancyState(state));
+  // The radius is clamped to the window as it is now; the mask image
+  // stretches with later resizes.
+  NSSize size = effect.bounds.size;
+  double radius =
+      ClampBackdropCornerRadius(corner_radius, size.width, size.height);
+  ApplyBackdropCorners(w, effect, web, radius > 0 ? radius : 0);
   return true;
 }
 

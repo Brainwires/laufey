@@ -970,6 +970,13 @@ class LaufeyBackend {
                                  int /*material*/) {
     return false;
   }
+  // set_window_backdrop_ex (API 62): a backend that honours none of the
+  // options applies the backdrop alone (Linux).
+  virtual bool SetWindowBackdropEx(uint32_t window_id, int backdrop,
+                                   int material, int /*vibrancy_state*/,
+                                   double /*corner_radius*/) {
+    return SetWindowBackdrop(window_id, backdrop, material);
+  }
   virtual bool GetWindowNormalBounds(uint32_t /*window_id*/, int* /*x*/,
                                      int* /*y*/, int* /*width*/,
                                      int* /*height*/) {

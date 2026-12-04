@@ -635,6 +635,9 @@ class WebView2Backend : public LaufeyBackend {
   std::string MenuSnapshot(int32_t kind, uint32_t id) override;
   bool WebViewRestack(uint32_t window_id,
                       const std::vector<uint32_t>& bottom_to_top) override;
+  // The corner preference after the backdrop (API 62; no vibrancy here).
+  bool SetWindowBackdropEx(uint32_t window_id, int backdrop, int material,
+                           int vibrancy_state, double corner_radius) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
   bool GetWindowNormalBounds(uint32_t window_id, int* x, int* y, int* width,
@@ -3591,6 +3594,19 @@ bool WebView2Backend::SetWindowBackdrop(uint32_t window_id, int backdrop,
     ok = true;
   });
   return ok;
+}
+
+bool WebView2Backend::SetWindowBackdropEx(uint32_t window_id, int backdrop,
+                                          int material, int /*vibrancy_state*/,
+                                          double corner_radius) {
+  if (!SetWindowBackdrop(window_id, backdrop, material))
+    return false;
+  RunOnUiThreadSync([&] {
+    std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+    if (auto* state = GetWindow(window_id))
+      laufey_common::WinSetCornerPreference(state->hwnd, corner_radius);
+  });
+  return true;
 }
 
 bool WebView2Backend::GetWindowNormalBounds(uint32_t window_id, int* x, int* y,

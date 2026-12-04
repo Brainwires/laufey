@@ -460,6 +460,8 @@ class WKWebViewBackend : public LaufeyBackend {
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
+  bool SetWindowBackdropEx(uint32_t window_id, int backdrop, int material,
+                           int vibrancy_state, double corner_radius) override;
   bool GetWindowNormalBounds(uint32_t window_id, int* x, int* y, int* width,
                              int* height) override;
   void SetQuitOnLastWindowClosed(bool quit) override;
@@ -4310,6 +4312,9 @@ uint32_t WKWebViewBackend::WindowCapabilities() {
          LAUFEY_WINDOW_CAP_DISPLAY_EVENTS | LAUFEY_WINDOW_CAP_TITLEBAR_HIDDEN |
          LAUFEY_WINDOW_CAP_TITLEBAR_HIDDEN_INSET |
          LAUFEY_WINDOW_CAP_TRAFFIC_LIGHT_POSITION | LAUFEY_WINDOW_CAP_VIBRANCY |
+         // API 62: set_window_backdrop_ex's vibrancy state and exact corners.
+         LAUFEY_WINDOW_CAP_VIBRANCY_STATE |
+         LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS |
          LAUFEY_WINDOW_CAP_NORMAL_BOUNDS | LAUFEY_WINDOW_CAP_KEEP_ALIVE |
          LAUFEY_WINDOW_CAP_SET_POSITION | LAUFEY_WINDOW_CAP_FILE_DROP |
          LAUFEY_WINDOW_CAP_FILE_DROP_ENTER_PATHS |
@@ -4523,6 +4528,13 @@ bool WKWebViewBackend::SetWindowTrafficLightPosition(uint32_t window_id, int x,
 
 bool WKWebViewBackend::SetWindowBackdrop(uint32_t window_id, int backdrop,
                                          int material) {
+  return SetWindowBackdropEx(window_id, backdrop, material,
+                             LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW, -1);
+}
+
+bool WKWebViewBackend::SetWindowBackdropEx(uint32_t window_id, int backdrop,
+                                           int material, int vibrancy_state,
+                                           double corner_radius) {
   __block bool result = false;
   RunOnMainSync(^{
     NSWindow* window = nil;
@@ -4535,8 +4547,9 @@ bool WKWebViewBackend::SetWindowBackdrop(uint32_t window_id, int backdrop,
       }
     }
     if (window && webview)
-      result = laufey_common::MacSetVibrancy(
-          (__bridge void*)window, (__bridge void*)webview, backdrop, material);
+      result = laufey_common::MacSetVibrancyEx(
+          (__bridge void*)window, (__bridge void*)webview, backdrop, material,
+          vibrancy_state, corner_radius);
   });
   return result;
 }

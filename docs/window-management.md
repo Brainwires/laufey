@@ -603,6 +603,54 @@ background transparent while one is set.
 `set_backdrop` returns `false` and changes nothing when the backend / OS can't
 show that backdrop.
 
+### Vibrancy state and rounded corners (API ≥ 62)
+
+```rust
+use laufey::{Backdrop, BackdropOptions, VibrancyMaterial, VibrancyState};
+
+// A non-activating, transparent overlay: blur although it is never key, with
+// 12-point corners.
+win.set_backdrop_with_options(
+  Backdrop::Vibrancy(VibrancyMaterial::Hud),
+  BackdropOptions {
+    vibrancy_state: VibrancyState::Active,
+    corner_radius: Some(12.0),
+  },
+)?;
+```
+
+`set_backdrop_with_options` (C: `set_window_backdrop_ex`) replaces the window's
+whole backdrop setup, so calling it (or it with the default options) again
+undoes an earlier call's state and corners. A negative, NaN or infinite radius
+is an error (`BackdropOptionsError`) and changes nothing; a huge one is clamped
+to half the window's shorter side when applied.
+
+- **macOS, WKWebView**: `vibrancy_state` is the `NSVisualEffectView`'s `state`.
+  The default, `FollowsWindow`, shows the flat inactive material whenever the
+  window is not key, so a window that never becomes key (one created
+  `NO_ACTIVATE`) never blurs; `Active` always blurs. `corner_radius` (vibrancy
+  only) sets the effect view's `maskImage` to a resizable rounded rectangle (cap
+  insets = radius, so it follows the window as it resizes), rounds and clips the
+  web view's layer to the same radius, makes an opaque window clear while
+  rounded (the corners outside the mask show what is behind it; put back when
+  the corners go) and recomputes the window's shadow from the new shape. The
+  radius is clamped when applied, against the window's size then.
+  `Backdrop::None` removes the corners with the backdrop.
+- **Windows 11, WebView2**: `corner_radius` maps to
+  `DWMWA_WINDOW_CORNER_PREFERENCE` for any backdrop: `0` square
+  (`DWMWCP_DONOTROUND`), under 6 small round (`ROUNDSMALL`, 4 px), 6 or more
+  round (`ROUND`, 8 px), `None` the system's default. Not the exact radius, so
+  `backdrop_corner_radius()` stays `false`; nothing changes on Windows 10. There
+  is no vibrancy, so no state.
+- **WebKitGTK, CEF**: the options are ignored and the backdrop alone applied
+  (CEF shows none). **Winit**: `false`.
+
+`window_capabilities()` reports `vibrancy_state()`
+(`LAUFEY_WINDOW_CAP_VIBRANCY_STATE`) and `backdrop_corner_radius()`
+(`LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS`) where they are honoured exactly:
+WKWebView on macOS. Against a backend from before API 62 the call applies the
+backdrop when the options are the defaults and returns `Ok(false)` otherwise.
+
 ## Capabilities (API ≥ 38)
 
 `laufey::window_capabilities()` says what this backend can do on this OS (and
@@ -618,6 +666,7 @@ build), so an app can surface "unsupported" instead of pretending:
 | traffic-light position    | ✓         | ✓         | –              | –           | –         | –               | –                      |
 | Mica / Acrylic / tabbed   | –         | –         | ✓ (Windows 11) | –           | –         | –               | –                      |
 | vibrancy                  | ✓         | –         | –              | –           | –         | –               | –                      |
+| vibrancy state, corners   | ✓         | –         | corners (DWM)  | –           | –         | –               | –                      |
 | blur (KWin)               | –         | –         | –              | –           | ✓ (KWin)  | –               | –                      |
 | normal bounds             | ✓         | ✓         | ✓              | ✓           | ✓         | ✓               | ✓                      |
 | keep-alive with no window | ✓         | ✓         | ✓              | ✓           | ✓         | ✓               | ✓                      |

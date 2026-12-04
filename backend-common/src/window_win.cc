@@ -17,12 +17,16 @@
 #include <mutex>
 #include <string>
 
+#include "laufey_backdrop_options.h"
 #include "laufey_backend_common.h"
 #include "laufey_window.h"
 
 // Newer than some SDKs.
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
 // Windows 11 21H2 (22000) only, undocumented: Mica on / off.
 #define LAUFEY_DWMWA_MICA_EFFECT 1029
@@ -407,6 +411,16 @@ bool WinSetBackdrop(void* hwnd_ptr, int backdrop) {
   DwmExtendFrameIntoClientArea(hwnd, &margins);
   InvalidateRect(hwnd, nullptr, TRUE);
   return true;
+}
+
+bool WinSetCornerPreference(void* hwnd_ptr, double corner_radius) {
+  HWND hwnd = static_cast<HWND>(hwnd_ptr);
+  if (!hwnd || !IsWindow(hwnd) || WinBuildNumber() < 22000)
+    return false;
+  // DWM_WINDOW_CORNER_PREFERENCE, an enum DWM reads as a 32-bit int.
+  int preference = WinCornerPreferenceForRadius(corner_radius);
+  return SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                         &preference, sizeof(preference)));
 }
 
 namespace {

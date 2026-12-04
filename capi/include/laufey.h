@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 61
+#define LAUFEY_API_VERSION 62
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -194,6 +194,15 @@ extern "C" {
 #define LAUFEY_VIBRANCY_UNDER_WINDOW_BACKGROUND 21
 #define LAUFEY_VIBRANCY_UNDER_PAGE_BACKGROUND 22
 
+// macOS vibrancy states for set_window_backdrop_ex (API >= 62), the
+// NSVisualEffectState values. FOLLOWS_WINDOW (the default, and all
+// set_window_backdrop gives) blurs only while the window is key: a window
+// that never becomes key (an overlay made with LAUFEY_WINDOW_FLAG_NO_ACTIVATE)
+// shows the flat inactive material. ACTIVE always blurs; INACTIVE never does.
+#define LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW 0
+#define LAUFEY_VIBRANCY_STATE_ACTIVE 1
+#define LAUFEY_VIBRANCY_STATE_INACTIVE 2
+
 // Capability bits returned by window_capabilities: what this backend can do
 // on this OS (and OS build) right now. A setter for a capability that is not
 // reported is a no-op (or returns false); a getter returns its "unknown"
@@ -245,6 +254,12 @@ extern "C" {
 // get_pointer_state answers (API 60): where the pointer is on the screen,
 // the buttons held and the app's window under it.
 #define LAUFEY_WINDOW_CAP_POINTER_STATE (1u << 26)
+// set_window_backdrop_ex honours `vibrancy_state` (API 62; macOS WKWebView).
+#define LAUFEY_WINDOW_CAP_VIBRANCY_STATE (1u << 27)
+// set_window_backdrop_ex rounds the backdrop and the page to exactly
+// `corner_radius` (API 62; macOS WKWebView). Windows 11 maps a radius to
+// DWM's round / small-round / square corners without reporting this bit.
+#define LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS (1u << 28)
 
 // --- Drag and drop (API >= 39) ----------------------------------------------
 //
@@ -3498,6 +3513,30 @@ struct laufey_backend_api {
   // the bar). platform_features' `progress` says which applies. Any thread.
   // NULL on Winit.
   void (*set_dock_progress)(void* backend_data, double progress, int state);
+
+  // --- Backdrop options (API >= 62) ------------------------------------------
+  //
+  // set_window_backdrop with options; it replaces the window's whole backdrop
+  // setup, so a call without them (state FOLLOWS_WINDOW, radius < 0) undoes
+  // an earlier call's. `vibrancy_state` is LAUFEY_VIBRANCY_STATE_* and applies
+  // to LAUFEY_BACKDROP_VIBRANCY only (an unknown value is FOLLOWS_WINDOW).
+  // `corner_radius` is in points: negative or NaN leaves the corners as the
+  // OS draws them; 0 or more rounds them (0: square).
+  //   macOS (WKWebView, LAUFEY_BACKDROP_VIBRANCY): the effect view's
+  //     maskImage is a resizable rounded rectangle and the web view's layer
+  //     is rounded and clipped to the same radius, clamped to half the
+  //     window's shorter side when applied; the window's shadow follows the
+  //     shape. LAUFEY_BACKDROP_NONE removes both.
+  //   Windows 11 (WebView2): DWMWA_WINDOW_CORNER_PREFERENCE, any backdrop:
+  //     0 square, under 6 small round, 6 or more round, negative the
+  //     default. Not the exact radius, so no CORNER_RADIUS capability.
+  //   Elsewhere the options are ignored (the backdrop is still applied).
+  // LAUFEY_WINDOW_CAP_VIBRANCY_STATE and _BACKDROP_CORNER_RADIUS say where
+  // they are honoured exactly. Returns what set_window_backdrop would. NULL on
+  // Winit.
+  bool (*set_window_backdrop_ex)(void* backend_data, uint32_t window_id,
+                                 int backdrop, int material,
+                                 int vibrancy_state, double corner_radius);
 };
 
 #ifdef __cplusplus

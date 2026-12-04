@@ -4026,6 +4026,14 @@ static bool Backend_SetWindowBackdrop(void* /*data*/, uint32_t /*window_id*/,
   return backdrop == LAUFEY_BACKDROP_NONE;
 }
 
+// set_window_backdrop_ex (API 62): no backdrop to take options either.
+static bool Backend_SetWindowBackdropEx(void* data, uint32_t window_id,
+                                        int backdrop, int material,
+                                        int /*vibrancy_state*/,
+                                        double /*corner_radius*/) {
+  return Backend_SetWindowBackdrop(data, window_id, backdrop, material);
+}
+
 static bool Backend_GetWindowNormalBounds(void* /*data*/, uint32_t window_id,
                                           int* x, int* y, int* width,
                                           int* height) {
@@ -4253,6 +4261,7 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;
   backend_api_.set_window_backdrop = Backend_SetWindowBackdrop;
+  backend_api_.set_window_backdrop_ex = Backend_SetWindowBackdropEx;
   backend_api_.get_window_normal_bounds = Backend_GetWindowNormalBounds;
   backend_api_.set_quit_on_last_window_closed =
       Backend_SetQuitOnLastWindowClosed;

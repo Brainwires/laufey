@@ -72,6 +72,13 @@ pub const LAUFEY_WINDOW_CAP_TOOLBAR_STYLE: u32 = 1 << 24;
 // API 60: the stacking order of the app's windows, and the pointer.
 pub const LAUFEY_WINDOW_CAP_Z_ORDER: u32 = 1 << 25;
 pub const LAUFEY_WINDOW_CAP_POINTER_STATE: u32 = 1 << 26;
+// API 62: set_window_backdrop_ex's vibrancy state and exact corner radius.
+pub const LAUFEY_WINDOW_CAP_VIBRANCY_STATE: u32 = 1 << 27;
+pub const LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS: u32 = 1 << 28;
+
+pub const LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW: c_int = 0;
+pub const LAUFEY_VIBRANCY_STATE_ACTIVE: c_int = 1;
+pub const LAUFEY_VIBRANCY_STATE_INACTIVE: c_int = 2;
 
 /// The button that clicks (the right one for a user who swapped them): a
 /// bit of [`PointerState::buttons`], as a DOM `MouseEvent.buttons`.
@@ -299,6 +306,111 @@ impl Backdrop {
   }
 }
 
+/// When macOS vibrancy blurs (NSVisualEffectState, API 62).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VibrancyState {
+  /// Blur while the window is key, the flat inactive material otherwise
+  /// (what [`Window::set_backdrop`] gives). A window that never becomes key,
+  /// such as a non-activating overlay, never blurs.
+  #[default]
+  FollowsWindow,
+  /// Always blur.
+  Active,
+  /// Never blur (the inactive material).
+  Inactive,
+}
+
+impl VibrancyState {
+  fn raw(self) -> c_int {
+    match self {
+      VibrancyState::FollowsWindow => LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW,
+      VibrancyState::Active => LAUFEY_VIBRANCY_STATE_ACTIVE,
+      VibrancyState::Inactive => LAUFEY_VIBRANCY_STATE_INACTIVE,
+    }
+  }
+}
+
+/// The options of [`Window::set_backdrop_with_options`] (API 62). The default
+/// is what [`Window::set_backdrop`] does.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BackdropOptions {
+  /// For [`Backdrop::Vibrancy`] only (see
+  /// [`WindowCapabilities::vibrancy_state`]).
+  pub vibrancy_state: VibrancyState,
+  /// Round the window's corners to this many points (0: square); `None`
+  /// leaves them as the OS draws them. Exact where
+  /// [`WindowCapabilities::backdrop_corner_radius`] says so (macOS
+  /// vibrancy: clamped to half the window's shorter side when applied);
+  /// Windows 11 picks DWM's square, small-round or round corners.
+  pub corner_radius: Option<f64>,
+}
+
+/// Why [`Window::set_backdrop_with_options`] refused its options.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackdropOptionsError {
+  /// `corner_radius` was negative, NaN or infinite.
+  InvalidCornerRadius(f64),
+}
+
+impl std::fmt::Display for BackdropOptionsError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      BackdropOptionsError::InvalidCornerRadius(r) => write!(
+        f,
+        "corner radius must be a finite number of points, 0 or more (got {r})"
+      ),
+    }
+  }
+}
+
+impl std::error::Error for BackdropOptionsError {}
+
+impl BackdropOptions {
+  /// `Err` for a negative, NaN or infinite corner radius. A huge finite one
+  /// is fine: the backend clamps it to the window.
+  pub fn validate(&self) -> Result<(), BackdropOptionsError> {
+    match self.corner_radius {
+      Some(r) if !r.is_finite() || r < 0.0 => {
+        Err(BackdropOptionsError::InvalidCornerRadius(r))
+      }
+      _ => Ok(()),
+    }
+  }
+
+  /// `(vibrancy_state, corner_radius)` as `set_window_backdrop_ex` takes
+  /// them: no radius is -1.
+  fn raw(&self) -> (c_int, f64) {
+    (
+      self.vibrancy_state.raw(),
+      self.corner_radius.unwrap_or(-1.0),
+    )
+  }
+}
+
+fn set_backdrop_with(
+  api: &LaufeyBackendApi,
+  window_id: u32,
+  backdrop: Backdrop,
+  options: BackdropOptions,
+) -> Result<bool, BackdropOptionsError> {
+  options.validate()?;
+  let (kind, material) = backdrop.raw();
+  if let Some(f) = api.set_window_backdrop_ex {
+    let (state, radius) = options.raw();
+    return Ok(unsafe {
+      f(api.backend_data, window_id, kind, material, state, radius)
+    });
+  }
+  // A backend from before API 62 can still apply the backdrop alone.
+  if options != BackdropOptions::default() {
+    return Ok(false);
+  }
+  Ok(match api.set_window_backdrop {
+    Some(f) => unsafe { f(api.backend_data, window_id, kind, material) },
+    None => false,
+  })
+}
+
 /// The pointer, as the OS reports it now ([`pointer_state`], API 60).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PointerState {
@@ -358,6 +470,15 @@ impl WindowCapabilities {
   }
   pub fn vibrancy(&self) -> bool {
     self.has(LAUFEY_WINDOW_CAP_VIBRANCY)
+  }
+  /// [`BackdropOptions::vibrancy_state`] is honoured (macOS WKWebView).
+  pub fn vibrancy_state(&self) -> bool {
+    self.has(LAUFEY_WINDOW_CAP_VIBRANCY_STATE)
+  }
+  /// [`BackdropOptions::corner_radius`] is honoured exactly (macOS WKWebView
+  /// vibrancy; Windows 11 rounds to DWM's corners without reporting it).
+  pub fn backdrop_corner_radius(&self) -> bool {
+    self.has(LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS)
   }
   /// [`Backdrop::Blur`] works (KWin's blur on Linux).
   pub fn blur(&self) -> bool {
@@ -827,6 +948,21 @@ impl Window {
     }
   }
 
+  /// [`Window::set_backdrop`] with [`BackdropOptions`] (API 62): the vibrancy
+  /// state and rounded corners. The call replaces the whole backdrop setup,
+  /// so the default options undo an earlier call's. `Err` for invalid
+  /// options (nothing changes); `Ok(false)` where the backdrop can't show,
+  /// or where a backend from before API 62 was asked for options. See
+  /// [`WindowCapabilities::vibrancy_state`] and
+  /// [`WindowCapabilities::backdrop_corner_radius`] for where they apply.
+  pub fn set_backdrop_with_options(
+    &self,
+    backdrop: Backdrop,
+    options: BackdropOptions,
+  ) -> Result<bool, BackdropOptionsError> {
+    set_backdrop_with(api(), self.id(), backdrop, options)
+  }
+
   /// The bounds the window returns to when it leaves the maximized,
   /// minimized or fullscreen state (the current bounds for a normal window):
   /// position as [`Window::get_position`], size as [`Window::get_size`].
@@ -918,6 +1054,137 @@ mod tests {
     assert_eq!(
       LAUFEY_WINDOW_ACTION_LEAVE_FULLSCREEN,
       ffi::LAUFEY_WINDOW_ACTION_LEAVE_FULLSCREEN as c_int
+    );
+  }
+
+  #[test]
+  fn backdrop_options_validate_the_radius() {
+    let ok = |r: Option<f64>| {
+      BackdropOptions {
+        corner_radius: r,
+        ..Default::default()
+      }
+      .validate()
+    };
+    assert_eq!(ok(None), Ok(()));
+    assert_eq!(ok(Some(0.0)), Ok(()));
+    assert_eq!(ok(Some(12.5)), Ok(()));
+    // Huge is fine here: the backend clamps it to half the shorter side.
+    assert_eq!(ok(Some(1e12)), Ok(()));
+    assert_eq!(
+      ok(Some(-1.0)),
+      Err(BackdropOptionsError::InvalidCornerRadius(-1.0))
+    );
+    assert!(matches!(
+      ok(Some(f64::NAN)),
+      Err(BackdropOptionsError::InvalidCornerRadius(r)) if r.is_nan()
+    ));
+    assert!(ok(Some(f64::INFINITY)).is_err());
+    assert!(ok(Some(f64::NEG_INFINITY)).is_err());
+    assert!(ok(Some(-0.0)).is_ok());
+  }
+
+  #[test]
+  fn backdrop_options_encode_like_the_header() {
+    assert_eq!(BackdropOptions::default().raw(), (0, -1.0));
+    let o = BackdropOptions {
+      vibrancy_state: VibrancyState::Active,
+      corner_radius: Some(14.0),
+    };
+    assert_eq!(o.raw(), (ffi::LAUFEY_VIBRANCY_STATE_ACTIVE as c_int, 14.0));
+    assert_eq!(
+      VibrancyState::Inactive.raw(),
+      ffi::LAUFEY_VIBRANCY_STATE_INACTIVE as c_int
+    );
+    assert_eq!(
+      VibrancyState::FollowsWindow.raw(),
+      ffi::LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW as c_int
+    );
+    assert_eq!(
+      LAUFEY_WINDOW_CAP_VIBRANCY_STATE,
+      ffi::LAUFEY_WINDOW_CAP_VIBRANCY_STATE
+    );
+    assert_eq!(
+      LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS,
+      ffi::LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS
+    );
+  }
+
+  static LAST_EX: Mutex<Option<(u32, c_int, c_int, c_int, f64)>> =
+    Mutex::new(None);
+
+  unsafe extern "C" fn fake_ex(
+    _: *mut c_void,
+    id: u32,
+    backdrop: c_int,
+    material: c_int,
+    state: c_int,
+    radius: f64,
+  ) -> bool {
+    *LAST_EX.lock().unwrap() = Some((id, backdrop, material, state, radius));
+    true
+  }
+
+  unsafe extern "C" fn fake_plain(
+    _: *mut c_void,
+    _: u32,
+    _: c_int,
+    _: c_int,
+  ) -> bool {
+    true
+  }
+
+  #[test]
+  fn set_backdrop_with_options_reaches_the_backend() {
+    let hud = Backdrop::Vibrancy(VibrancyMaterial::Hud);
+    let opts = BackdropOptions {
+      vibrancy_state: VibrancyState::Active,
+      corner_radius: Some(1e9),
+    };
+    let mut fake: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    // No backend entry points: nothing applies.
+    assert_eq!(
+      set_backdrop_with(&fake, 7, hud, BackdropOptions::default()),
+      Ok(false)
+    );
+    // A backend from before API 62: the plain backdrop, but no options.
+    fake.set_window_backdrop = Some(fake_plain);
+    assert_eq!(
+      set_backdrop_with(&fake, 7, hud, BackdropOptions::default()),
+      Ok(true)
+    );
+    assert_eq!(set_backdrop_with(&fake, 7, hud, opts), Ok(false));
+    // API 62: the options pass through; the radius unclamped (the backend
+    // clamps it to the window it applies to).
+    fake.set_window_backdrop_ex = Some(fake_ex);
+    assert_eq!(set_backdrop_with(&fake, 7, hud, opts), Ok(true));
+    assert_eq!(
+      *LAST_EX.lock().unwrap(),
+      Some((
+        7,
+        LAUFEY_BACKDROP_VIBRANCY,
+        13,
+        LAUFEY_VIBRANCY_STATE_ACTIVE,
+        1e9
+      ))
+    );
+    // Invalid options never reach it.
+    *LAST_EX.lock().unwrap() = None;
+    let bad = BackdropOptions {
+      corner_radius: Some(-2.0),
+      ..Default::default()
+    };
+    assert!(set_backdrop_with(&fake, 7, hud, bad).is_err());
+    assert_eq!(*LAST_EX.lock().unwrap(), None);
+    // The defaults go through set_window_backdrop_ex too, undoing an
+    // earlier call's options.
+    assert_eq!(
+      set_backdrop_with(&fake, 7, Backdrop::None, BackdropOptions::default()),
+      Ok(true)
+    );
+    assert_eq!(
+      *LAST_EX.lock().unwrap(),
+      Some((7, LAUFEY_BACKDROP_NONE, 0, 0, -1.0))
     );
   }
 

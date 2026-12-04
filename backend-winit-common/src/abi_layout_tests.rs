@@ -282,7 +282,8 @@ fn vtable_layout_matches_the_header() {
     menu_snapshot,
     get_window_z_order,
     get_pointer_state,
-    set_dock_progress
+    set_dock_progress,
+    set_window_backdrop_ex
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

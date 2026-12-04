@@ -36,6 +36,7 @@ set(LAUFEY_COMMON_SRCS
   src/keymap_vk.cc
   src/title_badge.cc
   src/dock_progress.cc
+  src/backdrop_options.cc
   src/laufey_value.cc
   src/test_hooks.cc
   src/scheme_registry.cc
@@ -412,6 +413,12 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_dock_progress_test tests/dock_progress_test.cc)
   target_link_libraries(laufey_dock_progress_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_dock_progress_test COMMAND laufey_dock_progress_test)
+
+  # Backdrop options (API 62): the vibrancy state, the corner radius clamped
+  # to the window and the Windows corner preference (no OS API).
+  add_executable(laufey_backdrop_options_test tests/backdrop_options_test.cc)
+  target_link_libraries(laufey_backdrop_options_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_backdrop_options_test COMMAND laufey_backdrop_options_test)
 
   # Child web views (API 58): options, URL / partition rules, event JSON,
   # the evaluate envelope and the registry (no OS API).

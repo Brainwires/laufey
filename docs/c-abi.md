@@ -106,11 +106,15 @@ The pointers group into:
   can do), `set_window_titlebar_style` / `set_window_traffic_light_position`
   (macOS), `set_window_backdrop` (Mica / Acrylic on Windows 11, vibrancy on
   macOS, KWin's blur on KDE Plasma: `LAUFEY_BACKDROP_BLUR` /
-  `LAUFEY_WINDOW_CAP_BACKDROP_BLUR`), `get_window_normal_bounds`,
-  `set_quit_on_last_window_closed`, the `quit` contract (ends the loop like the
-  last window closing) and, from API 46, `exit_app` (`quit` with the process's
-  exit code, without waiting for the calling thread; see
-  [backends.md](backends.md#how-an-app-ends)). See
+  `LAUFEY_WINDOW_CAP_BACKDROP_BLUR`; API 62 adds `set_window_backdrop_ex`, the
+  vibrancy state and rounded corners, `LAUFEY_VIBRANCY_STATE_*`,
+  `LAUFEY_WINDOW_CAP_VIBRANCY_STATE` / `_BACKDROP_CORNER_RADIUS`, `NULL` on
+  Winit; see
+  [window-management.md](window-management.md#vibrancy-state-and-rounded-corners-api--62)),
+  `get_window_normal_bounds`, `set_quit_on_last_window_closed`, the `quit`
+  contract (ends the loop like the last window closing) and, from API 46,
+  `exit_app` (`quit` with the process's exit code, without waiting for the
+  calling thread; see [backends.md](backends.md#how-an-app-ends)). See
   [window-management.md](window-management.md). API 39 adds the
   `LAUFEY_WINDOW_CAP_FILE_*` bits for drag and drop and file dialogs. API 57
   adds `set_window_title_visibility` (`LAUFEY_TITLE_*`: hide the title text,

@@ -271,6 +271,13 @@ void MacReapplyTrafficLightPosition(void* nswindow);
 // view or its only subview). `backdrop` is LAUFEY_BACKDROP_VIBRANCY or
 // LAUFEY_BACKDROP_NONE. Returns false for any other backdrop.
 bool MacSetVibrancy(void* nswindow, void* webview, int backdrop, int material);
+// MacSetVibrancy with set_window_backdrop_ex's options (API 62): `state` is
+// LAUFEY_VIBRANCY_STATE_* (NSVisualEffectView.state); `corner_radius` (points,
+// clamped to half the window's shorter side; negative: square, as before)
+// rounds the effect view through a resizable maskImage and the web view's
+// layer to match, and the window's shadow follows. NONE removes both.
+bool MacSetVibrancyEx(void* nswindow, void* webview, int backdrop,
+                      int material, int state, double corner_radius);
 // Brings the app's first shown window to the front, once per process: the
 // app is activated and `nswindow` made key, and the window is ordered in
 // front of other apps' windows even when the system declines the activation
@@ -353,6 +360,10 @@ uint32_t WinBackdropCapabilities();
 // the frame into the client area so the backdrop can show. Returns false for
 // a backdrop this build can't show (and changes nothing).
 bool WinSetBackdrop(void* hwnd, int backdrop);
+// DWMWA_WINDOW_CORNER_PREFERENCE for a set_window_backdrop_ex radius
+// (WinCornerPreferenceForRadius; API 62). False before Windows 11 (22000),
+// where DWM draws square corners anyway.
+bool WinSetCornerPreference(void* hwnd, double corner_radius);
 // Hides (LAUFEY_TITLE_HIDDEN) or shows the caption text and icon of a
 // captioned window through SetWindowThemeAttribute(WTA_NONCLIENT,
 // WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON) (API 57): the caption buttons,
