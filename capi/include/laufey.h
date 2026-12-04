@@ -3536,8 +3536,8 @@ struct laufey_backend_api {
   // Winit; a caller facing a backend without it (API < 62) calls
   // set_window_backdrop and drops the options, as the capi does.
   bool (*set_window_backdrop_ex)(void* backend_data, uint32_t window_id,
-                                 int backdrop, int material,
-                                 int vibrancy_state, double corner_radius);
+                                 int backdrop, int material, int vibrancy_state,
+                                 double corner_radius);
 };
 
 #ifdef __cplusplus
