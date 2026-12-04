@@ -648,8 +648,9 @@ to half the window's shorter side when applied.
 `window_capabilities()` reports `vibrancy_state()`
 (`LAUFEY_WINDOW_CAP_VIBRANCY_STATE`) and `backdrop_corner_radius()`
 (`LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS`) where they are honoured exactly:
-WKWebView on macOS. Against a backend from before API 62 the call applies the
-backdrop when the options are the defaults and returns `Ok(false)` otherwise.
+WKWebView on macOS. Elsewhere, a backend from before API 62 included, the
+options are ignored and the backdrop alone applied, so an app can pass them
+unconditionally.
 
 ## Capabilities (API ≥ 38)
 

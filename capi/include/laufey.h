@@ -3533,7 +3533,8 @@ struct laufey_backend_api {
   //   Elsewhere the options are ignored (the backdrop is still applied).
   // LAUFEY_WINDOW_CAP_VIBRANCY_STATE and _BACKDROP_CORNER_RADIUS say where
   // they are honoured exactly. Returns what set_window_backdrop would. NULL on
-  // Winit.
+  // Winit; a caller facing a backend without it (API < 62) calls
+  // set_window_backdrop and drops the options, as the capi does.
   bool (*set_window_backdrop_ex)(void* backend_data, uint32_t window_id,
                                  int backdrop, int material,
                                  int vibrancy_state, double corner_radius);

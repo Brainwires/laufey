@@ -401,10 +401,8 @@ fn set_backdrop_with(
       f(api.backend_data, window_id, kind, material, state, radius)
     });
   }
-  // A backend from before API 62 can still apply the backdrop alone.
-  if options != BackdropOptions::default() {
-    return Ok(false);
-  }
+  // A backend from before API 62 applies the backdrop alone, ignoring the
+  // options as a backend that can't honour them does.
   Ok(match api.set_window_backdrop {
     Some(f) => unsafe { f(api.backend_data, window_id, kind, material) },
     None => false,
@@ -951,10 +949,12 @@ impl Window {
   /// [`Window::set_backdrop`] with [`BackdropOptions`] (API 62): the vibrancy
   /// state and rounded corners. The call replaces the whole backdrop setup,
   /// so the default options undo an earlier call's. `Err` for invalid
-  /// options (nothing changes); `Ok(false)` where the backdrop can't show,
-  /// or where a backend from before API 62 was asked for options. See
+  /// options (nothing changes); otherwise what [`Window::set_backdrop`]
+  /// returns. The options are honoured where
   /// [`WindowCapabilities::vibrancy_state`] and
-  /// [`WindowCapabilities::backdrop_corner_radius`] for where they apply.
+  /// [`WindowCapabilities::backdrop_corner_radius`] say (Windows 11 maps the
+  /// radius to DWM's corners) and ignored elsewhere, a backend from before
+  /// API 62 included.
   pub fn set_backdrop_with_options(
     &self,
     backdrop: Backdrop,
@@ -1147,13 +1147,14 @@ mod tests {
       set_backdrop_with(&fake, 7, hud, BackdropOptions::default()),
       Ok(false)
     );
-    // A backend from before API 62: the plain backdrop, but no options.
+    // A backend from before API 62: the plain backdrop, the options
+    // ignored.
     fake.set_window_backdrop = Some(fake_plain);
     assert_eq!(
       set_backdrop_with(&fake, 7, hud, BackdropOptions::default()),
       Ok(true)
     );
-    assert_eq!(set_backdrop_with(&fake, 7, hud, opts), Ok(false));
+    assert_eq!(set_backdrop_with(&fake, 7, hud, opts), Ok(true));
     // API 62: the options pass through; the radius unclamped (the backend
     // clamps it to the window it applies to).
     fake.set_window_backdrop_ex = Some(fake_ex);
