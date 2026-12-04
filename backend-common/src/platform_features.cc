@@ -13,6 +13,8 @@
 #include <mutex>
 #ifdef _WIN32
 #include <process.h>
+
+#include "laufey_dock_badge.h"
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -734,7 +736,9 @@ PlatformFeatures ProbePlatformFeatures() {
   f.progress = "dock";
 #elif defined(_WIN32)
   f.os = "windows";
-  f.badge = "title";
+  // The taskbar button's overlay icon, else the title prefix (small taskbar
+  // buttons, no taskbar, no ITaskbarList3) with why.
+  f.badge = TaskbarOverlayAvailableWin(&f.badge_reason) ? "overlay" : "title";
   f.progress = "taskbar";
   SetOsMediaConsent(&f, ProbeOsMediaConsent(LAUFEY_MEDIA_CAPTURE_MICROPHONE),
                     ProbeOsMediaConsent(LAUFEY_MEDIA_CAPTURE_CAMERA));

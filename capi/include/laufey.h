@@ -1754,8 +1754,10 @@ struct laufey_backend_api {
   // on a given platform leave the function pointer NULL.
 
   // Set or clear a short text badge on the app's dock / taskbar icon.
-  // Pass NULL or "" to clear. macOS: NSDockTile badgeLabel. Windows: "(text) "
-  // before the window titles. Linux: the count on the app's launcher where a
+  // Pass NULL or "" to clear. macOS: NSDockTile badgeLabel. Windows: the
+  // taskbar button's overlay icon ("99+" past 99, a dot for text longer than
+  // two characters), else "(text) " before the window titles (small taskbar
+  // buttons, no taskbar). Linux: the count on the app's launcher where a
   // dock reads com.canonical.Unity.LauncherEntry (a badge of digits; the CEF
   // and WebKitGTK backends), else "(text) " before the window titles
   // (docs/dock-taskbar.md).

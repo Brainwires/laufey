@@ -15,6 +15,7 @@
 #include "app.h"
 #include "custom_schemes.h"
 #include "laufey_backend_common.h"
+#include "laufey_dock_badge.h"
 #include "laufey_dock_progress.h"
 #include "laufey_io.h"
 #include "laufey_jump_list.h"
@@ -2007,11 +2008,12 @@ static bool Backend_TestDismissContextMenu(void* /*data*/) {
 // (per-window), and on Linux it's the WM urgency hint. Bounce maps cleanly:
 //   - Windows: FlashWindowEx on every LAUFEY window's HWND.
 //   - Linux:   X11 UrgencyHint on every LAUFEY window's X11 Window.
-// Badge is implemented as a `"(N) " prefix on each window's title — the
-// convention used by Slack/Discord/Telegram. If user code updates the title
-// while a badge is active, the badge falls off (best-effort v1; proper
-// Windows overlay icons and Linux libunity are future work). Menu, visible,
-// and reopen have no clean analog.
+// Badge is the taskbar button's overlay icon on Windows and the launcher's
+// count on Linux where a dock reads LauncherEntry; otherwise a `"(N) "
+// prefix on each window's title — the convention used by
+// Slack/Discord/Telegram. If user code updates the title while a prefix is
+// active, the badge falls off (best-effort). Menu, visible, and reopen have
+// no clean analog.
 
 #if !defined(__APPLE__)
 #include <map>
@@ -2036,6 +2038,10 @@ static void Backend_SetDockBadge_TitlePrefix(void* data,
   // A dock that reads LauncherEntry shows the count instead of the prefix.
   if (laufey_common::SetLauncherEntryBadge(badge))
     badge.clear();
+#elif defined(_WIN32)
+  // The taskbar button's overlay icon (every window app.cc tracks with
+  // TrackTaskbarProgressWin) instead of the prefix, where it can show.
+  badge = laufey_common::SetDockBadgeWin(badge);
 #endif
   RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
 

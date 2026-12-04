@@ -11,7 +11,13 @@
 // ITaskbarList3 is an apartment-threaded COM object: each window applies the
 // state on its own thread (a posted message, through a comctl32 subclass),
 // with that thread's own instance.
+//
+// The same windows carry the dock badge's overlay icon (dock_badge_win.cc,
+// laufey_dock_badge.h): applied on its own posted message, with the
+// progress on "TaskbarButtonCreated", and again on WM_DPICHANGED, as the
+// icon is drawn for the window's DPI.
 
+#include "laufey_dock_badge.h"
 #include "laufey_dock_progress.h"
 
 #ifndef NOMINMAX
@@ -41,6 +47,11 @@ UINT TaskbarButtonCreatedMessage() {
 
 UINT ApplyProgressMessage() {
   static const UINT msg = RegisterWindowMessageW(L"LaufeyDockProgress");
+  return msg;
+}
+
+UINT ApplyOverlayMessage() {
+  static const UINT msg = RegisterWindowMessageW(L"LaufeyDockBadgeOverlay");
   return msg;
 }
 
@@ -101,6 +112,15 @@ LRESULT CALLBACK ProgressSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     Apply(hwnd);
     if (msg == ApplyProgressMessage())
       return 0;
+    // A new button: the overlay too.
+    ApplyTaskbarOverlayWin(hwnd, Taskbar());
+  } else if (msg == ApplyOverlayMessage() && msg != 0) {
+    ApplyTaskbarOverlayWin(hwnd, Taskbar());
+    return 0;
+  } else if (msg == WM_DPICHANGED) {
+    // Drawn again at the new DPI once this message is handled.
+    if (!CurrentOverlayBadgeWin().empty())
+      PostMessageW(hwnd, ApplyOverlayMessage(), 0, 0);
   } else if (msg == WM_NCDESTROY) {
     RemoveWindowSubclass(hwnd, ProgressSubclass, kProgressSubclassId);
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -130,12 +150,20 @@ void TrackTaskbarProgressWin(void* hwnd_ptr) {
   }
   if (CurrentDockProgress().state != LAUFEY_DOCK_PROGRESS_NONE)
     PostMessageW(hwnd, ApplyProgressMessage(), 0, 0);
+  if (!CurrentOverlayBadgeWin().empty())
+    PostMessageW(hwnd, ApplyOverlayMessage(), 0, 0);
 }
 
 void ApplyTaskbarProgressWin() {
   std::lock_guard<std::mutex> lock(g_mutex);
   for (HWND hwnd : g_windows)
     PostMessageW(hwnd, ApplyProgressMessage(), 0, 0);
+}
+
+void PostTaskbarOverlayToTrackedWindowsWin() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (HWND hwnd : g_windows)
+    PostMessageW(hwnd, ApplyOverlayMessage(), 0, 0);
 }
 
 }  // namespace laufey_common

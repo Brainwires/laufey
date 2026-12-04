@@ -2,6 +2,7 @@
 
 #include "runtime_loader.h"
 #include "laufey_backend_common.h"
+#include "laufey_dock_badge.h"
 #include "laufey_dock_progress.h"
 #include "laufey_controller_retry.h"
 #include "laufey_devtools_windows.h"
@@ -5050,20 +5051,24 @@ void WebView2Backend::BounceDock(int type) {
   }
 }
 
-// Badge via title prefix. Saved-titles map lives in
-// laufey_common::ApplyTitlePrefixBadge. Win32 titles are UTF-16 natively
-// but ApplyTitlePrefixBadge works in UTF-8 — we round-trip through
-// Utf8ToWide / WideToUtf8 here.
+// Badge: the taskbar button's overlay icon (laufey_common::SetDockBadgeWin,
+// applied by every window TrackTaskbarProgressWin follows), else a title
+// prefix. Saved-titles map lives in laufey_common::ApplyTitlePrefixBadge.
+// Win32 titles are UTF-16 natively but ApplyTitlePrefixBadge works in
+// UTF-8 — we round-trip through Utf8ToWide / WideToUtf8 here.
 void WebView2Backend::SetDockBadge(const char* badge_or_null) {
-  std::string badge =
+  std::string requested =
       (badge_or_null && *badge_or_null) ? std::string(badge_or_null) : "";
   // GetWindowTextW/SetWindowTextW send WM_GETTEXT/WM_SETTEXT to the owning
   // (UI) thread synchronously; marshal like the window-state mutators above.
-  // An empty badge means "clear", so re-passing badge.c_str() is lossless.
+  // An empty badge means "clear", so re-passing requested.c_str() is
+  // lossless.
   if (GetCurrentThreadId() != ui_thread_id_) {
-    RunOnUiThread([this, badge] { SetDockBadge(badge.c_str()); });
+    RunOnUiThread([this, requested] { SetDockBadge(requested.c_str()); });
     return;
   }
+  // "" when the overlay shows it: any prefix from before comes off.
+  std::string badge = laufey_common::SetDockBadgeWin(requested);
   std::lock_guard<std::recursive_mutex> wlock(windows_mutex_);
   for (auto& [wid, state] : windows_) {
     if (!state.hwnd)
