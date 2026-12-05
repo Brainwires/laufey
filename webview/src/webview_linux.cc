@@ -12,6 +12,7 @@
 #include "laufey_media_capture.h"
 #include "laufey_will_navigate.h"
 #include "laufey_title_options.h"
+#include "laufey_inspector_close_guard.h"
 #include "laufey_io.h"
 #include "laufey_message_dialog.h"
 #include "laufey_platform_features.h"
@@ -122,74 +123,53 @@ static void UnregisterWidget(GtkWidget* widget) {
   g_widget_to_laufey_id.erase(widget);
 }
 
-// DevTools: WebKitGTK opens the inspector in two steps.
-// webkit_web_inspector_show() makes the inspector's page at once (so
-// webkit_web_inspector_get_web_view() answers it), asks the inspected page's
-// web process to start, and only when that process answers loads the
-// inspector and opens it ("attach" or "open-window"). A
-// webkit_web_inspector_close() in between drops the page, but the answer
-// still arrives and opens a new one: DevTools closed right after they were
-// opened came back on their own (WebInspectorUIProxy::connect and
-// openLocalInspectorFrontend). So a close while the inspector is still
-// opening is also remembered, and done again once it has opened. GTK thread.
+// DevTools: WebKitGTK opens the inspector in two steps, and a close before
+// the web process answers a show() doesn't stop that answer from opening it
+// again (WebInspectorUIProxy::connect and openLocalInspectorFrontend). Each
+// inspector carries an InspectorCloseGuard (laufey_inspector_close_guard.h)
+// fed with the API's opens and closes and the engine's "attach" /
+// "open-window" / "closed" signals: a close holds for a while, the inspector
+// reads as closed meanwhile, and every open the engine reports in that time is
+// closed again. GTK thread.
 namespace {
 
-struct InspectorState {
-  // Opened ("attach" / "open-window") and not closed since.
-  bool shown = false;
-  // When a close came while the inspector was still opening (0 = none). A
-  // later open clears it; an inspector that only opens long after (the web
-  // process never answered) isn't closed by a stale one.
-  gint64 close_pending_since = 0;
-};
+using laufey_common::InspectorCloseGuard;
 
-constexpr gint64 kInspectorClosePendingUsec = 10 * G_USEC_PER_SEC;
-
-InspectorState* InspectorStateOf(WebKitWebInspector* inspector) {
-  return static_cast<InspectorState*>(
+InspectorCloseGuard* InspectorGuardOf(WebKitWebInspector* inspector) {
+  return static_cast<InspectorCloseGuard*>(
       g_object_get_data(G_OBJECT(inspector), "laufey-inspector-state"));
 }
 
-bool InspectorClosePending(InspectorState* st) {
-  return st && st->close_pending_since != 0 &&
-         g_get_monotonic_time() - st->close_pending_since <
-             kInspectorClosePendingUsec;
-}
-
 gboolean OnInspectorShown(WebKitWebInspector* inspector, gpointer) {
-  InspectorState* st = InspectorStateOf(inspector);
-  if (!st)
-    return FALSE;
-  st->shown = true;
-  if (InspectorClosePending(st)) {
-    // Not from inside WebKit's own open: once it has returned. It reads as
-    // closed meanwhile.
-    g_idle_add(
-        [](gpointer data) -> gboolean {
-          auto* insp = static_cast<WebKitWebInspector*>(data);
-          if (InspectorState* state = InspectorStateOf(insp)) {
-            if (InspectorClosePending(state))
-              webkit_web_inspector_close(insp);
-            state->close_pending_since = 0;
-          }
-          g_object_unref(insp);
-          return G_SOURCE_REMOVE;
-        },
-        g_object_ref(inspector));
-  }
-  return FALSE;  // WebKit attaches it / opens its window as usual.
+  InspectorCloseGuard* guard = InspectorGuardOf(inspector);
+  if (!guard || !guard->EngineShown(g_get_monotonic_time()))
+    return FALSE;  // WebKit attaches it / opens its window as usual.
+  // Not from inside WebKit's own open: once it has returned (still held:
+  // an open_devtools meanwhile ends the close). It reads as closed meanwhile.
+  g_idle_add(
+      [](gpointer data) -> gboolean {
+        auto* insp = static_cast<WebKitWebInspector*>(data);
+        if (InspectorCloseGuard* g = InspectorGuardOf(insp)) {
+          if (g->Closing(g_get_monotonic_time()))
+            webkit_web_inspector_close(insp);
+        }
+        g_object_unref(insp);
+        return G_SOURCE_REMOVE;
+      },
+      g_object_ref(inspector));
+  return FALSE;
 }
 
 void OnInspectorClosed(WebKitWebInspector* inspector, gpointer) {
-  if (InspectorState* st = InspectorStateOf(inspector))
-    st->shown = false;
+  if (InspectorCloseGuard* guard = InspectorGuardOf(inspector))
+    guard->EngineClosed();
 }
 
 void TrackInspector(WebKitWebView* webview) {
   WebKitWebInspector* inspector = webkit_web_view_get_inspector(webview);
   g_object_set_data_full(
-      G_OBJECT(inspector), "laufey-inspector-state", new InspectorState(),
-      [](gpointer data) { delete static_cast<InspectorState*>(data); });
+      G_OBJECT(inspector), "laufey-inspector-state", new InspectorCloseGuard(),
+      [](gpointer data) { delete static_cast<InspectorCloseGuard*>(data); });
   g_signal_connect(inspector, "attach", G_CALLBACK(OnInspectorShown), nullptr);
   g_signal_connect(inspector, "open-window", G_CALLBACK(OnInspectorShown),
                    nullptr);
@@ -4057,8 +4037,8 @@ void WebKitGTKBackend::OpenDevTools(uint32_t window_id) {
     if (state && state->webview) {
       WebKitWebInspector* inspector =
           webkit_web_view_get_inspector(state->webview);
-      if (InspectorState* st = InspectorStateOf(inspector))
-        st->close_pending_since = 0;
+      if (InspectorCloseGuard* guard = InspectorGuardOf(inspector))
+        guard->ApiOpen(g_get_monotonic_time());
       webkit_web_inspector_show(inspector);
     }
   });
@@ -4072,11 +4052,11 @@ void WebKitGTKBackend::CloseDevTools(uint32_t window_id) {
       return;
     WebKitWebInspector* inspector =
         webkit_web_view_get_inspector(state->webview);
-    InspectorState* st = InspectorStateOf(inspector);
-    // Still opening (its page exists, it hasn't opened yet): close it again
-    // once it opens.
-    if (st && !st->shown && webkit_web_inspector_get_web_view(inspector))
-      st->close_pending_since = g_get_monotonic_time();
+    // A show() may still be answered (an open moments ago, or one still
+    // opening): hold the close, so whatever opens next is closed again.
+    if (InspectorCloseGuard* guard = InspectorGuardOf(inspector))
+      guard->ApiClose(g_get_monotonic_time(),
+                      webkit_web_inspector_get_web_view(inspector) != nullptr);
     webkit_web_inspector_close(inspector);
   });
 }
@@ -4089,12 +4069,13 @@ bool WebKitGTKBackend::IsDevToolsOpen(uint32_t window_id) {
     if (!state || !state->webview)
       return;
     // The inspector's own web view exists while it is shown (attached or in
-    // its window) or opening, and is dropped when it closes. One closed
-    // while still opening reads as closed (see InspectorState).
+    // its window) or opening, and is dropped when it closes. While a close
+    // holds it reads as closed, whatever the engine reopens meanwhile.
     WebKitWebInspector* inspector =
         webkit_web_view_get_inspector(state->webview);
-    open = webkit_web_inspector_get_web_view(inspector) != nullptr &&
-           !InspectorClosePending(InspectorStateOf(inspector));
+    bool page = webkit_web_inspector_get_web_view(inspector) != nullptr;
+    InspectorCloseGuard* guard = InspectorGuardOf(inspector);
+    open = guard ? guard->ReadsOpen(g_get_monotonic_time(), page) : page;
   });
   return open;
 }

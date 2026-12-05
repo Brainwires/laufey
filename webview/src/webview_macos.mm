@@ -13,6 +13,7 @@
 #include "laufey_quit_request.h"
 #include "laufey_media_capture.h"
 #include "laufey_will_navigate.h"
+#include "laufey_inspector_close_guard.h"
 #include "laufey_io.h"
 #include "laufey_hidden_window_mac.h"
 #include "laufey_message_dialog.h"
@@ -40,6 +41,7 @@
 
 #include <atomic>
 #include <iostream>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -479,11 +481,13 @@ class WKWebViewBackend : public LaufeyBackend {
  private:
   MacWindowState* GetWindow(uint32_t window_id);
   WKWebView* WebViewOf(uint32_t window_id);
-  // DevTools closed while still opening (see CloseDevTools): when each close
-  // came, by window. Main thread only.
-  std::map<uint32_t, CFAbsoluteTime> devtools_close_pending_;
-  bool DevToolsClosePending(uint32_t window_id);
-  void CloseDevToolsOnceOpen(uint32_t window_id, CFAbsoluteTime since);
+  // DevTools closed while an open may still be answered (see CloseDevTools):
+  // each window's guard, and the watch that closes them again while a close
+  // holds (the latest close's number). Main thread only.
+  std::map<uint32_t, laufey_common::InspectorCloseGuard> devtools_guards_;
+  std::map<uint32_t, uint64_t> devtools_close_watch_;
+  uint64_t devtools_close_watches_ = 0;
+  void WatchDevToolsClose(uint32_t window_id, uint64_t watch);
   void RemoveWindowState(uint32_t window_id);
   void InstallGlobalMonitors();
   void RemoveGlobalMonitors();
@@ -4038,42 +4042,44 @@ static bool InspectorFlag(id inspector, NSString* name) {
 // WebKit opens the inspector in two steps: `show` makes its page at once
 // (isConnected), asks the inspected page's web process to start, and opens
 // the inspector (isVisible) when that process answers. A `close` in between
-// drops the page, but the answer still arrives and opens a new one, so
-// DevTools closed right after they were opened came back on their own
-// (WebInspectorUIProxy::connect, openLocalInspectorFrontend). Such a close
-// is remembered for 10 s: the inspector reads as closed meanwhile, and is
-// closed again once it has opened. An open clears it.
-constexpr CFTimeInterval kDevToolsClosePendingSecs = 10;
-
-bool WKWebViewBackend::DevToolsClosePending(uint32_t window_id) {
-  auto it = devtools_close_pending_.find(window_id);
-  if (it == devtools_close_pending_.end())
-    return false;
-  if (CFAbsoluteTimeGetCurrent() - it->second < kDevToolsClosePendingSecs)
-    return true;
-  devtools_close_pending_.erase(it);
-  return false;
+// drops the page, but the answer still arrives and opens a new one, and more
+// than one answer can be outstanding (WebInspectorUIProxy::connect,
+// openLocalInspectorFrontend). Each window's InspectorCloseGuard
+// (laufey_inspector_close_guard.h) holds a close made within 10 s of an
+// open_devtools, or while the inspector is still opening, for 10 s: it reads
+// as closed meanwhile, and a watch closes it again every time it opens in
+// that time (there is no event for it: isVisible is polled). Only an open
+// ends it. Main thread.
+static int64_t DevToolsNowUsec() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
-void WKWebViewBackend::CloseDevToolsOnceOpen(uint32_t window_id,
-                                             CFAbsoluteTime since) {
-  auto it = devtools_close_pending_.find(window_id);
-  // Cleared by an open, or replaced by a later close (its own watch runs).
-  if (it == devtools_close_pending_.end() || it->second != since)
+void WKWebViewBackend::WatchDevToolsClose(uint32_t window_id, uint64_t watch) {
+  auto w = devtools_close_watch_.find(window_id);
+  // Replaced by a later close (its own watch runs).
+  if (w == devtools_close_watch_.end() || w->second != watch)
     return;
+  auto g = devtools_guards_.find(window_id);
+  int64_t now = DevToolsNowUsec();
   WKWebView* webview = WebViewOf(window_id);
   id inspector = webview ? InspectorOf(webview) : nil;
-  if (!inspector || !DevToolsClosePending(window_id))
+  if (!inspector || g == devtools_guards_.end() || !g->second.Closing(now)) {
+    // The hold lapsed or an open ended it; the window may be gone.
+    devtools_close_watch_.erase(w);
+    if (!webview)
+      devtools_guards_.erase(window_id);
     return;
-  if (InspectorFlag(inspector, @"isVisible")) {
-    devtools_close_pending_.erase(window_id);
+  }
+  if (InspectorFlag(inspector, @"isVisible") && g->second.EngineShown(now)) {
     if ([inspector respondsToSelector:@selector(close)])
       [inspector performSelector:@selector(close)];
-    return;
+    g->second.EngineClosed();
   }
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
                  dispatch_get_main_queue(), ^{
-                   CloseDevToolsOnceOpen(window_id, since);
+                   WatchDevToolsClose(window_id, watch);
                  });
 }
 
@@ -4081,10 +4087,10 @@ void WKWebViewBackend::OpenDevTools(uint32_t window_id) {
   if (!laufey_common::LaunchInspectable())
     return;
   dispatch_async(dispatch_get_main_queue(), ^{
-    devtools_close_pending_.erase(window_id);
     WKWebView* webview = WebViewOf(window_id);
     if (!webview)
       return;
+    devtools_guards_[window_id].ApiOpen(DevToolsNowUsec());
     // WKWebView._inspector.show is available on macOS 13.3+
     @try {
       id inspector = [webview valueForKey:@"_inspector"];
@@ -4103,16 +4109,24 @@ void WKWebViewBackend::CloseDevTools(uint32_t window_id) {
     if (!webview)
       return;
     id inspector = InspectorOf(webview);
-    // Still opening (its page exists, it isn't open yet): close it again
-    // once it opens.
-    if (InspectorFlag(inspector, @"isConnected") &&
-        !InspectorFlag(inspector, @"isVisible")) {
-      CFAbsoluteTime since = CFAbsoluteTimeGetCurrent();
-      devtools_close_pending_[window_id] = since;
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-                     dispatch_get_main_queue(), ^{
-                       CloseDevToolsOnceOpen(window_id, since);
-                     });
+    if (inspector) {
+      // A `show` may still be answered (an open moments ago, or one still
+      // opening): hold the close, and close it again whenever it opens.
+      laufey_common::InspectorCloseGuard& guard = devtools_guards_[window_id];
+      int64_t now = DevToolsNowUsec();
+      if (InspectorFlag(inspector, @"isVisible"))
+        guard.EngineShown(now);
+      else
+        guard.EngineClosed();
+      guard.ApiClose(now, InspectorFlag(inspector, @"isConnected"));
+      if (guard.Closing(now)) {
+        uint64_t watch = ++devtools_close_watches_;
+        devtools_close_watch_[window_id] = watch;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+                         WatchDevToolsClose(window_id, watch);
+                       });
+      }
     }
     if (inspector && [inspector respondsToSelector:@selector(close)])
       [inspector performSelector:@selector(close)];
@@ -4127,9 +4141,12 @@ bool WKWebViewBackend::IsDevToolsOpen(uint32_t window_id) {
     if (!state || !state->webview)
       return;
     id inspector = InspectorOf(state->webview);
-    // One closed while still opening reads as closed (CloseDevTools).
-    open = InspectorFlag(inspector, @"isVisible") &&
-           !DevToolsClosePending(window_id);
+    bool visible = InspectorFlag(inspector, @"isVisible");
+    // While a close holds it reads as closed (CloseDevTools).
+    auto g = devtools_guards_.find(window_id);
+    open = g == devtools_guards_.end()
+               ? visible
+               : g->second.ReadsOpen(DevToolsNowUsec(), visible);
   });
   return open;
 }
