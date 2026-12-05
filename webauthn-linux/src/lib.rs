@@ -15,6 +15,10 @@
 //! through the callbacks, and ends with exactly one result document.
 //! `clientDataJSON` is built by libwebauthn from the origin
 //! `https://<rpId>`, in WebAuthn's member order (as laufey does on Windows).
+//! The web view WebAuthn bridge's entry point,
+//! `laufey_webauthn_start_for_origin`, names the calling document's origin
+//! there instead (the backend took it from the engine and checked the RP ID
+//! against it).
 //!
 //! Nothing here logs: challenges, user handles, PINs and credentials never
 //! reach stderr, and error messages name no values.

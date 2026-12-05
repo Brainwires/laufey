@@ -92,6 +92,54 @@ fn error_doc(code: &str, message: &str) -> String {
   json!({ "ok": false, "code": code, "message": message }).to_string()
 }
 
+/// An error document with the DOMException a browser raises for it, where
+/// laufey's envelope code can't tell (`"domException"`; read by the web view
+/// WebAuthn bridge, ignored by the app's passkey envelope).
+fn error_doc_named(code: &str, message: &str, name: Option<&str>) -> String {
+  match name {
+    Some(name) => json!({
+      "ok": false, "code": code, "message": message, "domException": name,
+    })
+    .to_string(),
+    None => error_doc(code, message),
+  }
+}
+
+/// The DOMException WebAuthn names for a failure whose envelope code is not
+/// enough: a key that already holds one of the excluded credentials is
+/// `InvalidStateError` (WebAuthn L3 6.3.2 step 3); every other failure is
+/// what the code maps to.
+pub fn dom_exception<E>(error: &WebAuthnError<E>) -> Option<&'static str> {
+  match error {
+    WebAuthnError::Ctap(CtapError::CredentialExcluded) => {
+      Some("InvalidStateError")
+    }
+    _ => None,
+  }
+}
+
+/// Whether `origin` is a serialized origin the web view bridge may put in
+/// `clientDataJSON`: `https://host[:port]` or `http://host[:port]` with a
+/// lowercase ASCII host (an IPv6 one in brackets) and nothing after it. The
+/// backend has already checked it (a secure context, from the engine); this
+/// only keeps anything that would need escaping out of the JSON.
+pub fn is_bridge_origin(origin: &str) -> bool {
+  let rest = match origin
+    .strip_prefix("https://")
+    .or_else(|| origin.strip_prefix("http://"))
+  {
+    Some(r) => r,
+    None => return false,
+  };
+  !rest.is_empty()
+    && rest.len() <= 300
+    && rest.bytes().all(|c| {
+      c.is_ascii_lowercase()
+        || c.is_ascii_digit()
+        || matches!(c, b'.' | b'-' | b':' | b'[' | b']')
+    })
+}
+
 /// How a ceremony ended: a result document.
 type Outcome = String;
 
@@ -398,15 +446,20 @@ enum Request {
   Get(GetAssertionRequest),
 }
 
+/// `caller_origin`: the web view bridge's calling document's origin (the
+/// backend checked it against the RP ID), put in `clientDataJSON` in place of
+/// `https://<rpId>`, never cross-origin (the bridge refuses cross-origin
+/// frames). None: the app's own passkey API (origin `https://<rpId>`).
 async fn prepare(
   kind: u32,
   options: &str,
   rp_id: &str,
+  caller_origin: Option<&str>,
 ) -> Result<Request, Outcome> {
   let origin = origin_of(rp_id)?;
   let invalid =
     |what: &str| error_doc("unknown", &format!("invalid options: {what}"));
-  match kind {
+  let mut request = match kind {
     KIND_CREATE => {
       MakeCredentialRequest::prepare(&origin, options, &settings())
         .await
@@ -418,21 +471,37 @@ async fn prepare(
       .map(Request::Get)
       .map_err(|e| invalid(&e.to_string())),
     _ => Err(invalid("unknown request kind")),
+  }?;
+  if let Some(caller) = caller_origin {
+    match &mut request {
+      Request::Create(r) => {
+        r.origin = caller.to_string();
+        r.top_origin = None;
+      }
+      Request::Get(r) => {
+        r.origin = caller.to_string();
+        r.top_origin = None;
+      }
+    }
   }
+  Ok(request)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ceremony(
   kind: u32,
   options: String,
   rp_id: String,
+  caller_origin: Option<String>,
   deadline: Instant,
   shared: Arc<Shared>,
   ui: Arc<Ui>,
 ) -> Outcome {
-  let request = match prepare(kind, &options, &rp_id).await {
-    Ok(r) => r,
-    Err(doc) => return doc,
-  };
+  let request =
+    match prepare(kind, &options, &rp_id, caller_origin.as_deref()).await {
+      Ok(r) => r,
+      Err(doc) => return doc,
+    };
   let mut device = match wait_for_key(&ui, &shared, deadline).await {
     Ok(d) => d,
     Err(doc) => return doc,
@@ -488,7 +557,7 @@ async fn ceremony(
       }
       Err(e) => {
         let (code, message) = map_error(&e);
-        break error_doc(code, &message);
+        break error_doc_named(code, &message, dom_exception(&e));
       }
     }
   };
@@ -508,6 +577,7 @@ fn run(
   kind: u32,
   options: String,
   rp_id: String,
+  caller_origin: Option<String>,
   timeout: Duration,
   shared: Arc<Shared>,
   ui: Arc<Ui>,
@@ -517,7 +587,7 @@ fn run(
   // ours) is an `unknown` result, never a request that never ends.
   let done_ui = ui.clone();
   let doc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-    ceremony_thread(kind, options, rp_id, deadline, shared, ui)
+    ceremony_thread(kind, options, rp_id, caller_origin, deadline, shared, ui)
   }))
   .unwrap_or_else(|_| error_doc("unknown", "the security key request failed"));
   done_ui.done(&doc);
@@ -527,6 +597,7 @@ fn ceremony_thread(
   kind: u32,
   options: String,
   rp_id: String,
+  caller_origin: Option<String>,
   deadline: Instant,
   shared: Arc<Shared>,
   ui: Arc<Ui>,
@@ -540,7 +611,7 @@ fn ceremony_thread(
       let doc = rt.block_on(async {
         let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
         tokio::select! {
-          doc = ceremony(kind, options, rp_id, deadline, shared.clone(), ui.clone()) => doc,
+          doc = ceremony(kind, options, rp_id, caller_origin, deadline, shared.clone(), ui.clone()) => doc,
           _ = shared.notify.notified() => {
             cancel_channel(&shared).await;
             error_doc("cancelled", "the request was cancelled")
@@ -633,6 +704,54 @@ pub unsafe extern "C" fn laufey_webauthn_start(
   timeout_ms: u32,
   callbacks: *const LaufeyWebauthnCallbacks,
 ) -> *mut Handle {
+  start(kind, options, rp_id, None, timeout_ms, callbacks)
+}
+
+/// `laufey_webauthn_start` for the web view WebAuthn bridge: `clientDataJSON`
+/// names `origin` (the calling document's serialized origin, which the
+/// backend took from the engine and checked against `rp_id`) instead of
+/// `https://<rpId>`, with `crossOrigin` false. Null as well for an `origin`
+/// [`is_bridge_origin`] refuses. An addition to ABI 1: a backend looks it up
+/// with `dlsym` and goes without the bridge when it is missing.
+///
+/// # Safety
+/// As `laufey_webauthn_start`; `origin` is NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn laufey_webauthn_start_for_origin(
+  kind: u32,
+  options: *const c_char,
+  rp_id: *const c_char,
+  origin: *const c_char,
+  timeout_ms: u32,
+  callbacks: *const LaufeyWebauthnCallbacks,
+) -> *mut Handle {
+  if origin.is_null() {
+    return std::ptr::null_mut();
+  }
+  let Ok(origin) = CStr::from_ptr(origin).to_str() else {
+    return std::ptr::null_mut();
+  };
+  if !is_bridge_origin(origin) {
+    return std::ptr::null_mut();
+  }
+  start(
+    kind,
+    options,
+    rp_id,
+    Some(origin.to_string()),
+    timeout_ms,
+    callbacks,
+  )
+}
+
+unsafe fn start(
+  kind: u32,
+  options: *const c_char,
+  rp_id: *const c_char,
+  caller_origin: Option<String>,
+  timeout_ms: u32,
+  callbacks: *const LaufeyWebauthnCallbacks,
+) -> *mut Handle {
   if options.is_null() || rp_id.is_null() || callbacks.is_null() {
     return std::ptr::null_mut();
   }
@@ -652,7 +771,9 @@ pub unsafe extern "C" fn laufey_webauthn_start(
   let worker = shared.clone();
   let spawned = std::thread::Builder::new()
     .name("laufey-webauthn".into())
-    .spawn(move || run(kind, options, rp_id, timeout, worker, ui));
+    .spawn(move || {
+      run(kind, options, rp_id, caller_origin, timeout, worker, ui)
+    });
   if spawned.is_err() {
     return std::ptr::null_mut();
   }

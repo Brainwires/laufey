@@ -49,6 +49,7 @@ set(LAUFEY_COMMON_SRCS
   src/single_instance.cc
   src/jump_list.cc
   src/passkey.cc
+  src/webauthn_bridge.cc
   src/window_state.cc
   src/io.cc
   src/shortcuts.cc
@@ -541,6 +542,16 @@ if(LAUFEY_BUILD_TESTS)
     Threads::Threads
   )
   add_test(NAME laufey_passkey_test COMMAND laufey_passkey_test)
+
+  # The web view WebAuthn bridge's browser checks: RP ID / Public Suffix
+  # rules, clientDataJSON, secure context and frame decisions, DOMException
+  # mapping, the parser's RP ID rule (no engine, no OS API).
+  add_executable(laufey_webauthn_bridge_test tests/webauthn_bridge_test.cc)
+  target_link_libraries(laufey_webauthn_bridge_test PRIVATE
+    laufey_backend_common
+    Threads::Threads
+  )
+  add_test(NAME laufey_webauthn_bridge_test COMMAND laufey_webauthn_bridge_test)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Linux security keys (passkey_linux.cc): the pure parts here; whole

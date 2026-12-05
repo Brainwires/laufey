@@ -129,7 +129,9 @@ bool IsOneOf(const std::string& s, std::initializer_list<const char*> values) {
 
 class OptionsParser {
  public:
-  explicit OptionsParser(PasskeyError* error) : error_(error) {}
+  explicit OptionsParser(PasskeyError* error,
+                         const PasskeyRpIdResolver* resolve_rp_id = nullptr)
+      : error_(error), resolve_rp_id_(resolve_rp_id) {}
 
   bool Fail(const char* code, const std::string& message) {
     error_->code = code;
@@ -230,6 +232,20 @@ class OptionsParser {
 
   bool RpId(const JsonValue& object, const std::string& path, const char* key,
             std::string* out) {
+    if (resolve_rp_id_) {
+      // The caller's rule (the web view bridge): optional, decided there.
+      std::string given;
+      bool present = false;
+      if (!OptionalString(object, path, key, &given, &present))
+        return false;
+      PasskeyError refused;
+      if (!(*resolve_rp_id_)(present, given, out, &refused)) {
+        error_->code = refused.code.empty() ? kPasskeyInvalidRp : refused.code;
+        error_->message = refused.message;
+        return false;
+      }
+      return true;
+    }
     if (!RequiredString(object, path, key, out, kPasskeyInvalidRp))
       return false;
     if (out->empty())
@@ -344,6 +360,7 @@ class OptionsParser {
 
  private:
   PasskeyError* error_;
+  const PasskeyRpIdResolver* resolve_rp_id_;
 };
 
 // --- The app-wide slot -------------------------------------------------------
@@ -441,8 +458,15 @@ bool Base64UrlDecode(const std::string& in, std::vector<uint8_t>* out) {
 bool ParsePasskeyCreationOptions(const std::string& text,
                                  PasskeyCreationOptions* out,
                                  PasskeyError* error) {
+  return ParsePasskeyCreationOptions(text, out, error, PasskeyRpIdResolver());
+}
+
+bool ParsePasskeyCreationOptions(const std::string& text,
+                                 PasskeyCreationOptions* out,
+                                 PasskeyError* error,
+                                 const PasskeyRpIdResolver& resolve_rp_id) {
   *out = PasskeyCreationOptions();
-  OptionsParser p(error);
+  OptionsParser p(error, resolve_rp_id ? &resolve_rp_id : nullptr);
   JsonValue root;
   if (!p.ParseRoot(text, &root))
     return false;
@@ -550,8 +574,14 @@ bool ParsePasskeyCreationOptions(const std::string& text,
 bool ParsePasskeyRequestOptions(const std::string& text,
                                 PasskeyRequestOptions* out,
                                 PasskeyError* error) {
+  return ParsePasskeyRequestOptions(text, out, error, PasskeyRpIdResolver());
+}
+
+bool ParsePasskeyRequestOptions(const std::string& text,
+                                PasskeyRequestOptions* out, PasskeyError* error,
+                                const PasskeyRpIdResolver& resolve_rp_id) {
   *out = PasskeyRequestOptions();
-  OptionsParser p(error);
+  OptionsParser p(error, resolve_rp_id ? &resolve_rp_id : nullptr);
   JsonValue root;
   if (!p.ParseRoot(text, &root))
     return false;
@@ -856,9 +886,12 @@ std::shared_ptr<PasskeyCeremony> PasskeyBegin(uint32_t kind,
                                PasskeyRpIdPin(ProcessLaunchConfig()));
 }
 
-std::shared_ptr<PasskeyCeremony> PasskeyBeginWithRpIds(
+namespace {
+
+std::shared_ptr<PasskeyCeremony> BeginCeremony(
     uint32_t kind, const char* options_json, laufey_passkey_result_fn callback,
-    void* user_data, const std::vector<std::string>* allowed_rp_ids) {
+    void* user_data, const std::vector<std::string>* allowed_rp_ids,
+    const PasskeyRpIdResolver& resolve_rp_id) {
   if (!callback)
     return nullptr;
   if (kind != LAUFEY_PASSKEY_CREATE && kind != LAUFEY_PASSKEY_GET) {
@@ -885,10 +918,11 @@ std::shared_ptr<PasskeyCeremony> PasskeyBeginWithRpIds(
   auto ceremony = std::make_shared<PasskeyCeremony>(kind, callback, user_data);
   std::string text(options_json, len);
   PasskeyError error;
-  bool ok =
-      kind == LAUFEY_PASSKEY_CREATE
-          ? ParsePasskeyCreationOptions(text, &ceremony->creation(), &error)
-          : ParsePasskeyRequestOptions(text, &ceremony->request(), &error);
+  bool ok = kind == LAUFEY_PASSKEY_CREATE
+                ? ParsePasskeyCreationOptions(text, &ceremony->creation(),
+                                              &error, resolve_rp_id)
+                : ParsePasskeyRequestOptions(text, &ceremony->request(), &error,
+                                             resolve_rp_id);
   if (!ok) {
     // Never took the slot; answer through Finish so the destructor stays
     // quiet. (ReleaseSlot is a no-op for a ceremony that doesn't hold it.)
@@ -920,6 +954,28 @@ std::shared_ptr<PasskeyCeremony> PasskeyBeginWithRpIds(
   }
   ceremony->Finish(PasskeyErrorEnvelope(kPasskeyUnknown, kPasskeyBusyMessage));
   return nullptr;
+}
+
+}  // namespace
+
+std::shared_ptr<PasskeyCeremony> PasskeyBeginWithRpIds(
+    uint32_t kind, const char* options_json, laufey_passkey_result_fn callback,
+    void* user_data, const std::vector<std::string>* allowed_rp_ids) {
+  return BeginCeremony(kind, options_json, callback, user_data, allowed_rp_ids,
+                       PasskeyRpIdResolver());
+}
+
+std::shared_ptr<PasskeyCeremony> PasskeyBeginForWebAuthnBridge(
+    uint32_t kind, const char* options_json, laufey_passkey_result_fn callback,
+    void* user_data, const PasskeyRpIdResolver& resolve_rp_id) {
+  if (!resolve_rp_id) {
+    // Never without the caller's RP ID rule (fail closed).
+    PasskeyReportError(callback, user_data, kPasskeyInvalidRp,
+                       "no RP ID rule for the WebAuthn bridge");
+    return nullptr;
+  }
+  return BeginCeremony(kind, options_json, callback, user_data, nullptr,
+                       resolve_rp_id);
 }
 
 void PasskeyWindowClosing(const void* window_key) {

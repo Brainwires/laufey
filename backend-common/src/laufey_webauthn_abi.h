@@ -59,6 +59,17 @@ typedef uint32_t (*laufey_webauthn_capabilities_fn)(char* reason,
 typedef laufey_webauthn_handle_t* (*laufey_webauthn_start_fn)(
     uint32_t kind, const char* options_json, const char* rp_id,
     uint32_t timeout_ms, const laufey_webauthn_callbacks_t* callbacks);
+// An addition to ABI 1 (looked up with dlsym; an older library lacks it):
+// laufey_webauthn_start, but clientDataJSON names `origin` (the web view
+// WebAuthn bridge's calling document, "https://host[:port]" or
+// "http://host[:port]", lowercase) instead of https://<rp_id>, crossOrigin
+// false. NULL also for an origin with anything that would need escaping.
+// A failure's result document may carry "domException" (e.g.
+// "InvalidStateError" for an excluded credential).
+typedef laufey_webauthn_handle_t* (*laufey_webauthn_start_for_origin_fn)(
+    uint32_t kind, const char* options_json, const char* rp_id,
+    const char* origin, uint32_t timeout_ms,
+    const laufey_webauthn_callbacks_t* callbacks);
 typedef void (*laufey_webauthn_cancel_fn)(laufey_webauthn_handle_t* handle);
 typedef void (*laufey_webauthn_release_fn)(laufey_webauthn_handle_t* handle);
 typedef void (*laufey_webauthn_pin_reply_fn)(laufey_webauthn_pin_reply_t* reply,

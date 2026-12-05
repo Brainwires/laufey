@@ -152,6 +152,23 @@ bool ParsePasskeyRequestOptions(const std::string& json,
 
 // IsValidPasskeyRpId (the RP ID rule) is in laufey_passkey_rp_id.h.
 
+// The RP ID rule of a caller that decides it itself instead of
+// IsValidPasskeyRpId: the web view WebAuthn bridge (laufey_webauthn_bridge.h),
+// which defaults it to the calling document's effective domain and checks a
+// given one against that domain and the Public Suffix List. `present`: the
+// options name an RP ID (rp.id / rpId), `given` its value. Returns the RP ID
+// to use in `rp_id`, or false with `error` filled (code invalid_rp).
+using PasskeyRpIdResolver =
+    std::function<bool(bool present, const std::string& given,
+                       std::string* rp_id, PasskeyError* error)>;
+bool ParsePasskeyCreationOptions(const std::string& json,
+                                 PasskeyCreationOptions* out,
+                                 PasskeyError* error,
+                                 const PasskeyRpIdResolver& resolve_rp_id);
+bool ParsePasskeyRequestOptions(const std::string& json,
+                                PasskeyRequestOptions* out, PasskeyError* error,
+                                const PasskeyRpIdResolver& resolve_rp_id);
+
 // base64url without padding. Decoding accepts up to two trailing '=' and
 // rejects any other character, a length of 1 mod 4, and non-zero trailing
 // bits (non-canonical input).
@@ -302,6 +319,14 @@ std::shared_ptr<PasskeyCeremony> PasskeyBeginWithRpIds(
     uint32_t kind, const char* options_json, laufey_passkey_result_fn callback,
     void* user_data, const std::vector<std::string>* allowed_rp_ids);
 
+// PasskeyBegin for the web view WebAuthn bridge: the RP ID comes from
+// `resolve_rp_id` (never the passkeyRpIds pin, which binds the app's own
+// API, whose origin is https://<rpId>; the bridge's origin is the calling
+// document's). Same slot, same synchronous error delivery.
+std::shared_ptr<PasskeyCeremony> PasskeyBeginForWebAuthnBridge(
+    uint32_t kind, const char* options_json, laufey_passkey_result_fn callback,
+    void* user_data, const PasskeyRpIdResolver& resolve_rp_id);
+
 // Deliver an error envelope without a ceremony (e.g. not_supported on a
 // platform without a passkey API). No-op for a NULL callback.
 void PasskeyReportError(laufey_passkey_result_fn callback, void* user_data,
@@ -366,6 +391,24 @@ uint32_t PasskeyCapabilitiesLinux(std::string* reason = nullptr);
 // Any thread. Always ends with ceremony->Finish.
 void PasskeyStartLinux(std::shared_ptr<PasskeyCeremony> ceremony,
                        void* gtk_window, const void* window_key);
+
+// The web view WebAuthn bridge's ceremony (laufey_webauthn_bridge.h): as
+// PasskeyStartLinux, for a ceremony from PasskeyBeginForWebAuthnBridge, but
+// clientDataJSON names `origin` (the calling document's serialized origin,
+// from the engine, already checked with CheckWebAuthnCaller), the timeout is
+// ClampWebAuthnBridgeTimeout's, and a result whose clientDataJSON is not
+// BuildWebAuthnClientDataJson's, byte for byte, is refused. A library without
+// the bridge's entry point answers not_supported.
+void PasskeyStartLinuxForWebAuthnBridge(
+    std::shared_ptr<PasskeyCeremony> ceremony, const std::string& origin,
+    void* gtk_window, const void* window_key);
+// Whether the loaded library has the bridge's entry point.
+bool PasskeyLinuxBridgeAvailable();
+// The bridge's envelope for the library's result document: the app's
+// envelope, refused unless its clientDataJSON is `client_data_json`, and an
+// error carrying "domException":"InvalidStateError" when the library names it.
+std::string PasskeyLinuxBridgeEnvelope(bool create, const std::string& result,
+                                       const std::string& client_data_json);
 
 // The pieces, exposed for tests: the canonical options documents the
 // library gets (WebAuthn JSON, built from the parsed options; `timeout_ms`

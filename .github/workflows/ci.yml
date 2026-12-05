@@ -634,7 +634,8 @@ jobs:
           cargo build --manifest-path webauthn-linux/Cargo.toml --locked --features virt-test
           cmake -G Ninja -S backend-common -B build-passkeys \
             -DCMAKE_BUILD_TYPE=Debug -DLAUFEY_BUILD_TESTS=ON
-          ninja -C build-passkeys laufey_passkey_linux_test
+          ninja -C build-passkeys laufey_passkey_linux_test laufey_webauthn_bridge_test
+          build-passkeys/laufey_webauthn_bridge_test
           LAUFEY_TEST_WEBAUTHN_LIBRARY="$PWD/webauthn-linux/target/debug/liblaufey_webauthn.so" \
           LAUFEY_TEST_REQUIRE_WEBAUTHN=1 \
             build-passkeys/laufey_passkey_linux_test
