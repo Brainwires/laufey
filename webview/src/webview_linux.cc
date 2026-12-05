@@ -23,6 +23,7 @@
 #include "laufey_system.h"
 #include "laufey_single_instance.h"
 #include "laufey_bridge_origin.h"
+#include "laufey_committed_origin.h"
 #include "laufey_downloads.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_json.h"
@@ -196,6 +197,10 @@ struct LinuxWindowState {
   // The secret the bridge script of this window's top frame sends with every
   // call (see BridgeToken). Fixed for the window's life.
   std::string bridge_token;
+  // The origin of the document the top frame committed, and the calls held
+  // while a navigation is pending (laufey_committed_origin.h): a call's
+  // origin is never read from the web view's moving URI.
+  laufey_common::CommittedOriginGate committed;
 };
 
 // Track the click_count from press events for use in the corresponding release.
@@ -1157,12 +1162,18 @@ static void GuardMainFrameLoad(WebKitWebView* webview, uint32_t wid) {
 }
 #endif
 
+// WebKitGTKBackend::OnMainFrameLoad (defined after the backend).
+static void NoteMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
+                              const char* uri);
+
 static void on_load_changed(WebKitWebView* webview, WebKitLoadEvent load_event,
                             gpointer user_data) {
   uint32_t wid = static_cast<uint32_t>(GPOINTER_TO_UINT(user_data));
   if (wid == 0) {
     return;
   }
+  // First: the bridge's committed origin follows the main frame's loads.
+  NoteMainFrameLoad(wid, load_event, webkit_web_view_get_uri(webview));
 #if !WEBKIT_CHECK_VERSION(2, 40, 0)
   if (load_event == WEBKIT_LOAD_STARTED ||
       load_event == WEBKIT_LOAD_REDIRECTED) {
@@ -1613,6 +1624,10 @@ class WebKitGTKBackend : public LaufeyBackend {
                       const std::vector<uint32_t>& bottom_to_top) override;
 
   void HandleJsMessage(uint32_t window_id, const char* json);
+  // The window's top frame started / committed / ended a load: the bridge's
+  // committed origin (CommittedOriginGate). `uri` is the web view's URI.
+  void OnMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
+                       const char* uri);
 
   // Drops the state of a window GTK destroyed on its own (the user closed it:
   // delete-event fell through to GTK's default handler). CloseWindow() drops
@@ -1633,6 +1648,12 @@ class WebKitGTKBackend : public LaufeyBackend {
 // Static instance pointer for GTK callbacks
 static WebKitGTKBackend* g_gtk_backend = nullptr;
 
+static void NoteMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
+                              const char* uri) {
+  if (g_gtk_backend)
+    g_gtk_backend->OnMainFrameLoad(window_id, event, uri);
+}
+
 // GtkWidget → window_id mapping for script message routing
 static std::map<WebKitUserContentManager*, uint32_t>
     g_content_manager_to_laufey_id;
@@ -1647,6 +1668,13 @@ static std::map<WebKitUserContentManager*, uint32_t>
 // per-window token in its closure, captured at document start before any page
 // script runs, and sends it with every call; a message without the window's
 // token is dropped. No other frame can read the closure.
+//
+// Nor does the signal name the sending document. Its origin is the one the
+// top frame committed (recorded at WEBKIT_LOAD_COMMITTED, never the web
+// view's URI, which already names a navigation's target while the old
+// document still runs), and the bridge script reports its own document's
+// origin, captured at document start: a call is accepted only when the two
+// are equal and no navigation is pending (laufey_committed_origin.h).
 static std::string NewBridgeToken() {
   unsigned char bytes[16];
   size_t got = 0;
@@ -2369,6 +2397,7 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         RuntimeLoader::GetInstance()->GetJsNamespace(),
         "__laufeyPost(__laufeyStringify({\n"
         "            token: __laufeyToken,\n"
+        "            origin: __laufeyOrigin,\n"
         "            callId: callId,\n"
         "            method: path.join('.'),\n"
         "            args: processedArgs\n"
@@ -2378,7 +2407,11 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         "__laufeyHandler.postMessage.bind(__laufeyHandler);\n"
         "  const __laufeyStringify = JSON.stringify;\n"
         "  const __laufeyToken = '" +
-            bridge_token + "';\n",
+            bridge_token +
+            "';\n"
+            // The document's own origin, read before any page script runs
+            // (HandleJsMessage compares it with the committed one).
+            "  const __laufeyOrigin = String(self.origin);\n",
         RuntimeLoader::GetInstance()->BridgeGuardJs());
     // Inject the bridge into the top frame only. Cross-origin/sub frames must
     // not inherit it; otherwise embedded content could invoke bindings running
@@ -3787,23 +3820,36 @@ void WebKitGTKBackend::HandleJsMessage(uint32_t window_id,
 
   // Only the window's top-frame bridge script knows its token (see
   // NewBridgeToken); a sub-frame posting to the handler directly does not.
-  // The token proves the top frame; its origin is the web view's document's.
+  // The token proves the top frame; its origin is the one the top frame
+  // committed, and must be the one the script reports (CommittedOriginGate).
   std::string expected;
-  std::string origin = laufey_common::kOpaqueOrigin;
   {
     std::lock_guard<std::mutex> lock(windows_mutex_);
-    if (auto* state = GetWindow(window_id)) {
+    if (auto* state = GetWindow(window_id))
       expected = state->bridge_token;
-      const gchar* uri = webkit_web_view_get_uri(state->webview);
-      if (uri)
-        origin = laufey_common::OriginOfUrl(uri);
-    }
   }
   auto tokenIt = dict.find("token");
   if (expected.empty() || tokenIt == dict.end() ||
       !tokenIt->second->IsString() ||
       !TokensEqual(tokenIt->second->GetString(), expected)) {
     return;
+  }
+  auto originIt = dict.find("origin");
+  std::string reported = originIt != dict.end() && originIt->second->IsString()
+                             ? originIt->second->GetString()
+                             : std::string();
+  std::string origin;
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    auto* state = GetWindow(window_id);
+    if (!state)
+      return;
+    // Held while a navigation is pending (OnMainFrameLoad hands it back if
+    // the load ends without committing); dropped from any other document.
+    if (state->committed.Decide(reported, jsonStr, &origin) !=
+        laufey_common::CommittedOriginGate::Decision::kAccept) {
+      return;
+    }
   }
 
   auto callIdIt = dict.find("callId");
@@ -3836,6 +3882,36 @@ void WebKitGTKBackend::HandleJsMessage(uint32_t window_id,
 
   RuntimeLoader::GetInstance()->OnJsCall(window_id, call_id, method, args,
                                          origin);
+}
+
+void WebKitGTKBackend::OnMainFrameLoad(uint32_t window_id,
+                                       WebKitLoadEvent event, const char* uri) {
+  std::vector<std::string> released;
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    auto* state = GetWindow(window_id);
+    if (!state)
+      return;
+    switch (event) {
+      case WEBKIT_LOAD_STARTED:
+        state->committed.LoadStarted();
+        break;
+      case WEBKIT_LOAD_REDIRECTED:
+        break;
+      case WEBKIT_LOAD_COMMITTED:
+        // At commit the URI is the committed document's.
+        state->committed.Committed(uri ? laufey_common::OriginOfUrl(uri)
+                                       : laufey_common::kOpaqueOrigin);
+        break;
+      case WEBKIT_LOAD_FINISHED:
+        // Also after a failed load (WebKitGTK emits FINISHED after
+        // load-failed): calls held meanwhile are the shown document's.
+        released = state->committed.LoadSettled();
+        break;
+    }
+  }
+  for (const std::string& message : released)
+    HandleJsMessage(window_id, message.c_str());
 }
 
 // ============================================================================

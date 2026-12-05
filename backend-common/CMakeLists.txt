@@ -543,6 +543,14 @@ if(LAUFEY_BUILD_TESTS)
   )
   add_test(NAME laufey_passkey_test COMMAND laufey_passkey_test)
 
+  # Which document a top-frame message came from on WebKitGTK: the committed
+  # origin, calls held while a navigation is pending.
+  add_executable(laufey_committed_origin_test tests/committed_origin_test.cc)
+  target_link_libraries(laufey_committed_origin_test PRIVATE
+    laufey_backend_common
+  )
+  add_test(NAME laufey_committed_origin_test COMMAND laufey_committed_origin_test)
+
   # The web view WebAuthn bridge's browser checks: RP ID / Public Suffix
   # rules, clientDataJSON, secure context and frame decisions, DOMException
   # mapping, the parser's RP ID rule (no engine, no OS API).
