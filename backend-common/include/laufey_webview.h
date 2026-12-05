@@ -112,6 +112,15 @@ int32_t ParseWebViewOptions(const std::string& json, WebViewOptions* out,
 int32_t CheckWebViewOptionsSupported(const WebViewOptions& options,
                                      uint32_t capabilities, std::string* error);
 
+// The LAUFEY_WEBVIEW_CAP_WEBAUTHN_* bits of an engine whose page WebAuthn
+// goes through the OS for any relying party: PLATFORM where `passkey_caps`
+// (LAUFEY_PASSKEY_* flags, as PasskeyCapabilitiesWin / _Mac report them)
+// has LAUFEY_PASSKEY_PLATFORM_AUTHENTICATOR, SECURITY_KEY where it has
+// LAUFEY_PASSKEY_SECURITY_KEYS. `any_rp`: whether the engine lets a page
+// use an arbitrary RP ID at all (WKWebView: only with the web-browser
+// public-key-credential entitlement); false yields 0.
+uint32_t WebViewWebAuthnCapabilities(uint32_t passkey_caps, bool any_rp);
+
 // Finite, width / height >= 0, and every value within +-1e6 CSS pixels.
 bool IsValidWebViewBounds(double x, double y, double width, double height);
 

@@ -133,6 +133,16 @@ impl WebViewCapabilities {
   pub fn permission_requests(&self) -> bool {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS != 0
   }
+  /// A view's page can run WebAuthn with the OS platform authenticator
+  /// (Touch ID / iCloud Keychain, Windows Hello) for any relying party.
+  pub fn webauthn_platform(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM != 0
+  }
+  /// A view's page can run WebAuthn with a roaming security key for any
+  /// relying party.
+  pub fn webauthn_security_key(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY != 0
+  }
   pub fn engine(&self) -> Option<WebViewEngine> {
     let raw = (self.0 & ffi::LAUFEY_WEBVIEW_ENGINE_MASK)
       >> ffi::LAUFEY_WEBVIEW_ENGINE_SHIFT;
@@ -1207,6 +1217,15 @@ mod tests {
     );
     assert!(caps.download_events() && caps.permission_requests());
     assert!(!caps.download_pause());
+    assert!(!caps.webauthn_platform() && !caps.webauthn_security_key());
+    let caps =
+      WebViewCapabilities(ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY);
+    assert!(caps.webauthn_security_key() && !caps.webauthn_platform());
+    let caps = WebViewCapabilities(
+      ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM
+        | ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY,
+    );
+    assert!(caps.webauthn_platform() && caps.webauthn_security_key());
   }
 
   #[test]

@@ -137,6 +137,8 @@ The pointers group into:
   and `"permissions": "app"` with `webview_permission_respond` (the
   `PERMISSION_REQUEST` event), behind `LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS`,
   `_DOWNLOAD_PAUSE` and `_PERMISSION_REQUESTS`.
+  `LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM` and `_WEBAUTHN_SECURITY_KEY` say
+  whether a view's page can run WebAuthn for any relying party (webviews.md).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,
   read from the native menu objects. `NULL` on Winit. See [menus.md](menus.md).

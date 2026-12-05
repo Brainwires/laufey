@@ -330,6 +330,12 @@ void SetPasskeyCancelRepeatLimitForTesting(uint32_t ms);
 // LAUFEY_PASSKEY_* capability flags: both on macOS 12+ (the platform and
 // security-key providers share the OS sheet), 0 before.
 uint32_t PasskeyCapabilitiesMac();
+// Whether this process is signed with the managed entitlement
+// com.apple.developer.web-browser.public-key-credential (macOS 13.3+), which
+// lets WebKit (WKWebView) and AuthenticationServices run WebAuthn for any
+// relying party, not only the app's associated domains. Read once from the
+// process's own signature (SecTask), then cached. Any thread.
+bool HasWebBrowserPublicKeyCredentialEntitlement();
 // Run the ceremony through ASAuthorizationController. MAIN THREAD ONLY.
 // `ns_window` is the NSWindow* (bridged, not retained) to anchor the sheet
 // to, or nullptr for the app's key / main / first visible window. Always

@@ -583,6 +583,17 @@ std::string WebViewFindResultJson(int matches, int active_match) {
          ",\"activeMatch\":" + std::to_string(active_match) + "}";
 }
 
+uint32_t WebViewWebAuthnCapabilities(uint32_t passkey_caps, bool any_rp) {
+  if (!any_rp)
+    return 0;
+  uint32_t caps = 0;
+  if (passkey_caps & LAUFEY_PASSKEY_PLATFORM_AUTHENTICATOR)
+    caps |= LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM;
+  if (passkey_caps & LAUFEY_PASSKEY_SECURITY_KEYS)
+    caps |= LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY;
+  return caps;
+}
+
 int32_t CheckWebViewOptionsSupported(const WebViewOptions& options,
                                      uint32_t capabilities,
                                      std::string* error) {
