@@ -1,11 +1,12 @@
 // Copyright 2025 Divy Srivastava. All rights reserved. MIT license.
 //
-// DevTools closed while an open is still being answered (WebKitGTK). The
-// engine opens the inspector in two steps: webkit_web_inspector_show() makes
-// the inspector's page at once and asks the inspected page's web process to
-// start; only when that process answers does it load the inspector and open
-// it ("attach" / "open-window"). A webkit_web_inspector_close() in between
-// drops the page, but the answer still arrives and opens a new one.
+// DevTools closed while an open is still being answered (WebKitGTK, and
+// WKWebView's _WKInspector, which works the same way). The engine opens the
+// inspector in two steps: webkit_web_inspector_show() makes the inspector's
+// page at once and asks the inspected page's web process to start; only when
+// that process answers does it load the inspector and open it ("attach" /
+// "open-window"; isVisible on macOS). A webkit_web_inspector_close() in
+// between drops the page, but the answer still arrives and opens a new one.
 //
 // Every show() that reached the web process can be answered that way, and
 // more than one can be outstanding: an open whose page appeared at once (and

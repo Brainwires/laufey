@@ -80,9 +80,12 @@ stop working. `native_e2e --devtools-off` checks that they still do.
   menu drives): `show`, `close` and `isVisible`. It is a private API on every
   macOS version laufey supports. Safari's Develop menu also lists inspectable
   web views from outside the app. As on WebKitGTK (below), `show` opens the
-  inspector only once the page's web process answers, so a `close` while it is
-  connected but not yet visible is remembered (for 10 s): it reads as closed
-  meanwhile and is closed again once it has opened.
+  inspector only once the page's web process answers, and the same rule holds: a
+  `close` within 10 s of an `open_devtools`, or while the inspector is connected
+  but not yet visible, holds for 10 s. It reads as closed meanwhile, and it is
+  closed again every time it opens in that time (laufey checks `isVisible` every
+  100 ms, as WebKit reports no event for it); only `open_devtools` ends it.
+  Otherwise the DevTools are open while `isVisible`.
 - **WebView2:** the DevTools open in a separate top-level window of the browser
   process, and WebView2 has no API to close them or ask whether they are open.
   laufey remembers the DevTools window `open_devtools` brought up (a new
