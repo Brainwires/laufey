@@ -205,16 +205,197 @@ it for any relying party (a third-party site's RP ID):
 passkey sheet) and `LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY` (roaming security
 keys).
 
-| Engine    | Reported                                                                                                                                                                                                                                                                                                                                    |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| WKWebView | both, on macOS 13.5+, only when the process is signed with `com.apple.developer.web-browser.public-key-credential` (a managed entitlement Apple grants on request, carried by an embedded provisioning profile). Without it WebKit accepts only RP IDs in the app's associated domains (`webcredentials:`), which the bits do not describe. |
-| WebView2  | what webauthn.dll offers (Windows 10 1903+): `SECURITY_KEY` when the API is there, `PLATFORM` when Windows Hello is set up (probed once per launch). The OS dialog takes any RP ID.                                                                                                                                                         |
-| WebKitGTK | neither: WebKitGTK has no WebAuthn (WebKit bug 205350). `liblaufey_webauthn.so` serves the app's own passkey API (passkeys.md), not a page.                                                                                                                                                                                                 |
-| CEF       | neither: views are Alloy-style browsers, without Chrome's authenticator dialogs (PIN entry, account choice, hybrid); not verified on a device.                                                                                                                                                                                              |
+| Engine    | Reported                                                                                                                                                                                                                                                                                                                                         |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| WKWebView | both, on macOS 13.5+, only when the process is signed with `com.apple.developer.web-browser.public-key-credential` (a managed entitlement Apple grants on request, carried by an embedded provisioning profile). Without it WebKit accepts only RP IDs in the app's associated domains (`webcredentials:`), which the bits do not describe.      |
+| WebView2  | what webauthn.dll offers (Windows 10 1903+): `SECURITY_KEY` when the API is there, `PLATFORM` when Windows Hello is set up (probed once per launch). The OS dialog takes any RP ID.                                                                                                                                                              |
+| WebKitGTK | `SECURITY_KEY` when `liblaufey_webauthn.so` loads and can list keys (probed once per launch), through laufey's own WebAuthn bridge (WebKitGTK has none, WebKit bug 205350); see [WebAuthn on WebKitGTK](#webauthn-on-webkitgtk). Never `PLATFORM`: an app that is its own authenticator says so itself (`LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER`). |
+| CEF       | neither: views are Alloy-style browsers, without Chrome's authenticator dialogs (PIN entry, account choice, hybrid); not verified on a device.                                                                                                                                                                                                   |
 
 The window's own page uses the same engine, so the same rules apply to it; the
 app's passkey API (passkeys.md) is separate and needs no web-browser entitlement
 for the app's associated domains.
+
+### WebAuthn on WebKitGTK
+
+WebKitGTK has no `navigator.credentials` at all, so laufey brings its own (phase
+1: the top frame only, security keys over USB and the app's provider; no hybrid
+/ phone sign-in yet). It is on by default in every window page and child web
+view, wherever it can answer: a provider is registered, or
+`liblaufey_webauthn.so` is installed beside the backend (pages loaded after a
+provider is first registered get it too).
+
+The page sees `navigator.credentials.create()` / `.get()`, `store()`
+(NotSupportedError), `preventSilentAccess()` and `PublicKeyCredential` (with
+`isUserVerifyingPlatformAuthenticatorAvailable()`,
+`isConditionalMediationAvailable()`, `getClientCapabilities()`,
+`parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()`, and
+`toJSON()` on its results), defined non-writable and non-configurable, and only
+where `window.isSecureContext`. Sub-frames get nothing (WebKitGTK's own
+behaviour: no `navigator.credentials`).
+
+What makes it safe is where the facts come from:
+
+- **The caller.** WebKitGTK's script messages name no frame. The bridge's
+  message handler is registered in its own script world, and the only script in
+  that world is injected into the top frame only, so a message can only come
+  from that script in the top frame: page script runs in the page's world, and
+  no other frame has it. The page's `navigator.credentials` talks to that script
+  through a DOM element it never inserts into the document, exchanged at
+  document start before any page script runs: the page can neither read the
+  requests and answers nor forge them.
+- **The origin.** That script sends `self.origin`, read in its own world, whose
+  globals page script cannot reach: the requesting document's own origin. The
+  backend accepts a request only when it equals the origin the top frame
+  committed (recorded at `WEBKIT_LOAD_COMMITTED`, never the web view's URI,
+  which already names a navigation's target while the old page still runs) and
+  no navigation is pending. An opaque origin (a CSP-sandboxed page, `data:`) is
+  refused.
+- **The checks** are a browser's (WebAuthn L3 5.1.3 / 5.1.4), done natively: a
+  secure context (https, or http on a loopback host); the RP ID defaults to the
+  origin's host, and one given must equal it or be a parent domain that isn't a
+  public suffix (the Public Suffix List through libsoup, every single label
+  counted as one), compared exactly (lowercase A-labels); on an IP host only the
+  host itself; options parsed strictly (malformed: TypeError); `clientDataJSON`
+  built natively (`type`, `challenge`, `origin`, `crossOrigin: false`, in that
+  order), never taken from the page; a timeout of 30 to 300 s (120 s by
+  default); one ceremony per view; and an answer only when the credential is
+  well-formed, its authenticator data carries the RP ID's hash and user
+  presence, and it signs exactly those `clientDataJSON` bytes.
+- **The end of a ceremony.** A page's `AbortSignal`, a load starting, another
+  document committing, the view closing and the timeout end it; the answer goes
+  only to the requesting document (WebKit drops it if that document is gone).
+
+Without a provider (or when it answers `fallthrough`), the ceremony goes to a
+security key through `liblaufey_webauthn.so`, with the same dialogs as the app's
+passkey API (insert / touch the key, its PIN with the attempts left, Cancel). A
+discoverable `get` signs in with the first credential the key returns for the RP
+ID; there is no account chooser yet.
+
+DOMExceptions follow the spec: a refusal or failure the page isn't told more
+about is `NotAllowedError` (cancelled, timed out, no credential, another
+document); `SecurityError` for an RP ID the origin can't claim or an insecure
+context; `NotSupportedError` for options no authenticator here can meet (a
+platform authenticator, conditional mediation without a provider that offers
+it); `InvalidStateError` for an excluded credential; `AbortError` for an aborted
+signal (or its reason); `TypeError` for malformed options.
+
+### WebAuthn provider
+
+An app can be the authenticator itself (a software passkey store, say):
+`set_webauthn_provider(handler, user_data, flags)` (API 63; Rust:
+`laufey::set_webauthn_provider`) makes it receive every ceremony a page starts,
+after the checks above, and `webauthn_provider_respond(id, json)` answers it.
+`LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER` says where the hook works (WebKitGTK
+today; the entry points are NULL elsewhere). `flags`:
+`LAUFEY_WEBAUTHN_PROVIDER_PLATFORM` (the page's
+`isUserVerifyingPlatformAuthenticatorAvailable()` is true) and `_CONDITIONAL`
+(it answers `mediation: "conditional"` requests, and
+`isConditionalMediationAvailable()` is true).
+
+This is the contract every engine's back end implements, so an app's provider
+works unchanged wherever the bit is reported:
+
+1. **Only engine facts.** The event's `origin` is the requesting document's
+   origin as the engine knows it (WebKitGTK: the isolated-world origin matched
+   against the committed one, above; WKWebView:
+   `WKScriptMessage.frameInfo.securityOrigin` of a main-frame message; WebView2:
+   the `WebMessageReceived` source, or the `CoreWebView2Frame`'s, checked
+   against the committed document). `topOrigin` is the top-level document's; a
+   back end that can't tell refuses sub-frames (all do in phase 1, so
+   `sameOriginWithAncestors` is always true).
+2. **The browser checks first** (secure context, RP ID and Public Suffix List,
+   strict options, timeout), in the back end, whatever the provider checks
+   again. Nothing failing them reaches the provider.
+3. **`clientDataJSON` is the back end's.** The event carries the exact bytes
+   (`clientDataJSON`, base64url) and their SHA-256 (`clientDataHash`): the
+   provider signs over `authenticatorData || clientDataHash`. A credential whose
+   own `clientDataJSON` differs is refused; the page always gets the back end's
+   bytes.
+4. **One answer.** `{"type":"credential", "credential": ...}` is WebAuthn's
+   `RegistrationResponseJSON` / `AuthenticationResponseJSON` (base64url binary
+   members; `id` equal to `rawId`'s base64url; `response.authenticatorData`
+   required for both kinds, with the RP ID hash and user presence, plus attested
+   credential data for `create`; `attestationObject` and `publicKeyAlgorithm`
+   for `create`; `signature` and an optional `userHandle` of at most 64 bytes
+   for `get`; `clientExtensionResults` an object).
+   `{"type":"error", "name": ...,
+   "message": ...}` names `NotAllowedError`,
+   `InvalidStateError`, `NotSupportedError`, `SecurityError`, `AbortError` or
+   `ConstraintError` (any other name is `NotAllowedError`).
+   `{"type":"fallthrough"}` hands the ceremony to the back end's own
+   authenticators (security keys), as if no provider were registered. A
+   credential that fails the checks reaches the page as `NotAllowedError`.
+5. **Cancellation.** When a ceremony ends unanswered (`AbortSignal`, a
+   navigation, the view closing, the timeout), the provider gets a `CANCEL`
+   event `{"id": <id>}`; an answer after it is refused
+   (`LAUFEY_WEBVIEW_INVALID`). Removing the provider (`handler` NULL) fails
+   every unanswered ceremony with `NotAllowedError`.
+6. **Threads.** Events arrive on the UI thread, and the handler returns
+   promptly; `webauthn_provider_respond` works from any thread, even from inside
+   the handler.
+
+The `REQUEST` event (`LAUFEY_WEBAUTHN_PROVIDER_REQUEST`):
+
+```json
+{
+  "id": 7,
+  "kind": "get",
+  "origin": "https://accounts.example.com",
+  "topOrigin": "https://accounts.example.com",
+  "sameOriginWithAncestors": true,
+  "rpId": "example.com",
+  "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0Iiwi...",
+  "clientDataHash": "q5S6...",
+  "mediation": "optional",
+  "timeout": 120000,
+  "windowId": 1,
+  "webviewId": 0,
+  "options": {
+    "challenge": "AAEC",
+    "timeout": 120000,
+    "rpId": "example.com",
+    "allowCredentials": [
+      { "type": "public-key", "id": "AQID", "transports": ["usb"] }
+    ],
+    "userVerification": "preferred",
+    "extensions": { "credProps": true },
+    "hints": ["security-key"]
+  }
+}
+```
+
+`kind` is `"create"` or `"get"`; `mediation` `"optional"` (also when the page
+gave none), `"conditional"`, `"required"` or `"silent"`; `timeout` the clamped
+time in ms (`0` for a conditional request, which waits for the provider, an
+abort or a navigation); `webviewId` `0` for a window's own page. For `create`,
+`options` is `PublicKeyCredentialCreationOptionsJSON` with the defaults filled
+in: `rp` (`id` decided by the back end), `user`, `challenge`, `pubKeyCredParams`
+(ES256 and RS256 when the page gave none), `timeout`, `excludeCredentials`,
+`authenticatorSelection` (`authenticatorAttachment` when given, `residentKey`,
+`requireResidentKey`, `userVerification`) and `attestation`. `extensions` and
+`hints` are passed as the page gave them (binary values base64url): they are the
+page's, so the provider treats them as untrusted input.
+
+The answer for a `get`:
+
+```json
+{
+  "type": "credential",
+  "credential": {
+    "id": "AQID",
+    "rawId": "AQID",
+    "type": "public-key",
+    "authenticatorAttachment": "platform",
+    "response": {
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+      "signature": "MEUCIQ...",
+      "userHandle": "dXNlcg"
+    },
+    "clientExtensionResults": {}
+  }
+}
+```
 
 ## Events
 

@@ -906,6 +906,24 @@ static uint32_t Backend_PasskeyCapabilities(void* data) {
   return 0;
 }
 
+#if defined(__linux__)
+static void Backend_SetWebAuthnProvider(void* data,
+                                        laufey_webauthn_provider_fn handler,
+                                        void* user_data, uint32_t flags) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->SetWebAuthnProvider(handler, user_data, flags);
+}
+
+static int32_t Backend_WebAuthnProviderRespond(void* data, uint64_t id,
+                                               const char* json) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->WebAuthnProviderRespond(id, json);
+  return LAUFEY_WEBVIEW_INVALID;
+}
+#endif
+
 static void Backend_Share(void* data, uint32_t window_id,
                           const char* request_json, laufey_share_fn callback,
                           void* user_data) {
@@ -2142,6 +2160,11 @@ void RuntimeLoader::InitializeBackendApi() {
   // ceremonies; Linux and iOS answer not_supported.
   backend_api_.passkey_capabilities = Backend_PasskeyCapabilities;
   backend_api_.passkey_request = Backend_PasskeyRequest;
+#if defined(__linux__)
+  // The page WebAuthn provider hook (API 63): WebKitGTK only so far.
+  backend_api_.set_webauthn_provider = Backend_SetWebAuthnProvider;
+  backend_api_.webauthn_provider_respond = Backend_WebAuthnProviderRespond;
+#endif
   // The share sheet (API 49).
   backend_api_.share = Backend_Share;
 

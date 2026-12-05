@@ -59,6 +59,7 @@
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
+#include "webauthn_bridge_linux.h"
 
 using laufey_common::WebViewOptions;
 using laufey_common::WebViewSinks;
@@ -1694,8 +1695,11 @@ uint32_t Capabilities() {
   caps |= LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS;
 #endif
   caps |= LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS;
-  // No LAUFEY_WEBVIEW_CAP_WEBAUTHN_*: WebKitGTK has no WebAuthn (WebKit bug
-  // 205350); liblaufey_webauthn.so serves the app's own passkey API only.
+  // WebKitGTK has no WebAuthn (WebKit bug 205350): the bridge
+  // (webauthn_bridge_linux.h) gives pages the app's provider (API 63) and
+  // security keys through liblaufey_webauthn.so. No PLATFORM bit: what the
+  // provider is, it tells the page itself.
+  caps |= laufey_webauthn_gtk::Capabilities();
   return caps;
 }
 
@@ -1730,6 +1734,8 @@ uint32_t Create(uint32_t window_id, void* overlay_ptr,
       WEBKIT_TYPE_WEB_VIEW, "web-context", ContextFor(options.partition),
       "user-content-manager", content_manager, nullptr));
   g_object_ref_sink(view);
+  // WebAuthn for the view's top frame (webauthn_bridge_linux.h).
+  laufey_webauthn_gtk::Attach(view, content_manager, window_id, id);
 
   WebKitSettings* settings = webkit_web_view_get_settings(view);
   if (!options.user_agent.empty())

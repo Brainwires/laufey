@@ -660,6 +660,16 @@ class LaufeyBackend {
   virtual void SetSecondInstanceHandler(laufey_second_instance_fn /*handler*/,
                                         void* /*user_data*/) {}
 
+  // --- WebAuthn provider (API >= 63) ---
+  // The page WebAuthn provider hook; only WebKitGTK implements it (the
+  // runtime loader leaves the entry points NULL elsewhere).
+  virtual void SetWebAuthnProvider(laufey_webauthn_provider_fn /*handler*/,
+                                   void* /*user_data*/, uint32_t /*flags*/) {}
+  virtual int32_t WebAuthnProviderRespond(uint64_t /*id*/,
+                                          const char* /*json*/) {
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+
   // --- Passkeys (API >= 37) ---
   // The macOS and Windows backends override both with laufey_passkey.h
   // (backend-common, which iOS doesn't link). The defaults are the answer of

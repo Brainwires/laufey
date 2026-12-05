@@ -24,6 +24,7 @@
 #include "laufey_single_instance.h"
 #include "laufey_bridge_origin.h"
 #include "laufey_committed_origin.h"
+#include "webauthn_bridge_linux.h"
 #include "laufey_downloads.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_json.h"
@@ -1402,6 +1403,15 @@ class WebKitGTKBackend : public LaufeyBackend {
   // the base class's "false". The only backdrop is the compositor's blur.
   uint32_t WindowCapabilities() override;
   // Passkeys: security keys through libwebauthn (passkey_linux.cc).
+  // The page WebAuthn provider hook (API 63; webauthn_bridge_linux.h).
+  void SetWebAuthnProvider(laufey_webauthn_provider_fn handler, void* user_data,
+                           uint32_t flags) override {
+    laufey_webauthn_gtk::SetProvider(handler, user_data, flags);
+  }
+  int32_t WebAuthnProviderRespond(uint64_t id, const char* json) override {
+    return laufey_webauthn_gtk::Respond(id, json);
+  }
+
   uint32_t PasskeyCapabilities() override {
     return laufey_common::PasskeyCapabilitiesLinux();
   }
@@ -2335,6 +2345,8 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", LaufeyWebContext(),
                      "user-content-manager", content_manager, nullptr));
     any_web_view_created_.store(true);
+    // WebAuthn for the window's top frame (webauthn_bridge_linux.h).
+    laufey_webauthn_gtk::Attach(webview, content_manager, window_id, 0);
 
     g_signal_connect(webview, "script-dialog", G_CALLBACK(on_script_dialog),
                      nullptr);
