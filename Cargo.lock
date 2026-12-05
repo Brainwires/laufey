@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "laufey"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bindgen",
  "tokio",
