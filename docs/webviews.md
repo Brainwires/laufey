@@ -205,16 +205,16 @@ it for any relying party (a third-party site's RP ID):
 passkey sheet) and `LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY` (roaming security
 keys).
 
-| Engine    | Reported                                                                                                                                                                                                                                                                                                         |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Engine    | Reported                                                                                                                                                                                                                                                                                                                                    |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | WKWebView | both, on macOS 13.5+, only when the process is signed with `com.apple.developer.web-browser.public-key-credential` (a managed entitlement Apple grants on request, carried by an embedded provisioning profile). Without it WebKit accepts only RP IDs in the app's associated domains (`webcredentials:`), which the bits do not describe. |
-| WebView2  | what webauthn.dll offers (Windows 10 1903+): `SECURITY_KEY` when the API is there, `PLATFORM` when Windows Hello is set up (probed once per launch). The OS dialog takes any RP ID.                                                                                                                                 |
-| WebKitGTK | neither: WebKitGTK has no WebAuthn (WebKit bug 205350). `liblaufey_webauthn.so` serves the app's own passkey API (passkeys.md), not a page.                                                                                                                                                                      |
-| CEF       | neither: views are Alloy-style browsers, without Chrome's authenticator dialogs (PIN entry, account choice, hybrid); not verified on a device.                                                                                                                                                                   |
+| WebView2  | what webauthn.dll offers (Windows 10 1903+): `SECURITY_KEY` when the API is there, `PLATFORM` when Windows Hello is set up (probed once per launch). The OS dialog takes any RP ID.                                                                                                                                                         |
+| WebKitGTK | neither: WebKitGTK has no WebAuthn (WebKit bug 205350). `liblaufey_webauthn.so` serves the app's own passkey API (passkeys.md), not a page.                                                                                                                                                                                                 |
+| CEF       | neither: views are Alloy-style browsers, without Chrome's authenticator dialogs (PIN entry, account choice, hybrid); not verified on a device.                                                                                                                                                                                              |
 
 The window's own page uses the same engine, so the same rules apply to it; the
-app's passkey API (passkeys.md) is separate and needs no web-browser
-entitlement for the app's associated domains.
+app's passkey API (passkeys.md) is separate and needs no web-browser entitlement
+for the app's associated domains.
 
 ## Events
 
