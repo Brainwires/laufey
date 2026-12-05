@@ -106,8 +106,14 @@ stop working. `native_e2e --devtools-off` checks that they still do.
   open while it has an inspector web view. `show` makes that web view at once
   but opens the inspector only when the page's web process answers, and that
   answer arrives even after a `close`: DevTools closed while still opening came
-  back on their own. laufey remembers such a close (for 10 s), reports the
-  inspector closed meanwhile, and closes it again once it has opened.
+  back on their own. Several such answers can be outstanding (an open whose page
+  made it read as open at once, closed, then opened and closed again), so a
+  close within 10 s of an `open_devtools`, or one that finds the inspector still
+  opening, holds for 10 s: the inspector reads as closed meanwhile, and every
+  open the engine reports in that time is closed again, not just the first. Only
+  `open_devtools` (or `toggle_devtools`, which reads them closed) ends it. An
+  Inspect Element in that time is closed too; past it the engine's state is
+  believed again.
 - **CEF:** `CefBrowserHost::ShowDevTools`, `CloseDevTools` and `HasDevTools`. On
   Windows the DevTools open in a popup window.
 
