@@ -423,6 +423,13 @@ fn registration_doc(model: &Value) -> Outcome {
     "attestationObject": r["attestationObject"],
     "transports": r["transports"],
     "attachment": model.get("authenticatorAttachment").cloned().unwrap_or(Value::Null),
+    // For the web view bridge (getAuthenticatorData / getPublicKey /
+    // getPublicKeyAlgorithm, the extensions' outputs); the app's envelope
+    // leaves them out.
+    "authenticatorData": r["authenticatorData"],
+    "publicKey": r.get("publicKey").cloned().unwrap_or(Value::Null),
+    "publicKeyAlgorithm": r["publicKeyAlgorithm"],
+    "clientExtensionResults": model.get("clientExtensionResults").cloned().unwrap_or(Value::Null),
   })
   .to_string()
 }
@@ -437,6 +444,7 @@ fn assertion_doc(model: &Value) -> Outcome {
     "signature": r["signature"],
     "userHandle": r.get("userHandle").cloned().unwrap_or(Value::Null),
     "attachment": model.get("authenticatorAttachment").cloned().unwrap_or(Value::Null),
+    "clientExtensionResults": model.get("clientExtensionResults").cloned().unwrap_or(Value::Null),
   })
   .to_string()
 }

@@ -42,9 +42,11 @@ typedef struct {
               laufey_webauthn_pin_reply_t* reply);
   // The result document, exactly once, last:
   //   {"ok":true,"credentialId","clientDataJSON","attestationObject",
-  //    "transports","attachment"}                         (registration)
+  //    "transports","attachment","authenticatorData","publicKey",
+  //    "publicKeyAlgorithm","clientExtensionResults"}     (registration)
   //   {"ok":true,"credentialId","clientDataJSON","authenticatorData",
-  //    "signature","userHandle","attachment"}             (authentication)
+  //    "signature","userHandle","attachment",
+  //    "clientExtensionResults"}                          (authentication)
   //   {"ok":false,"code","message"}
   // with binary members unpadded base64url.
   void (*done)(void* user_data, const char* result_json);

@@ -5,11 +5,17 @@
 
 #include "laufey_webauthn_bridge.h"
 
+#include <charconv>
+#include <cmath>
+#include <initializer_list>
 #include <string>
 #include <utility>
 
+#include "json_reader.h"
 #include "laufey_bridge_origin.h"
+#include "laufey_notifications.h"  // Sha256Digest
 #include "laufey_passkey_rp_id.h"
+#include "laufey_single_instance.h"  // SanitizeUtf8
 
 namespace laufey_common {
 
@@ -83,6 +89,215 @@ bool IsSerializedOriginChar(char c) {
          c == '-' || c == ':' || c == '[' || c == ']';
 }
 
+using json::JsonReader;
+using json::JsonValue;
+
+// --- JSON out
+// --------------------------------------------------------------------
+
+void AppendString(std::string* out, const std::string& raw) {
+  std::string s = SanitizeUtf8(raw);
+  out->push_back('"');
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out->append("\\\"");
+        break;
+      case '\\':
+        out->append("\\\\");
+        break;
+      default:
+        if (c < 0x20) {
+          static const char kHex[] = "0123456789abcdef";
+          out->append("\\u00");
+          out->push_back(kHex[c >> 4]);
+          out->push_back(kHex[c & 0xF]);
+        } else {
+          out->push_back(static_cast<char>(c));
+        }
+    }
+  }
+  out->push_back('"');
+}
+
+void AppendMember(std::string* out, bool* first, const char* name) {
+  if (!*first)
+    out->push_back(',');
+  *first = false;
+  AppendString(out, name);
+  out->push_back(':');
+}
+
+void AppendStringMember(std::string* out, bool* first, const char* name,
+                        const std::string& value) {
+  AppendMember(out, first, name);
+  AppendString(out, value);
+}
+
+void AppendB64Member(std::string* out, bool* first, const char* name,
+                     const std::vector<uint8_t>& bytes) {
+  AppendStringMember(out, first, name, Base64UrlEncode(bytes));
+}
+
+void AppendStrings(std::string* out, const std::vector<std::string>& list) {
+  out->push_back('[');
+  for (size_t i = 0; i < list.size(); ++i) {
+    if (i)
+      out->push_back(',');
+    AppendString(out, list[i]);
+  }
+  out->push_back(']');
+}
+
+// A parsed value written back (numbers locale-independent).
+void AppendValue(std::string* out, const JsonValue& v) {
+  switch (v.type) {
+    case JsonValue::Type::kNull:
+      out->append("null");
+      return;
+    case JsonValue::Type::kBool:
+      out->append(v.boolean ? "true" : "false");
+      return;
+    case JsonValue::Type::kNumber: {
+      if (v.is_integer) {
+        out->append(std::to_string(v.integer));
+        return;
+      }
+      if (!std::isfinite(v.number)) {
+        out->append("null");
+        return;
+      }
+      char buf[64];
+      auto r = std::to_chars(buf, buf + sizeof(buf), v.number);
+      out->append(buf, r.ec == std::errc() ? r.ptr : buf);
+      return;
+    }
+    case JsonValue::Type::kString:
+      AppendString(out, v.string);
+      return;
+    case JsonValue::Type::kArray:
+      out->push_back('[');
+      for (size_t i = 0; i < v.array.size(); ++i) {
+        if (i)
+          out->push_back(',');
+        AppendValue(out, v.array[i]);
+      }
+      out->push_back(']');
+      return;
+    case JsonValue::Type::kObject: {
+      out->push_back('{');
+      bool first = true;
+      for (const auto& [k, m] : v.object) {
+        AppendMember(out, &first, k.c_str());
+        AppendValue(out, m);
+      }
+      out->push_back('}');
+      return;
+    }
+  }
+}
+
+std::string ValueText(const JsonValue& v) {
+  std::string out;
+  AppendValue(&out, v);
+  return out;
+}
+
+const JsonValue* Find(const JsonValue& object, const char* name) {
+  if (object.type != JsonValue::Type::kObject)
+    return nullptr;
+  for (const auto& [k, v] : object.object) {
+    if (k == name)
+      return v.type == JsonValue::Type::kNull ? nullptr : &v;
+  }
+  return nullptr;
+}
+
+std::string StringOf(const JsonValue& object, const char* name) {
+  const JsonValue* v = Find(object, name);
+  return v && v->type == JsonValue::Type::kString ? v->string : std::string();
+}
+
+// A base64url member: absent is fine (false, `present` false), present must
+// decode.
+bool BytesOf(const JsonValue& object, const char* name,
+             std::vector<uint8_t>* out, bool* present) {
+  out->clear();
+  const JsonValue* v = Find(object, name);
+  *present = v != nullptr;
+  if (!v)
+    return true;
+  return v->type == JsonValue::Type::kString && Base64UrlDecode(v->string, out);
+}
+
+bool Parse(const std::string& text, JsonValue* root) {
+  std::string error;
+  return JsonReader(text).ParseDocument(root, &error) &&
+         root->type == JsonValue::Type::kObject;
+}
+
+constexpr size_t kMaxBlob = 65536;
+constexpr size_t kMaxExtensionResults = 16384;
+constexpr const char* kKnownTransports[] = {"usb",      "nfc",    "ble",
+                                            "internal", "hybrid", "smart-card"};
+
+void AppendDescriptors(std::string* out,
+                       const std::vector<PasskeyCredentialDescriptor>& list) {
+  out->push_back('[');
+  for (size_t i = 0; i < list.size(); ++i) {
+    if (i)
+      out->push_back(',');
+    out->append("{\"type\":\"public-key\",\"id\":");
+    AppendString(out, Base64UrlEncode(list[i].id));
+    if (!list[i].transports.empty()) {
+      out->append(",\"transports\":");
+      AppendStrings(out, list[i].transports);
+    }
+    out->push_back('}');
+  }
+  out->push_back(']');
+}
+
+void AppendEventHead(std::string* out, uint64_t id, const char* kind,
+                     const WebAuthnProviderContext& ctx) {
+  bool first = true;
+  out->push_back('{');
+  AppendMember(out, &first, "id");
+  out->append(std::to_string(id));
+  AppendStringMember(out, &first, "kind", kind);
+  AppendStringMember(out, &first, "origin", ctx.origin);
+  AppendStringMember(out, &first, "topOrigin", ctx.top_origin);
+  AppendMember(out, &first, "sameOriginWithAncestors");
+  out->append(ctx.top_origin == ctx.origin ? "true" : "false");
+  AppendStringMember(out, &first, "rpId", ctx.rp_id);
+  std::vector<uint8_t> cd(ctx.client_data_json.begin(),
+                          ctx.client_data_json.end());
+  AppendB64Member(out, &first, "clientDataJSON", cd);
+  std::string hash = Sha256Digest(ctx.client_data_json);
+  AppendB64Member(out, &first, "clientDataHash",
+                  std::vector<uint8_t>(hash.begin(), hash.end()));
+  AppendStringMember(out, &first, "mediation",
+                     ctx.mediation.empty() ? "optional" : ctx.mediation);
+  AppendMember(out, &first, "timeout");
+  out->append(std::to_string(ctx.timeout_ms));
+  AppendMember(out, &first, "windowId");
+  out->append(std::to_string(ctx.window_id));
+  AppendMember(out, &first, "webviewId");
+  out->append(std::to_string(ctx.webview_id));
+}
+
+// Options members both kinds may carry as the page gave them.
+void AppendPassThrough(std::string* out, const WebAuthnProviderContext& ctx) {
+  if (!ctx.extensions_json.empty()) {
+    out->append(",\"extensions\":");
+    out->append(ctx.extensions_json);
+  }
+  if (!ctx.hints_json.empty()) {
+    out->append(",\"hints\":");
+    out->append(ctx.hints_json);
+  }
+}
+
 }  // namespace
 
 const char* WebAuthnDomErrorName(WebAuthnDomError error) {
@@ -99,6 +314,8 @@ const char* WebAuthnDomErrorName(WebAuthnDomError error) {
       return "InvalidStateError";
     case WebAuthnDomError::kAbort:
       return "AbortError";
+    case WebAuthnDomError::kConstraint:
+      return "ConstraintError";
     case WebAuthnDomError::kType:
       return "TypeError";
   }
@@ -266,6 +483,427 @@ uint32_t ClampWebAuthnBridgeTimeout(bool has_timeout, uint32_t timeout_ms) {
   if (timeout_ms > kWebAuthnBridgeMaxTimeoutMs)
     return kWebAuthnBridgeMaxTimeoutMs;
   return timeout_ms;
+}
+
+}  // namespace laufey_common
+
+namespace laufey_common {
+
+bool ParseWebAuthnPageRequest(const std::string& message,
+                              WebAuthnPageRequest* out, std::string* why) {
+  *out = WebAuthnPageRequest();
+  auto fail = [why](const char* reason) {
+    if (why)
+      *why = reason;
+    return false;
+  };
+  if (message.size() > kWebAuthnMaxPageMessageBytes)
+    return fail("the request is too large");
+  JsonValue root;
+  if (!Parse(message, &root))
+    return fail("the request is not a JSON object");
+  out->op = StringOf(root, "op");
+  if (out->op != "create" && out->op != "get" && out->op != "cancel" &&
+      out->op != "capabilities") {
+    return fail("unknown request");
+  }
+  const JsonValue* id = Find(root, "id");
+  if (!id || id->type != JsonValue::Type::kNumber || !id->is_integer ||
+      id->integer < 0 || id->integer > (int64_t{1} << 53)) {
+    return fail("the request has no id");
+  }
+  out->id = static_cast<uint64_t>(id->integer);
+  out->origin = StringOf(root, "origin");
+  if (out->op == "cancel" || out->op == "capabilities")
+    return true;
+  out->mediation = StringOf(root, "mediation");
+  if (!out->mediation.empty() && out->mediation != "optional" &&
+      out->mediation != "conditional" && out->mediation != "required" &&
+      out->mediation != "silent") {
+    out->mediation.clear();  // an unknown value: WebAuthn ignores it
+  }
+  const JsonValue* pk = Find(root, "publicKey");
+  if (!pk || pk->type != JsonValue::Type::kObject)
+    return fail("the request has no publicKey options");
+  out->public_key_json = ValueText(*pk);
+  if (const JsonValue* ext = Find(*pk, "extensions")) {
+    if (ext->type != JsonValue::Type::kObject)
+      return fail("extensions must be an object");
+    out->extensions_json = ValueText(*ext);
+  }
+  if (const JsonValue* hints = Find(*pk, "hints")) {
+    if (hints->type != JsonValue::Type::kArray)
+      return fail("hints must be an array");
+    JsonValue strings;
+    strings.type = JsonValue::Type::kArray;
+    for (const JsonValue& h : hints->array) {
+      if (h.type == JsonValue::Type::kString)
+        strings.array.push_back(h);
+    }
+    out->hints_json = ValueText(strings);
+  }
+  return true;
+}
+
+std::string WebAuthnPageErrorJson(WebAuthnDomError error,
+                                  const std::string& message) {
+  if (error == WebAuthnDomError::kNone)
+    error = WebAuthnDomError::kNotAllowed;
+  std::string out = "{";
+  bool first = true;
+  AppendMember(&out, &first, "ok");
+  out.append("false");
+  AppendStringMember(&out, &first, "name", WebAuthnDomErrorName(error));
+  AppendStringMember(&out, &first, "message", message);
+  out.push_back('}');
+  return out;
+}
+
+std::string WebAuthnPageResponseFromEnvelope(const std::string& envelope) {
+  JsonValue root;
+  if (!Parse(envelope, &root))
+    return WebAuthnPageErrorJson(WebAuthnDomError::kNotAllowed,
+                                 "the request failed");
+  const JsonValue* ok = Find(root, "ok");
+  if (ok && ok->type == JsonValue::Type::kBool && ok->boolean &&
+      Find(root, "credential")) {
+    return envelope;
+  }
+  const JsonValue* error = Find(root, "error");
+  std::string code, message, name;
+  if (error) {
+    code = StringOf(*error, "code");
+    message = StringOf(*error, "message");
+    name = StringOf(*error, "domException");
+  }
+  return WebAuthnPageErrorJson(
+      WebAuthnDomErrorForEnvelope(code, name),
+      message.empty() ? "the request failed" : message);
+}
+
+bool ValidateWebAuthnCredential(bool create, const std::string& rp_id,
+                                WebAuthnCredentialParts* p, std::string* why) {
+  auto fail = [why](const char* reason) {
+    if (why)
+      *why = reason;
+    return false;
+  };
+  if (p->raw_id.empty() || p->raw_id.size() > kPasskeyMaxCredentialIdBytes)
+    return fail("the credential id is missing or too long");
+  if (p->authenticator_data.size() < 37 ||
+      p->authenticator_data.size() > kMaxBlob) {
+    return fail("the authenticator data is missing or malformed");
+  }
+  std::string hash = Sha256Digest(rp_id);
+  if (hash.size() != 32 ||
+      std::string(p->authenticator_data.begin(),
+                  p->authenticator_data.begin() + 32) != hash) {
+    return fail("the authenticator data is for another RP ID");
+  }
+  uint8_t flags = p->authenticator_data[32];
+  if (!(flags & 0x01))
+    return fail("the authenticator data has no user presence");
+  if (create) {
+    if (!(flags & 0x40))
+      return fail("the authenticator data has no attested credential");
+    if (p->attestation_object.empty() ||
+        p->attestation_object.size() > kMaxBlob) {
+      return fail("the attestation object is missing or too large");
+    }
+    if (!p->has_public_key_algorithm)
+      return fail("the public key algorithm is missing");
+    if (p->public_key.size() > kMaxBlob)
+      return fail("the public key is too large");
+  } else {
+    if (p->signature.empty() || p->signature.size() > kMaxBlob)
+      return fail("the signature is missing or too large");
+    if (p->user_handle.size() > kPasskeyMaxUserIdBytes)
+      return fail("the user handle is too long");
+  }
+  if (!p->attachment.empty() && p->attachment != "platform" &&
+      p->attachment != "cross-platform") {
+    return fail("the attachment is not platform or cross-platform");
+  }
+  std::vector<std::string> known;
+  for (const std::string& t : p->transports) {
+    for (const char* k : kKnownTransports) {
+      if (t == k) {
+        known.push_back(t);
+        break;
+      }
+    }
+  }
+  p->transports = std::move(known);
+  if (p->extension_results_json.empty())
+    p->extension_results_json = "{}";
+  if (p->extension_results_json.size() > kMaxExtensionResults)
+    return fail("the extension results are too large");
+  return true;
+}
+
+std::string WebAuthnCredentialEnvelope(bool create,
+                                       const WebAuthnCredentialParts& p,
+                                       const std::string& client_data_json) {
+  std::string out = "{\"ok\":true,\"credential\":{";
+  bool first = true;
+  std::string id = Base64UrlEncode(p.raw_id);
+  AppendStringMember(&out, &first, "id", id);
+  AppendStringMember(&out, &first, "rawId", id);
+  AppendStringMember(&out, &first, "type", "public-key");
+  if (!p.attachment.empty())
+    AppendStringMember(&out, &first, "authenticatorAttachment", p.attachment);
+  AppendMember(&out, &first, "response");
+  out.push_back('{');
+  bool r = true;
+  AppendB64Member(
+      &out, &r, "clientDataJSON",
+      std::vector<uint8_t>(client_data_json.begin(), client_data_json.end()));
+  AppendB64Member(&out, &r, "authenticatorData", p.authenticator_data);
+  if (create) {
+    AppendB64Member(&out, &r, "attestationObject", p.attestation_object);
+    if (!p.public_key.empty())
+      AppendB64Member(&out, &r, "publicKey", p.public_key);
+    AppendMember(&out, &r, "publicKeyAlgorithm");
+    out.append(std::to_string(p.public_key_algorithm));
+    AppendMember(&out, &r, "transports");
+    AppendStrings(&out, p.transports);
+  } else {
+    AppendB64Member(&out, &r, "signature", p.signature);
+    if (!p.user_handle.empty())
+      AppendB64Member(&out, &r, "userHandle", p.user_handle);
+  }
+  out.push_back('}');
+  AppendMember(&out, &first, "clientExtensionResults");
+  out.append(p.extension_results_json.empty() ? "{}"
+                                              : p.extension_results_json);
+  out.append("}}");
+  return out;
+}
+
+bool WebAuthnCredentialPartsFromLibrary(bool create, const std::string& doc,
+                                        WebAuthnCredentialParts* p,
+                                        std::string* client_data_b64url,
+                                        std::string* why) {
+  *p = WebAuthnCredentialParts();
+  JsonValue root;
+  if (!Parse(doc, &root)) {
+    if (why)
+      *why = "the security key library answered nonsense";
+    return false;
+  }
+  bool present = false;
+  bool ok =
+      BytesOf(root, "credentialId", &p->raw_id, &present) &&
+      BytesOf(root, "authenticatorData", &p->authenticator_data, &present);
+  if (create) {
+    ok = ok &&
+         BytesOf(root, "attestationObject", &p->attestation_object, &present) &&
+         BytesOf(root, "publicKey", &p->public_key, &present);
+    const JsonValue* alg = Find(root, "publicKeyAlgorithm");
+    if (alg && alg->type == JsonValue::Type::kNumber && alg->is_integer) {
+      p->has_public_key_algorithm = true;
+      p->public_key_algorithm = alg->integer;
+    }
+    if (const JsonValue* t = Find(root, "transports")) {
+      if (t->type == JsonValue::Type::kArray) {
+        for (const JsonValue& v : t->array) {
+          if (v.type == JsonValue::Type::kString)
+            p->transports.push_back(v.string);
+        }
+      }
+    }
+    if (p->transports.empty())
+      p->transports.push_back("usb");
+  } else {
+    ok = ok && BytesOf(root, "signature", &p->signature, &present) &&
+         BytesOf(root, "userHandle", &p->user_handle, &present);
+  }
+  if (const JsonValue* ext = Find(root, "clientExtensionResults")) {
+    if (ext->type == JsonValue::Type::kObject)
+      p->extension_results_json = ValueText(*ext);
+  }
+  p->attachment = StringOf(root, "attachment");
+  if (p->attachment.empty())
+    p->attachment = "cross-platform";
+  if (client_data_b64url)
+    *client_data_b64url = StringOf(root, "clientDataJSON");
+  if (!ok && why)
+    *why = "the security key's answer is malformed";
+  return ok;
+}
+
+std::string WebAuthnProviderCreateEvent(uint64_t id,
+                                        const WebAuthnProviderContext& ctx,
+                                        const PasskeyCreationOptions& o) {
+  std::string out;
+  AppendEventHead(&out, id, "create", ctx);
+  out.append(",\"options\":{\"rp\":{");
+  bool first = true;
+  AppendStringMember(&out, &first, "id", o.rp_id);
+  AppendStringMember(&out, &first, "name", o.rp_name);
+  out.append("},\"user\":{");
+  first = true;
+  AppendB64Member(&out, &first, "id", o.user_id);
+  AppendStringMember(&out, &first, "name", o.user_name);
+  AppendStringMember(&out, &first, "displayName", o.user_display_name);
+  out.append("},\"challenge\":");
+  AppendString(&out, o.challenge_b64url);
+  out.append(",\"pubKeyCredParams\":[");
+  std::vector<int32_t> algorithms = o.algorithms;
+  if (algorithms.empty())
+    algorithms = {-7, -257};  // WebAuthn's defaults
+  for (size_t i = 0; i < algorithms.size(); ++i) {
+    if (i)
+      out.push_back(',');
+    out.append("{\"type\":\"public-key\",\"alg\":" +
+               std::to_string(algorithms[i]) + "}");
+  }
+  out.append("],\"timeout\":" + std::to_string(ctx.timeout_ms));
+  out.append(",\"excludeCredentials\":");
+  AppendDescriptors(&out, o.exclude_credentials);
+  out.append(",\"authenticatorSelection\":{");
+  first = true;
+  if (!o.authenticator_attachment.empty()) {
+    AppendStringMember(&out, &first, "authenticatorAttachment",
+                       o.authenticator_attachment);
+  }
+  std::string resident =
+      o.resident_key.empty() ? "discouraged" : o.resident_key;
+  AppendStringMember(&out, &first, "residentKey", resident);
+  AppendMember(&out, &first, "requireResidentKey");
+  out.append(resident == "required" ? "true" : "false");
+  AppendStringMember(
+      &out, &first, "userVerification",
+      o.user_verification.empty() ? "preferred" : o.user_verification);
+  out.append("},\"attestation\":");
+  AppendString(&out, o.attestation.empty() ? "none" : o.attestation);
+  AppendPassThrough(&out, ctx);
+  out.append("}}");
+  return out;
+}
+
+std::string WebAuthnProviderGetEvent(uint64_t id,
+                                     const WebAuthnProviderContext& ctx,
+                                     const PasskeyRequestOptions& o) {
+  std::string out;
+  AppendEventHead(&out, id, "get", ctx);
+  out.append(",\"options\":{\"challenge\":");
+  AppendString(&out, o.challenge_b64url);
+  out.append(",\"timeout\":" + std::to_string(ctx.timeout_ms));
+  out.append(",\"rpId\":");
+  AppendString(&out, o.rp_id);
+  out.append(",\"allowCredentials\":");
+  AppendDescriptors(&out, o.allow_credentials);
+  out.append(",\"userVerification\":");
+  AppendString(&out,
+               o.user_verification.empty() ? "preferred" : o.user_verification);
+  AppendPassThrough(&out, ctx);
+  out.append("}}");
+  return out;
+}
+
+WebAuthnProviderAnswer ParseWebAuthnProviderAnswer(
+    bool create, const std::string& text, const std::string& rp_id,
+    const std::string& client_data_json) {
+  WebAuthnProviderAnswer a;
+  auto refuse = [&a](const std::string& why) {
+    a.kind = WebAuthnProviderAnswer::Kind::kError;
+    a.error = WebAuthnDomError::kNotAllowed;
+    a.message = "the WebAuthn provider's answer was refused: " + why;
+    return a;
+  };
+  JsonValue root;
+  if (!Parse(text, &root))
+    return refuse("not a JSON object");
+  std::string type = StringOf(root, "type");
+  if (type == "fallthrough") {
+    a.kind = WebAuthnProviderAnswer::Kind::kFallthrough;
+    return a;
+  }
+  if (type == "error") {
+    a.kind = WebAuthnProviderAnswer::Kind::kError;
+    std::string name = StringOf(root, "name");
+    a.error = WebAuthnDomError::kNotAllowed;
+    for (WebAuthnDomError e :
+         {WebAuthnDomError::kNotAllowed, WebAuthnDomError::kInvalidState,
+          WebAuthnDomError::kNotSupported, WebAuthnDomError::kSecurity,
+          WebAuthnDomError::kAbort, WebAuthnDomError::kConstraint}) {
+      if (name == WebAuthnDomErrorName(e))
+        a.error = e;
+    }
+    a.message = StringOf(root, "message");
+    if (a.message.size() > 512)
+      a.message.resize(512);
+    if (a.message.empty())
+      a.message = "the request was refused";
+    return a;
+  }
+  if (type != "credential")
+    return refuse("unknown type");
+  const JsonValue* cred = Find(root, "credential");
+  if (!cred || cred->type != JsonValue::Type::kObject)
+    return refuse("no credential");
+  const JsonValue* response = Find(*cred, "response");
+  if (!response || response->type != JsonValue::Type::kObject)
+    return refuse("no response");
+  std::string t = StringOf(*cred, "type");
+  if (Find(*cred, "type") && t != "public-key")
+    return refuse("not a public-key credential");
+  WebAuthnCredentialParts p;
+  bool present = false;
+  if (!BytesOf(*cred, "rawId", &p.raw_id, &present) || !present)
+    return refuse("rawId");
+  if (Find(*cred, "id") && StringOf(*cred, "id") != Base64UrlEncode(p.raw_id))
+    return refuse("id is not rawId");
+  std::vector<uint8_t> their_client_data;
+  if (!BytesOf(*response, "clientDataJSON", &their_client_data, &present))
+    return refuse("clientDataJSON");
+  if (present && std::string(their_client_data.begin(),
+                             their_client_data.end()) != client_data_json) {
+    return refuse("clientDataJSON is not the one the request carried");
+  }
+  if (!BytesOf(*response, "authenticatorData", &p.authenticator_data,
+               &present)) {
+    return refuse("authenticatorData");
+  }
+  if (create) {
+    if (!BytesOf(*response, "attestationObject", &p.attestation_object,
+                 &present) ||
+        !BytesOf(*response, "publicKey", &p.public_key, &present)) {
+      return refuse("attestationObject / publicKey");
+    }
+    const JsonValue* alg = Find(*response, "publicKeyAlgorithm");
+    if (alg && alg->type == JsonValue::Type::kNumber && alg->is_integer &&
+        alg->integer >= INT32_MIN && alg->integer <= INT32_MAX) {
+      p.has_public_key_algorithm = true;
+      p.public_key_algorithm = alg->integer;
+    }
+    if (const JsonValue* tr = Find(*response, "transports")) {
+      if (tr->type != JsonValue::Type::kArray)
+        return refuse("transports");
+      for (const JsonValue& v : tr->array) {
+        if (v.type == JsonValue::Type::kString)
+          p.transports.push_back(v.string);
+      }
+    }
+  } else {
+    if (!BytesOf(*response, "signature", &p.signature, &present) ||
+        !BytesOf(*response, "userHandle", &p.user_handle, &present)) {
+      return refuse("signature / userHandle");
+    }
+  }
+  p.attachment = StringOf(*cred, "authenticatorAttachment");
+  if (const JsonValue* ext = Find(*cred, "clientExtensionResults")) {
+    if (ext->type != JsonValue::Type::kObject)
+      return refuse("clientExtensionResults");
+    p.extension_results_json = ValueText(*ext);
+  }
+  std::string why;
+  if (!ValidateWebAuthnCredential(create, rp_id, &p, &why))
+    return refuse(why);
+  a.kind = WebAuthnProviderAnswer::Kind::kCredential;
+  a.envelope = WebAuthnCredentialEnvelope(create, p, client_data_json);
+  return a;
 }
 
 }  // namespace laufey_common

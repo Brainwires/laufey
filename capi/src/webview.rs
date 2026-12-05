@@ -143,6 +143,11 @@ impl WebViewCapabilities {
   pub fn webauthn_security_key(&self) -> bool {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY != 0
   }
+  /// The app's WebAuthn provider ([`crate::set_webauthn_provider`], API 63)
+  /// receives the ceremonies pages start (WebKitGTK).
+  pub fn webauthn_provider(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER != 0
+  }
   pub fn engine(&self) -> Option<WebViewEngine> {
     let raw = (self.0 & ffi::LAUFEY_WEBVIEW_ENGINE_MASK)
       >> ffi::LAUFEY_WEBVIEW_ENGINE_SHIFT;
@@ -1226,6 +1231,9 @@ mod tests {
         | ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY,
     );
     assert!(caps.webauthn_platform() && caps.webauthn_security_key());
+    assert!(!caps.webauthn_provider());
+    let caps = WebViewCapabilities(ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER);
+    assert!(caps.webauthn_provider() && !caps.webauthn_security_key());
   }
 
   #[test]

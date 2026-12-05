@@ -334,6 +334,7 @@ std::string PasskeyLinuxEnvelope(bool create, const std::string& result) {
 }
 
 std::string PasskeyLinuxBridgeEnvelope(bool create, const std::string& result,
+                                       const std::string& rp_id,
                                        const std::string& client_data_json) {
   JsonValue root;
   std::string error;
@@ -342,26 +343,34 @@ std::string PasskeyLinuxBridgeEnvelope(bool create, const std::string& result,
     return PasskeyLinuxEnvelope(create, result);
   }
   const JsonValue* ok = nullptr;
-  std::string client_data, dom_exception;
+  std::string dom_exception;
   for (const auto& [k, v] : root.object) {
     if (k == "ok")
       ok = &v;
-    else if (k == "clientDataJSON" && v.type == JsonValue::Type::kString)
-      client_data = v.string;
     else if (k == "domException" && v.type == JsonValue::Type::kString)
       dom_exception = v.string;
   }
   if (ok && ok->type == JsonValue::Type::kBool && ok->boolean) {
     // What the key signed must be the clientDataJSON built here from the
-    // engine's origin, byte for byte; anything else never reaches the page.
+    // engine's origin, byte for byte, and the credential must pass the
+    // bridge's checks (the RP ID hash among them); anything else never
+    // reaches the page.
+    WebAuthnCredentialParts parts;
+    std::string client_data, why;
     std::vector<uint8_t> bytes;
+    if (!WebAuthnCredentialPartsFromLibrary(create, result, &parts,
+                                            &client_data, &why)) {
+      return PasskeyErrorEnvelope(kPasskeyUnknown, why);
+    }
     if (client_data_json.empty() || !Base64UrlDecode(client_data, &bytes) ||
         std::string(bytes.begin(), bytes.end()) != client_data_json) {
       return PasskeyErrorEnvelope(
           kPasskeyUnknown,
           "the security key library's clientDataJSON is not the bridge's");
     }
-    return PasskeyLinuxEnvelope(create, result);
+    if (!ValidateWebAuthnCredential(create, rp_id, &parts, &why))
+      return PasskeyErrorEnvelope(kPasskeyUnknown, why);
+    return WebAuthnCredentialEnvelope(create, parts, client_data_json);
   }
   std::string envelope = PasskeyLinuxEnvelope(create, result);
   // The one DOMException the envelope's code can't tell (an excluded
@@ -589,7 +598,7 @@ void OnDone(void* user_data, const char* result_json) {
       lc->bridge_client_data.empty()
           ? PasskeyLinuxEnvelope(lc->ceremony->is_create(), result)
           : PasskeyLinuxBridgeEnvelope(lc->ceremony->is_create(), result,
-                                       lc->bridge_client_data);
+                                       lc->rp_id, lc->bridge_client_data);
   lc->ceremony->Finish(envelope);
   if (g_test_ui) {
     if (g_test_ui->closed)

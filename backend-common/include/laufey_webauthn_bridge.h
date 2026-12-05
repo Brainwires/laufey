@@ -19,9 +19,11 @@
 #ifndef LAUFEY_WEBAUTHN_BRIDGE_H_
 #define LAUFEY_WEBAUTHN_BRIDGE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "laufey_passkey.h"
 
@@ -37,6 +39,7 @@ enum class WebAuthnDomError {
   kNotSupported,  // "NotSupportedError"
   kInvalidState,  // "InvalidStateError"
   kAbort,         // "AbortError"
+  kConstraint,    // "ConstraintError"
   kType,          // a TypeError (malformed options), not a DOMException
 };
 
@@ -139,6 +142,132 @@ constexpr uint32_t kWebAuthnBridgeMinTimeoutMs = 30000;
 constexpr uint32_t kWebAuthnBridgeMaxTimeoutMs = 300000;
 constexpr uint32_t kWebAuthnBridgeDefaultTimeoutMs = 120000;
 uint32_t ClampWebAuthnBridgeTimeout(bool has_timeout, uint32_t timeout_ms);
+
+// --- The page's requests
+// ------------------------------------------------------
+
+// A message from the bridge's isolated-world glue: {"op", "id", "origin",
+// "mediation", "publicKey"}. `op` "create", "get", "cancel" (of `id`) or
+// "capabilities"; `id` the page's own number for the request; `origin` the
+// glue's self.origin (checked against the committed origin by the engine
+// layer); `public_key_json` the publicKey options re-serialized (binary
+// members base64url), and its "extensions" / "hints" members on their own
+// ("" when absent).
+struct WebAuthnPageRequest {
+  std::string op;
+  uint64_t id = 0;
+  std::string origin;
+  std::string mediation;  // "", "optional", "conditional", "required",
+                          // "silent"
+  std::string public_key_json;
+  std::string extensions_json;
+  std::string hints_json;
+};
+constexpr size_t kWebAuthnMaxPageMessageBytes = 131072;
+bool ParseWebAuthnPageRequest(const std::string& message,
+                              WebAuthnPageRequest* out, std::string* why);
+
+// What the page gets back: {"ok":true,"credential":{...}} or
+// {"ok":false,"name":"<DOMException or TypeError>","message":"..."}.
+std::string WebAuthnPageErrorJson(WebAuthnDomError error,
+                                  const std::string& message);
+// A ceremony's envelope (laufey_passkey.h's, or WebAuthnCredentialEnvelope)
+// as the page response: a credential passes through, an error becomes its
+// DOMException (WebAuthnDomErrorForEnvelope, the envelope's "domException").
+std::string WebAuthnPageResponseFromEnvelope(const std::string& envelope);
+
+// --- Credentials
+// -----------------------------------------------------------------
+
+// A credential from an authenticator (the provider, or the security-key
+// library), binary members decoded.
+struct WebAuthnCredentialParts {
+  std::vector<uint8_t> raw_id;
+  std::vector<uint8_t> attestation_object;  // create
+  std::vector<uint8_t> authenticator_data;
+  std::vector<uint8_t> public_key;  // create, optional (SPKI)
+  bool has_public_key_algorithm = false;
+  int64_t public_key_algorithm = 0;  // create
+  std::vector<std::string> transports;
+  std::vector<uint8_t> signature;    // get
+  std::vector<uint8_t> user_handle;  // get, optional
+  std::string attachment;            // "", "platform", "cross-platform"
+  std::string extension_results_json = "{}";
+};
+
+// The structural checks a credential passes before a page sees it: a raw id
+// of 1..1023 bytes; authenticator data of 37+ bytes whose RP ID hash is
+// SHA-256(`rp_id`), with user presence and (create) attested credential data
+// flagged; create: an attestation object and a COSE algorithm; get: a
+// signature, a user handle of at most 64 bytes; bounded sizes; a known
+// attachment; known transports only (others dropped).
+bool ValidateWebAuthnCredential(bool create, const std::string& rp_id,
+                                WebAuthnCredentialParts* parts,
+                                std::string* why);
+
+// {"ok":true,"credential":{"id","rawId","type":"public-key",
+//  "authenticatorAttachment","response":{"clientDataJSON",...},
+//  "clientExtensionResults"}} with `client_data_json` (the bytes built here)
+// as the response's clientDataJSON.
+std::string WebAuthnCredentialEnvelope(bool create,
+                                       const WebAuthnCredentialParts& parts,
+                                       const std::string& client_data_json);
+
+// The security-key library's result document (laufey_webauthn_abi.h:
+// credentialId, authenticatorData, ... flat, base64url) as parts.
+bool WebAuthnCredentialPartsFromLibrary(bool create, const std::string& doc,
+                                        WebAuthnCredentialParts* parts,
+                                        std::string* client_data_b64url,
+                                        std::string* why);
+
+// --- The provider (laufey_webauthn_provider.h)
+// ----------------------------------
+
+// What a ceremony is, as the provider's REQUEST event names it.
+struct WebAuthnProviderContext {
+  std::string origin;      // the engine-verified origin
+  std::string top_origin;  // the top-level document's (= origin: top frame)
+  std::string rp_id;
+  std::string client_data_json;  // the exact bytes to sign over (hashed)
+  std::string mediation;
+  uint32_t timeout_ms = 0;
+  uint32_t window_id = 0;
+  uint32_t webview_id = 0;      // 0: the window's own page
+  std::string extensions_json;  // "" when none
+  std::string hints_json;       // "" when none
+};
+
+// The REQUEST event's JSON (docs/webviews.md, "WebAuthn provider"): id,
+// kind, origin, topOrigin, sameOriginWithAncestors, rpId, clientDataJSON
+// (base64url of the bytes), clientDataHash (base64url SHA-256), mediation,
+// timeout, windowId, webviewId, and "options": the parsed options in
+// WebAuthn's JSON form (binary members base64url), extensions as given.
+std::string WebAuthnProviderCreateEvent(uint64_t id,
+                                        const WebAuthnProviderContext& ctx,
+                                        const PasskeyCreationOptions& options);
+std::string WebAuthnProviderGetEvent(uint64_t id,
+                                     const WebAuthnProviderContext& ctx,
+                                     const PasskeyRequestOptions& options);
+
+// The provider's answer, decided.
+struct WebAuthnProviderAnswer {
+  enum class Kind { kCredential, kError, kFallthrough };
+  Kind kind = Kind::kError;
+  std::string envelope;  // kCredential: WebAuthnCredentialEnvelope's
+  WebAuthnDomError error = WebAuthnDomError::kNotAllowed;  // kError
+  std::string message;                                     // kError
+};
+
+// {"type":"credential","credential":{WebAuthn's RegistrationResponseJSON /
+// AuthenticationResponseJSON}}, {"type":"error","name":..,"message":..} or
+// {"type":"fallthrough"}. A credential must pass ValidateWebAuthnCredential;
+// a clientDataJSON in it, if any, must be `client_data_json` byte for byte;
+// an "id" must be rawId's base64url. Anything else, or an error name that
+// isn't NotAllowedError, InvalidStateError, NotSupportedError,
+// SecurityError, AbortError or ConstraintError, is NotAllowedError.
+WebAuthnProviderAnswer ParseWebAuthnProviderAnswer(
+    bool create, const std::string& json, const std::string& rp_id,
+    const std::string& client_data_json);
 
 }  // namespace laufey_common
 

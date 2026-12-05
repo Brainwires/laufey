@@ -404,10 +404,13 @@ void PasskeyStartLinuxForWebAuthnBridge(
     void* gtk_window, const void* window_key);
 // Whether the loaded library has the bridge's entry point.
 bool PasskeyLinuxBridgeAvailable();
-// The bridge's envelope for the library's result document: the app's
-// envelope, refused unless its clientDataJSON is `client_data_json`, and an
-// error carrying "domException":"InvalidStateError" when the library names it.
+// The bridge's envelope for the library's result document: a credential in
+// WebAuthnCredentialEnvelope's form (laufey_webauthn_bridge.h), refused
+// unless its clientDataJSON is `client_data_json` and it passes
+// ValidateWebAuthnCredential for `rp_id`; an error carrying
+// "domException":"InvalidStateError" when the library names it.
 std::string PasskeyLinuxBridgeEnvelope(bool create, const std::string& result,
+                                       const std::string& rp_id,
                                        const std::string& client_data_json);
 
 // The pieces, exposed for tests: the canonical options documents the

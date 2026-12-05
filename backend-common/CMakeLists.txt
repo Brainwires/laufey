@@ -50,6 +50,7 @@ set(LAUFEY_COMMON_SRCS
   src/jump_list.cc
   src/passkey.cc
   src/webauthn_bridge.cc
+  src/webauthn_provider.cc
   src/window_state.cc
   src/io.cc
   src/shortcuts.cc

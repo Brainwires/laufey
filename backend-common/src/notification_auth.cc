@@ -325,6 +325,12 @@ std::string* g_key = nullptr;
 
 }  // namespace
 
+std::string Sha256Digest(const std::string& data) {
+  Sha256 h;
+  h.Update(data);
+  return h.Final();
+}
+
 std::string HmacSha256(const std::string& key, const std::string& message) {
   std::string k = key;
   if (k.size() > 64) {

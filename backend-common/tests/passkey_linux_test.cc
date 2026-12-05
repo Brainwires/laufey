@@ -28,6 +28,7 @@
 
 #include "../src/json_reader.h"
 #include "../src/laufey_webauthn_abi.h"
+#include "laufey_notifications.h"
 #include "laufey_passkey.h"
 #include "laufey_webauthn_bridge.h"
 
@@ -175,41 +176,53 @@ void TestEnvelopes() {
 }
 
 // The web view bridge's envelope: the clientDataJSON must be the one built
-// from the engine's origin, byte for byte; an excluded credential carries
+// from the engine's origin, byte for byte, and the credential must pass the
+// bridge's checks (its RP ID hash); an excluded credential carries
 // InvalidStateError.
 void TestBridgeEnvelopes() {
   const std::string expected = BuildWebAuthnClientDataJson(
       "webauthn.get", "AAEC", "https://accounts.example.com");
-  std::string good = Base64UrlEncode(
-      reinterpret_cast<const uint8_t*>(expected.data()), expected.size());
+  auto b64 = [](const std::string& s) {
+    return Base64UrlEncode(reinterpret_cast<const uint8_t*>(s.data()),
+                           s.size());
+  };
+  // Authenticator data for example.com: its RP ID hash, user present.
+  std::string auth = Sha256Digest("example.com") + std::string("\x01", 1) +
+                     std::string(4, '\0');
   std::string doc = R"({"ok":true,"credentialId":"AQID","clientDataJSON":")" +
-                    good + R"(","authenticatorData":"AA","signature":"AQ"})";
-  EXPECT(Contains(PasskeyLinuxBridgeEnvelope(false, doc, expected),
-                  R"("ok":true)"));
+                    b64(expected) + R"(","authenticatorData":")" + b64(auth) +
+                    R"(","signature":"AQ"})";
+  std::string env =
+      PasskeyLinuxBridgeEnvelope(false, doc, "example.com", expected);
+  EXPECT(Contains(env, R"("ok":true)"));
+  EXPECT(Contains(env, R"("clientExtensionResults":{})"));
+  // Signed for another RP ID than the request's.
+  EXPECT(Contains(
+      PasskeyLinuxBridgeEnvelope(false, doc, "other.example", expected),
+      R"("ok":false)"));
   // Another origin (https://example.com, as the app's API builds it).
   std::string other =
       BuildPasskeyClientDataJson("webauthn.get", "AAEC", "example.com");
-  std::string bad = Base64UrlEncode(
-      reinterpret_cast<const uint8_t*>(other.data()), other.size());
-  doc = R"({"ok":true,"credentialId":"AQID","clientDataJSON":")" + bad +
-        R"(","authenticatorData":"AA","signature":"AQ"})";
-  std::string env = PasskeyLinuxBridgeEnvelope(false, doc, expected);
+  doc = R"({"ok":true,"credentialId":"AQID","clientDataJSON":")" + b64(other) +
+        R"(","authenticatorData":")" + b64(auth) + R"(","signature":"AQ"})";
+  env = PasskeyLinuxBridgeEnvelope(false, doc, "example.com", expected);
   EXPECT(Contains(env, R"("ok":false)"));
   EXPECT(!Contains(env, "AQID"));
   // No expected bytes: never a credential.
-  EXPECT(Contains(PasskeyLinuxBridgeEnvelope(false, doc, ""), R"("ok":false)"));
+  EXPECT(Contains(PasskeyLinuxBridgeEnvelope(false, doc, "example.com", ""),
+                  R"("ok":false)"));
   env = PasskeyLinuxBridgeEnvelope(
       true,
       R"({"ok":false,"code":"unknown","message":"m","domException":"InvalidStateError"})",
-      expected);
+      "example.com", expected);
   EXPECT(Contains(env, R"("code":"unknown")"));
   EXPECT(Contains(env, R"("domException":"InvalidStateError")"));
   JsonValue parsed = Parse(env);
   EXPECT(Member(*Member(parsed, "error"), "domException"));
   // Only the name the bridge knows is carried.
   env = PasskeyLinuxBridgeEnvelope(
-      true, R"({"ok":false,"code":"unknown","domException":"Evil"Error"})",
-      expected);
+      true, R"({"ok":false,"code":"unknown","domException":"SyntaxError"})",
+      "example.com", expected);
   EXPECT(!Contains(env, "domException"));
 }
 
