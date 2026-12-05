@@ -59,6 +59,7 @@
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
+#include "laufey_passkey.h"
 #include "laufey_window.h"
 
 using laufey_common::WebViewOptions;
@@ -1566,6 +1567,17 @@ uint32_t Capabilities() {
   // server allows ranges, so a pause could lose the download.
   if (@available(macOS 11.3, *))
     caps |= LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS;
+  // WebAuthn for a third-party site: WebKit hands a page's ceremony to
+  // AuthenticationServices' web-browser providers (clientData, macOS 13.5+),
+  // which take an arbitrary RP ID only from a process signed with the
+  // web-browser public-key-credential entitlement. Without it a view's page
+  // can still use an RP the app's associated domains list (webcredentials:),
+  // which this bit does not describe.
+  if (@available(macOS 13.5, *)) {
+    caps |= laufey_common::WebViewWebAuthnCapabilities(
+        laufey_common::PasskeyCapabilitiesMac(),
+        laufey_common::HasWebBrowserPublicKeyCredentialEntitlement());
+  }
   return caps;
 }
 

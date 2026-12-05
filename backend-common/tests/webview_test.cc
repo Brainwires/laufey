@@ -596,6 +596,26 @@ static void TestAppDecidedOptions() {
   EXPECT(LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS == (1u << 18));
   EXPECT(LAUFEY_WEBVIEW_CAP_DOWNLOAD_PAUSE == (1u << 19));
   EXPECT(LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS == (1u << 20));
+  EXPECT(LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM == (1u << 21));
+  EXPECT(LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY == (1u << 22));
+}
+
+static void TestWebAuthnCapabilities() {
+  const uint32_t both =
+      LAUFEY_PASSKEY_PLATFORM_AUTHENTICATOR | LAUFEY_PASSKEY_SECURITY_KEYS;
+  EXPECT(WebViewWebAuthnCapabilities(both, true) ==
+         (LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM |
+          LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY));
+  // webauthn.dll without Windows Hello: security keys only.
+  EXPECT(WebViewWebAuthnCapabilities(LAUFEY_PASSKEY_SECURITY_KEYS, true) ==
+         LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY);
+  EXPECT(WebViewWebAuthnCapabilities(0, true) == 0);
+  // An engine that refuses arbitrary RPs (WKWebView without the web-browser
+  // entitlement) reports neither, whatever the OS offers.
+  EXPECT(WebViewWebAuthnCapabilities(both, false) == 0);
+  // The bits never touch the engine field or the other capabilities.
+  EXPECT((WebViewWebAuthnCapabilities(both, true) &
+          (LAUFEY_WEBVIEW_ENGINE_MASK | LAUFEY_WEBVIEW_CAP_SUPPORTED)) == 0);
 }
 
 static void TestDownloadJson() {
@@ -883,6 +903,7 @@ int main() {
   TestMenuSnapshotJson();
   TestAppDecidedOptions();
   TestDownloadJson();
+  TestWebAuthnCapabilities();
   TestDownloadActions();
   TestDownloadPoll();
   TestDownloadPaths();

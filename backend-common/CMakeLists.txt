@@ -349,6 +349,12 @@ if(LAUFEY_BUILD_TESTS)
   target_link_libraries(laufey_devtools_windows_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_devtools_windows_test COMMAND laufey_devtools_windows_test)
 
+  # DevTools closed while a WebKitGTK open may still be answered stay closed
+  # (laufey_inspector_close_guard.h).
+  add_executable(laufey_inspector_close_guard_test tests/inspector_close_guard_test.cc)
+  target_link_libraries(laufey_inspector_close_guard_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_inspector_close_guard_test COMMAND laufey_inspector_close_guard_test)
+
   # The count in a stream ack the page posts (laufey_stream_ack.h).
   add_executable(laufey_stream_ack_test tests/stream_ack_test.cc)
   target_link_libraries(laufey_stream_ack_test PRIVATE laufey_backend_common)
