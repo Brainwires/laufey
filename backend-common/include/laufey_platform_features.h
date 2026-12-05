@@ -145,10 +145,12 @@ struct PlatformFeatures {
   bool notification_caps_known = false;
   std::vector<std::string> notification_server_caps;
 
-  // How the dock badge shows: "dock" (macOS), "launcher-entry" (Linux, a
-  // dock reads com.canonical.Unity.LauncherEntry), "title" (a "(N) "
-  // prefix on the window titles: Windows, and Linux without such a dock),
-  // and why not a launcher (Linux).
+  // How the dock badge shows: "dock" (macOS), "overlay" (Windows: the
+  // taskbar button's overlay icon, ITaskbarList3::SetOverlayIcon),
+  // "launcher-entry" (Linux, a dock reads com.canonical.Unity.LauncherEntry),
+  // "title" (a "(N) " prefix on the window titles: Windows where the overlay
+  // can't show, and Linux without such a dock), and why not the overlay
+  // (Windows) or a launcher (Linux).
   std::string badge;
   std::string badge_reason;
   // How the dock progress bar (set_dock_progress, API 61) shows: "dock"

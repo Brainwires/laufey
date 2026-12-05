@@ -17,22 +17,34 @@ laufey::on_dock_reopen(|has_visible_windows| {
 });
 ```
 
-On macOS the badge is a native red overlay drawn on the dock tile. On Windows it
-is a `"(N) "` prefix on the window titles, the convention used by applications
-such as Slack, Discord, and Telegram; taskbars and window-manager overviews
-surface that title. On Linux, under the CEF and WebKitGTK backends, a badge of
-digits is the count on the app's launcher where a dock reads the
-`com.canonical.Unity.LauncherEntry` API: one owns `com.canonical.Unity`
-(Ubuntu's dock, Dash to Dock) or `org.kde.plasmashell` runs (Plasma's task
-manager), and `<app id>.desktop` is installed for the dock to match
-`application://<app id>.desktop` against. Otherwise (no such dock, no installed
-desktop entry, a badge that isn't a number, or the Winit backend, which sends no
-launcher badge) it is the same title prefix. `platform_features` reports which
-one applies (`badge`, `badgeReason`). Requesting attention bounces the dock icon
-on macOS, flashes the taskbar button on Windows, and sets the window's urgency
-hint on Linux. The dock menu is the Dock menu on macOS and the taskbar button's
-jump list on Windows (the CEF and WebView2 backends); the ability to hide the
-dock icon and the reopen callback exist only on macOS.
+On macOS the badge is a native red overlay drawn on the dock tile. On Windows,
+under the CEF and WebView2 backends, it is the overlay icon on every window's
+taskbar button (`ITaskbarList3::SetOverlayIcon`): a red disc (`#C42B1C`, Windows
+11's "critical" colour) with the text in white, drawn for the window's DPI (16
+pixels at 100 %, redrawn when the window moves to a display with another scale).
+A count of more than 99 shows `"99+"`; other text of one or two characters is
+drawn as it is, and longer text is the disc alone. Screen readers hear the
+overlay's description: `"N notifications"` for a count, else the text. A window
+opened later, and a taskbar button Explorer recreates, get the overlay too.
+Where the overlay can't show — small taskbar buttons on Windows 10 (which draw
+no overlay; Windows 11's taskbar always does), no taskbar running, or no
+`ITaskbarList3` — and under the Winit backend, the badge is a `"(N) "` prefix on
+the window titles, the convention used by applications such as Slack, Discord,
+and Telegram; taskbars and window-manager overviews surface that title. The
+choice is made when the badge is set: turning small taskbar buttons on or off
+takes effect on the next `set_dock_badge`. On Linux, under the CEF and WebKitGTK
+backends, a badge of digits is the count on the app's launcher where a dock
+reads the `com.canonical.Unity.LauncherEntry` API: one owns
+`com.canonical.Unity` (Ubuntu's dock, Dash to Dock) or `org.kde.plasmashell`
+runs (Plasma's task manager), and `<app id>.desktop` is installed for the dock
+to match `application://<app id>.desktop` against. Otherwise (no such dock, no
+installed desktop entry, a badge that isn't a number, or the Winit backend,
+which sends no launcher badge) it is the same title prefix. `platform_features`
+reports which one applies (`badge`, `badgeReason`). Requesting attention bounces
+the dock icon on macOS, flashes the taskbar button on Windows, and sets the
+window's urgency hint on Linux. The dock menu is the Dock menu on macOS and the
+taskbar button's jump list on Windows (the CEF and WebView2 backends); the
+ability to hide the dock icon and the reopen callback exist only on macOS.
 
 ## The progress bar (API 61)
 

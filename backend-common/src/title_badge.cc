@@ -1,7 +1,9 @@
 // Copyright 2025 Divy Srivastava. All rights reserved. MIT license.
 //
-// Title-prefix badge bookkeeping. macOS has NSDockTile.setBadgeLabel;
-// Windows and Linux fall back to "(N) " prefix on each window's title.
+// Title-prefix badge bookkeeping. macOS has NSDockTile.setBadgeLabel,
+// Windows the taskbar overlay icon (dock_badge_win.cc) and Linux the
+// launcher's count; where those can't show it, a "(N) " prefix on each
+// window's title.
 // This module owns the per-window saved-title map so each backend
 // (CEF Win+Linux, webview Win, webview Linux) doesn't have its own copy.
 

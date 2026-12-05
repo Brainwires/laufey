@@ -2706,8 +2706,10 @@ unsafe extern "C" fn dock_reopen_callback(
   }
 }
 
-/// Set a short text badge on the app's dock icon (macOS) or taskbar icon
-/// (Windows), or prefix the focused window's title with `"(text) "` (Linux).
+/// Set a short text badge on the app's dock icon (macOS), as the taskbar
+/// button's overlay icon (Windows), or as the launcher's count (Linux, where
+/// a dock reads it); otherwise the window titles get a `"(text) "` prefix.
+/// `platform_features` reports which (`badge`).
 /// Pass `None` or an empty string to clear the badge. Text containing a NUL
 /// byte cannot cross the C ABI; the call is then a no-op.
 pub fn set_dock_badge(text: Option<&str>) {

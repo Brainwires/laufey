@@ -36,6 +36,7 @@ set(LAUFEY_COMMON_SRCS
   src/keymap_vk.cc
   src/title_badge.cc
   src/dock_progress.cc
+  src/dock_badge.cc
   src/backdrop_options.cc
   src/laufey_value.cc
   src/test_hooks.cc
@@ -149,6 +150,7 @@ elseif(WIN32)
     src/login_item_win.cc
     src/jump_list_win.cc
     src/dock_progress_win.cc
+    src/dock_badge_win.cc
     src/title_bar_win.cc
     src/overlay_win.cc
     src/quit_request_win.cc
@@ -419,6 +421,13 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_dock_progress_test tests/dock_progress_test.cc)
   target_link_libraries(laufey_dock_progress_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_dock_progress_test COMMAND laufey_dock_progress_test)
+
+  # The dock badge as Windows' taskbar overlay: what is drawn for a badge,
+  # the disc's pixels, the small-buttons rule (no OS API), and on Windows
+  # the icon GDI draws.
+  add_executable(laufey_dock_badge_test tests/dock_badge_test.cc)
+  target_link_libraries(laufey_dock_badge_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_dock_badge_test COMMAND laufey_dock_badge_test)
 
   # Backdrop options (API 62): the vibrancy state, the corner radius clamped
   # to the window and the Windows corner preference (no OS API).

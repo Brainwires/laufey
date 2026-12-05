@@ -738,6 +738,9 @@ int main() {
   {
     PlatformFeatures probed = ProbePlatformFeatures();
 #ifdef _WIN32
+    // The badge: the taskbar overlay, or the title prefix with why.
+    EXPECT(probed.badge == "overlay" || probed.badge == "title");
+    EXPECT((probed.badge == "title") == !probed.badge_reason.empty());
     for (const std::string* access :
          {&probed.microphone_access, &probed.camera_access})
       EXPECT(access->empty() || *access == "allowed" || *access == "denied");
