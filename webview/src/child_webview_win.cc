@@ -89,6 +89,7 @@
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_notifications.h"
+#include "laufey_passkey.h"
 #include <win32_menu.h>
 
 using Microsoft::WRL::Callback;
@@ -1986,7 +1987,13 @@ uint32_t Capabilities() {
   }
   if (!supported)
     return 0;
-  return LAUFEY_WEBVIEW_CAP_SUPPORTED | LAUFEY_WEBVIEW_CAP_CAPTURE |
+  // WebAuthn: WebView2 hands a page's ceremony to webauthn.dll (Windows
+  // Hello, security keys), which takes any RP ID and shows its own dialog.
+  // Probed once (the z-order calls ask for the capabilities too): Windows
+  // Hello set up after launch shows from the next launch.
+  static const uint32_t webauthn = laufey_common::WebViewWebAuthnCapabilities(
+      laufey_common::PasskeyCapabilitiesWin(), true);
+  return webauthn | LAUFEY_WEBVIEW_CAP_SUPPORTED | LAUFEY_WEBVIEW_CAP_CAPTURE |
          LAUFEY_WEBVIEW_CAP_EVALUATE | LAUFEY_WEBVIEW_CAP_Z_ORDER |
          // AcceleratorKeyPressed (OnAcceleratorKey).
          LAUFEY_WEBVIEW_CAP_MENU_ACCELERATORS |

@@ -1694,6 +1694,8 @@ uint32_t Capabilities() {
   caps |= LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS;
 #endif
   caps |= LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS;
+  // No LAUFEY_WEBVIEW_CAP_WEBAUTHN_*: WebKitGTK has no WebAuthn (WebKit bug
+  // 205350); liblaufey_webauthn.so serves the app's own passkey API only.
   return caps;
 }
 

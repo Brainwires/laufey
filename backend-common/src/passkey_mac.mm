@@ -17,6 +17,7 @@
 
 #import <AppKit/AppKit.h>
 #import <AuthenticationServices/AuthenticationServices.h>
+#import <Security/Security.h>
 
 #include <string>
 #include <utility>
@@ -470,6 +471,26 @@ NSWindow* DefaultAnchor() {
 }
 
 }  // namespace
+
+bool HasWebBrowserPublicKeyCredentialEntitlement() {
+  static const bool entitled = [] {
+    SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+    if (!task)
+      return false;
+    CFTypeRef value = SecTaskCopyValueForEntitlement(
+        task, CFSTR("com.apple.developer.web-browser.public-key-credential"),
+        nullptr);
+    CFRelease(task);
+    if (!value)
+      return false;
+    // A boolean entitlement: only true grants it.
+    bool on = CFGetTypeID(value) == CFBooleanGetTypeID() &&
+              CFBooleanGetValue(static_cast<CFBooleanRef>(value));
+    CFRelease(value);
+    return on;
+  }();
+  return entitled;
+}
 
 uint32_t PasskeyCapabilitiesMac() {
   // Security keys go through the same OS sheet whenever the API exists.

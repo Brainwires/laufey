@@ -1331,6 +1331,18 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // webview_permission_respond (else create_webview refuses the option as
 // INVALID).
 #define LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS (1u << 20)
+// WebAuthn (navigator.credentials.create / .get) in a view's page, for any
+// relying party (a third-party site's own RP ID), not only ones the app's
+// associated domains list. PLATFORM: the OS platform authenticator (Touch ID
+// / iCloud Keychain, Windows Hello) and the OS passkey sheet; SECURITY_KEY:
+// roaming security keys (USB / NFC). Neither: the engine refuses or cannot
+// show the ceremony for an arbitrary RP. WKWebView reports both only when
+// the process is signed with com.apple.developer.web-browser.public-key-
+// credential (a managed entitlement, with a provisioning profile); WebView2
+// reports what webauthn.dll offers; WebKitGTK and CEF report neither (see
+// docs/webviews.md).
+#define LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM (1u << 21)
+#define LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY (1u << 22)
 // Bits 24..27: the engine (LAUFEY_WEBVIEW_ENGINE_*), 0 when unsupported.
 #define LAUFEY_WEBVIEW_ENGINE_SHIFT 24
 #define LAUFEY_WEBVIEW_ENGINE_MASK (0xfu << 24)

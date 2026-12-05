@@ -1684,6 +1684,11 @@ uint32_t Capabilities() {
          // and Linux can't be reordered through CEF.
          LAUFEY_WEBVIEW_CAP_Z_ORDER |
 #endif
+         // No LAUFEY_WEBVIEW_CAP_WEBAUTHN_*: these are Alloy-style browsers,
+         // which have none of Chrome's authenticator dialogs (PIN entry,
+         // account choice, hybrid), and on macOS Chromium's iCloud Keychain
+         // path needs the same web-browser entitlement; unverified on a
+         // device, so not claimed (docs/webviews.md).
          (LAUFEY_WEBVIEW_ENGINE_CEF << LAUFEY_WEBVIEW_ENGINE_SHIFT);
 }
 
