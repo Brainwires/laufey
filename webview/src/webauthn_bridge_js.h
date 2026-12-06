@@ -1,8 +1,9 @@
 // Copyright 2025 Divy Srivastava. All rights reserved. MIT license.
 //
-// The two scripts of the WebKitGTK WebAuthn bridge (webauthn_bridge_linux.cc),
-// both injected into the TOP frame only, at document start, before any page
-// script runs:
+// The two scripts of the WebAuthn bridge (WebKitGTK: webauthn_bridge_linux.cc;
+// WKWebView: webauthn_bridge_mac.mm, with a WKContentWorld as the bridge's
+// world), both injected into the TOP frame only, at document start, before
+// any page script runs:
 //
 // - kWebAuthnGlueJs runs in the bridge's own script world
 //   (kWebAuthnWorld). The message handler is registered in that world only,

@@ -71,6 +71,7 @@ elseif(PLATFORM_MACOS)
   set(LAUFEY_SRCS_PLATFORM
     src/webview_macos.mm
     src/child_webview_mac.mm
+    src/webauthn_bridge_mac.mm
     src/main_mac.mm
   )
 elseif(PLATFORM_LINUX)

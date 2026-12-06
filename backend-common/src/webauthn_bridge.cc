@@ -927,4 +927,277 @@ WebAuthnProviderAnswer ParseWebAuthnProviderAnswer(
   return a;
 }
 
+// --- An OS authenticator's answer
+// ---------------------------------------------
+
+namespace {
+
+// A definite-length CBOR reader over a byte range (RFC 8949), just enough
+// for attestation objects and COSE keys.
+class CborReader {
+ public:
+  CborReader(const uint8_t* data, size_t size) : p_(data), end_(data + size) {}
+
+  // The next item's major type and argument; false at the end or on an
+  // indefinite length or a reserved additional-information value.
+  bool Head(int* major, uint64_t* arg) {
+    if (p_ >= end_)
+      return false;
+    uint8_t ib = *p_++;
+    *major = ib >> 5;
+    uint8_t ai = ib & 0x1f;
+    if (ai < 24) {
+      *arg = ai;
+      return true;
+    }
+    size_t n = ai == 24 ? 1 : ai == 25 ? 2 : ai == 26 ? 4 : ai == 27 ? 8 : 0;
+    if (n == 0 || static_cast<size_t>(end_ - p_) < n)
+      return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; ++i)
+      v = (v << 8) | *p_++;
+    *arg = v;
+    return true;
+  }
+
+  // The bytes of a byte / text string whose head was just read.
+  bool Bytes(uint64_t len, const uint8_t** out) {
+    if (len > static_cast<uint64_t>(end_ - p_))
+      return false;
+    *out = p_;
+    p_ += len;
+    return true;
+  }
+
+  // Skips one whole item.
+  bool Skip(int depth) {
+    if (depth > 16)
+      return false;
+    int major = 0;
+    uint64_t arg = 0;
+    if (!Head(&major, &arg))
+      return false;
+    const uint8_t* ignored = nullptr;
+    switch (major) {
+      case 0:
+      case 1:
+      case 7:  // simple values and floats: the argument was all of it
+        return true;
+      case 2:
+      case 3:
+        return Bytes(arg, &ignored);
+      case 4:
+        for (uint64_t i = 0; i < arg; ++i) {
+          if (!Skip(depth + 1))
+            return false;
+        }
+        return true;
+      case 5:
+        for (uint64_t i = 0; i < arg; ++i) {
+          if (!Skip(depth + 1) || !Skip(depth + 1))
+            return false;
+        }
+        return true;
+      case 6:
+        return Skip(depth + 1);
+    }
+    return false;
+  }
+
+  size_t remaining() const {
+    return static_cast<size_t>(end_ - p_);
+  }
+
+ private:
+  const uint8_t* p_;
+  const uint8_t* end_;
+};
+
+constexpr size_t kMaxClientDataBytes = 4096;
+
+}  // namespace
+
+bool WebAuthnAuthDataFromAttestationObject(
+    const std::vector<uint8_t>& attestation_object,
+    std::vector<uint8_t>* auth_data) {
+  auth_data->clear();
+  CborReader r(attestation_object.data(), attestation_object.size());
+  int major = 0;
+  uint64_t pairs = 0;
+  if (!r.Head(&major, &pairs) || major != 5)
+    return false;
+  bool found = false;
+  for (uint64_t i = 0; i < pairs; ++i) {
+    uint64_t len = 0;
+    const uint8_t* key = nullptr;
+    if (!r.Head(&major, &len) || major != 3 || !r.Bytes(len, &key))
+      return false;
+    if (std::string(reinterpret_cast<const char*>(key), len) == "authData") {
+      const uint8_t* value = nullptr;
+      if (found || !r.Head(&major, &len) || major != 2 || !r.Bytes(len, &value))
+        return false;
+      auth_data->assign(value, value + len);
+      found = true;
+    } else if (!r.Skip(0)) {
+      return false;
+    }
+  }
+  if (!found || r.remaining() != 0) {
+    auth_data->clear();
+    return false;
+  }
+  return true;
+}
+
+bool WebAuthnAttestedCredential(const std::vector<uint8_t>& auth_data,
+                                std::vector<uint8_t>* credential_id,
+                                int64_t* algorithm) {
+  credential_id->clear();
+  // rpIdHash (32), flags (1), signCount (4), aaguid (16), length (2).
+  if (auth_data.size() < 55 || !(auth_data[32] & 0x40))
+    return false;
+  size_t len = (static_cast<size_t>(auth_data[53]) << 8) | auth_data[54];
+  if (len == 0 || len > kPasskeyMaxCredentialIdBytes ||
+      auth_data.size() < 55 + len) {
+    return false;
+  }
+  CborReader r(auth_data.data() + 55 + len, auth_data.size() - 55 - len);
+  int major = 0;
+  uint64_t pairs = 0;
+  if (!r.Head(&major, &pairs) || major != 5)
+    return false;
+  bool found = false;
+  for (uint64_t i = 0; i < pairs; ++i) {
+    uint64_t label = 0;
+    if (!r.Head(&major, &label))
+      return false;
+    if (major == 0 && label == 3) {
+      uint64_t value = 0;
+      if (found || !r.Head(&major, &value) || (major != 0 && major != 1) ||
+          value > static_cast<uint64_t>(INT32_MAX)) {
+        return false;
+      }
+      *algorithm = major == 0 ? static_cast<int64_t>(value)
+                              : -1 - static_cast<int64_t>(value);
+      found = true;
+    } else if (major == 2 || major == 3) {
+      const uint8_t* ignored = nullptr;
+      if (!r.Bytes(label, &ignored) || !r.Skip(0))
+        return false;
+    } else if (major > 1 || !r.Skip(0)) {
+      return false;
+    }
+  }
+  if (!found)
+    return false;
+  credential_id->assign(auth_data.begin() + 55, auth_data.begin() + 55 + len);
+  return true;
+}
+
+bool WebAuthnClientDataMatches(const std::string& theirs,
+                               const std::string& ours) {
+  if (theirs == ours)
+    return true;
+  if (theirs.size() > kMaxClientDataBytes)
+    return false;
+  JsonValue mine, other;
+  if (!Parse(ours, &mine) || !Parse(theirs, &other))
+    return false;
+  bool type = false, challenge = false, origin = false, cross = false;
+  for (const auto& [name, value] : other.object) {
+    bool* seen = nullptr;
+    if (name == "type" || name == "challenge" || name == "origin") {
+      seen = name == "type"        ? &type
+             : name == "challenge" ? &challenge
+                                   : &origin;
+      if (value.type != JsonValue::Type::kString ||
+          value.string != StringOf(mine, name.c_str())) {
+        return false;
+      }
+    } else if (name == "crossOrigin") {
+      seen = &cross;
+      if (value.type != JsonValue::Type::kBool || value.boolean)
+        return false;
+    } else {
+      return false;  // topOrigin, or anything we didn't ask for
+    }
+    if (*seen)
+      return false;  // a member twice: readers disagree on which counts
+    *seen = true;
+  }
+  return type && challenge && origin;
+}
+
+std::string WebAuthnPageResponseFromOsEnvelope(
+    bool create, const std::string& envelope, const std::string& rp_id,
+    const std::string& client_data_json, bool os_serializes_client_data) {
+  auto refuse = [](const std::string& why) {
+    return WebAuthnPageErrorJson(
+        WebAuthnDomError::kNotAllowed,
+        "the authenticator's answer was refused: " + why);
+  };
+  JsonValue root;
+  if (!Parse(envelope, &root))
+    return WebAuthnPageResponseFromEnvelope(envelope);
+  const JsonValue* ok = Find(root, "ok");
+  const JsonValue* cred = Find(root, "credential");
+  if (!ok || ok->type != JsonValue::Type::kBool || !ok->boolean || !cred)
+    return WebAuthnPageResponseFromEnvelope(envelope);
+  if (cred->type != JsonValue::Type::kObject)
+    return refuse("no credential");
+  const JsonValue* response = Find(*cred, "response");
+  if (!response || response->type != JsonValue::Type::kObject)
+    return refuse("no response");
+  WebAuthnCredentialParts p;
+  bool present = false;
+  if (!BytesOf(*cred, "rawId", &p.raw_id, &present) || !present)
+    return refuse("rawId");
+  std::vector<uint8_t> cd;
+  if (!BytesOf(*response, "clientDataJSON", &cd, &present) || !present)
+    return refuse("clientDataJSON");
+  std::string theirs(cd.begin(), cd.end());
+  if (theirs != client_data_json &&
+      !(os_serializes_client_data &&
+        WebAuthnClientDataMatches(theirs, client_data_json))) {
+    return refuse("clientDataJSON is not the one the request carried");
+  }
+  if (create) {
+    if (!BytesOf(*response, "attestationObject", &p.attestation_object,
+                 &present) ||
+        !present) {
+      return refuse("attestationObject");
+    }
+    std::vector<uint8_t> attested_id;
+    if (!WebAuthnAuthDataFromAttestationObject(p.attestation_object,
+                                               &p.authenticator_data) ||
+        !WebAuthnAttestedCredential(p.authenticator_data, &attested_id,
+                                    &p.public_key_algorithm)) {
+      return refuse("the attestation object is malformed");
+    }
+    if (attested_id != p.raw_id)
+      return refuse("the attested credential is not rawId");
+    p.has_public_key_algorithm = true;
+    if (const JsonValue* tr = Find(*response, "transports")) {
+      if (tr->type == JsonValue::Type::kArray) {
+        for (const JsonValue& v : tr->array) {
+          if (v.type == JsonValue::Type::kString)
+            p.transports.push_back(v.string);
+        }
+      }
+    }
+  } else {
+    if (!BytesOf(*response, "authenticatorData", &p.authenticator_data,
+                 &present) ||
+        !BytesOf(*response, "signature", &p.signature, &present) ||
+        !BytesOf(*response, "userHandle", &p.user_handle, &present)) {
+      return refuse("authenticatorData / signature / userHandle");
+    }
+  }
+  p.attachment = StringOf(*cred, "authenticatorAttachment");
+  std::string why;
+  if (!ValidateWebAuthnCredential(create, rp_id, &p, &why))
+    return refuse(why);
+  return WebAuthnCredentialEnvelope(create, p, theirs);
+}
+
 }  // namespace laufey_common

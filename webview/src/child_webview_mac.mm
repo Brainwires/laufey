@@ -45,6 +45,7 @@
 #import <objc/runtime.h>
 
 #include "child_webview_mac.h"
+#include "webauthn_bridge_mac.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1226,6 +1227,8 @@ API_AVAILABLE(macos(11.3))
 
 - (void)webView:(WKWebView*)webView
     didStartProvisionalNavigation:(WKNavigation*)navigation {
+  // A WebAuthn ceremony of the page that may be leaving ends.
+  laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId)) {
     // The page that asked is going away: its unanswered permission requests
     // are refused (API 59).
@@ -1235,6 +1238,7 @@ API_AVAILABLE(macos(11.3))
 }
 
 - (void)webView:(WKWebView*)webView didCommitNavigation:(WKNavigation*)nav {
+  laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId)) {
     SetLoad(v, "interactive", Utf8(webView.URL.absoluteString));
     // The history entry exists once the navigation commits: report the
@@ -1280,6 +1284,7 @@ API_AVAILABLE(macos(11.3))
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView*)webView {
+  laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId))
     SetLoad(v, "failed", Utf8(webView.URL.absoluteString), "failed",
             "the page's web content process ended");
@@ -1578,6 +1583,8 @@ uint32_t Capabilities() {
         laufey_common::PasskeyCapabilitiesMac(),
         laufey_common::HasWebBrowserPublicKeyCredentialEntitlement());
   }
+  // The app's WebAuthn provider (API 63; webauthn_bridge_mac.h), macOS 11+.
+  caps |= laufey_webauthn_mac::Capabilities();
   return caps;
 }
 
@@ -1653,6 +1660,8 @@ uint32_t Create(uint32_t window_id, void* page_view_ptr,
         [[LaufeyChildWebView alloc] initWithFrame:NSZeroRect
                                     configuration:config];
     view.laufeyViewId = id;
+    // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
+    laufey_webauthn_mac::Attach((__bridge void*)view, window_id, id);
     view.navigationDelegate = delegate;
     view.UIDelegate = delegate;
     if (!options.user_agent.empty())
@@ -2006,6 +2015,7 @@ bool Close(uint32_t id) {
         removeScriptMessageHandlerForName:kConsoleHandler];
     [v.view.configuration.userContentController
         removeScriptMessageHandlerForName:kContextMenuHandler];
+    laufey_webauthn_mac::Detach((__bridge void*)v.view);
     [v.view stopLoading];
     v.view.navigationDelegate = nil;
     v.view.UIDelegate = nil;

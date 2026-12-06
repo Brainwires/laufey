@@ -34,6 +34,7 @@
 #include "laufey_system.h"
 #include "laufey_window.h"
 #include "child_webview_mac.h"
+#include "webauthn_bridge_mac.h"
 #include "init_script.h"
 #include "scheme_download.h"
 
@@ -210,6 +211,14 @@ class WKWebViewBackend : public LaufeyBackend {
 
   uint32_t PasskeyCapabilities() override {
     return laufey_common::PasskeyCapabilitiesMac();
+  }
+  // The page WebAuthn provider hook (API 63; webauthn_bridge_mac.h).
+  void SetWebAuthnProvider(laufey_webauthn_provider_fn handler, void* user_data,
+                           uint32_t flags) override {
+    laufey_webauthn_mac::SetProvider(handler, user_data, flags);
+  }
+  int32_t WebAuthnProviderRespond(uint64_t id, const char* json) override {
+    return laufey_webauthn_mac::Respond(id, json);
   }
   void Share(uint32_t window_id, const laufey_common::ShareRequest& request,
              laufey_share_fn callback, void* user_data) override;
@@ -1606,6 +1615,14 @@ API_AVAILABLE(macos(11.3))
     didCommitNavigation:(WKNavigation*)navigation {
   laufey_common::MediaCaptureRequests::Instance().ForgetDocument(self.windowId);
   RuntimeLoader::GetInstance()->ForgetJsCallsOfDocument(self.windowId);
+  laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
+}
+
+// The main frame started a navigation: a WebAuthn ceremony of the page that
+// may be leaving ends (webauthn_bridge_mac.h).
+- (void)webView:(WKWebView*)webView
+    didStartProvisionalNavigation:(WKNavigation*)navigation {
+  laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
 }
 
 // Fired when a main-frame navigation finishes loading. Used to reveal a window
@@ -1837,9 +1854,11 @@ WKWebViewBackend::~WKWebViewBackend() {
       if (state.move_observer)
         [[NSNotificationCenter defaultCenter]
             removeObserver:state.move_observer];
-      if (state.webview)
+      if (state.webview) {
         [state.webview.configuration.userContentController
             removeScriptMessageHandlerForName:@"laufey"];
+        laufey_webauthn_mac::Detach((__bridge void*)state.webview);
+      }
       // Detach the delegate: AppKit may keep an on-screen window alive past
       // this destructor, and its windowWillClose: would otherwise call back
       // into this destroyed backend.
@@ -1905,9 +1924,11 @@ void WKWebViewBackend::RemoveWindowState(uint32_t window_id) {
       [[NSNotificationCenter defaultCenter] removeObserver:state.move_observer];
     if (state.webview && state.title_observer)
       [state.webview removeObserver:state.title_observer forKeyPath:@"title"];
-    if (state.webview)
+    if (state.webview) {
       [state.webview.configuration.userContentController
           removeScriptMessageHandlerForName:@"laufey"];
+      laufey_webauthn_mac::Detach((__bridge void*)state.webview);
+    }
     if (state.window) {
       [state.window setDelegate:nil];
       laufey_common::MacUnwatchWindowState((__bridge void*)state.window);
@@ -2387,6 +2408,8 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
       LaufeyWebView* webview = [[LaufeyWebView alloc] initWithFrame:frame
                                                       configuration:config];
       webview.laufeyWindowId = window_id;
+      // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
+      laufey_webauthn_mac::Attach((__bridge void*)webview, window_id, 0);
       // BackgroundThrottling::None: WebKit takes a page whose window is not
       // on screen (ordered out, minimized, covered) for an occluded one and
       // throttles it whatever the scheduling policy says; with occlusion

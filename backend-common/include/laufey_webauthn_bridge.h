@@ -220,6 +220,49 @@ bool WebAuthnCredentialPartsFromLibrary(bool create, const std::string& doc,
                                         std::string* client_data_b64url,
                                         std::string* why);
 
+// --- An OS authenticator's answer
+// ---------------------------------------------
+//
+// The back ends whose fallthrough is the OS's own WebAuthn API
+// (AuthenticationServices on macOS, webauthn.dll on Windows) get its answer
+// as laufey_passkey.h's envelope. These turn it into the page's response,
+// with the same checks a provider's credential passes.
+
+// The authenticator data inside a CTAP2 attestation object (the CBOR map's
+// "authData" byte string). Definite-length CBOR only, nested at most 16
+// deep; false for anything else.
+bool WebAuthnAuthDataFromAttestationObject(
+    const std::vector<uint8_t>& attestation_object,
+    std::vector<uint8_t>* auth_data);
+
+// The attested credential data of authenticator data with the AT flag: the
+// credential id and the COSE algorithm (the credential public key's label
+// 3). False when it has none or it is malformed.
+bool WebAuthnAttestedCredential(const std::vector<uint8_t>& auth_data,
+                                std::vector<uint8_t>* credential_id,
+                                int64_t* algorithm);
+
+// Whether `theirs`, a clientDataJSON an OS authenticator serialized itself,
+// says exactly what `ours` (BuildWebAuthnClientDataJson's) says: the same
+// type, challenge and origin, crossOrigin false or absent, no topOrigin and
+// no other member, no member twice. Byte-equal is always a match.
+bool WebAuthnClientDataMatches(const std::string& theirs,
+                               const std::string& ours);
+
+// The page response for an OS authenticator's envelope: an error becomes its
+// DOMException (WebAuthnPageResponseFromEnvelope); a credential must carry
+// `client_data_json` byte for byte or, with `os_serializes_client_data` (an
+// OS that builds clientDataJSON itself from the origin and challenge given,
+// AuthenticationServices), a WebAuthnClientDataMatches one, whose bytes then
+// go to the page (the signature covers them). The authenticator data comes
+// from the attestation object for a registration (its credential id must be
+// the rawId, its algorithm is publicKeyAlgorithm), and the credential must
+// pass ValidateWebAuthnCredential for `rp_id`. Anything else is
+// NotAllowedError.
+std::string WebAuthnPageResponseFromOsEnvelope(
+    bool create, const std::string& envelope, const std::string& rp_id,
+    const std::string& client_data_json, bool os_serializes_client_data);
+
 // --- The provider (laufey_webauthn_provider.h)
 // ----------------------------------
 

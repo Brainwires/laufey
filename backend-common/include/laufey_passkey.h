@@ -367,6 +367,21 @@ bool HasWebBrowserPublicKeyCredentialEntitlement();
 // ends with ceremony->Finish.
 void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
                      void* ns_window);
+// The web view WebAuthn bridge's ceremony (laufey_webauthn_session.h's
+// fallthrough): as PasskeyStartMac, for a ceremony from
+// PasskeyBeginForWebAuthnBridge, timed out after `timeout_ms`. With
+// PasskeyMacBridgeAnyOrigin the client data names `origin` (the calling
+// document's, from the engine; AuthenticationServices' web-browser
+// providers); without it the OS names "https://<rpId>" itself, so a document
+// of any other origin is refused (unknown). The OS serializes clientDataJSON
+// either way: the caller checks it (WebAuthnPageResponseFromOsEnvelope).
+// MAIN THREAD (hops there otherwise). Always ends with ceremony->Finish.
+void PasskeyStartMacForWebAuthnBridge(std::shared_ptr<PasskeyCeremony> ceremony,
+                                      const std::string& origin,
+                                      uint32_t timeout_ms, void* ns_window);
+// Whether the bridge's ceremonies may name any origin: macOS 13.5+ and
+// HasWebBrowserPublicKeyCredentialEntitlement. Any thread.
+bool PasskeyMacBridgeAnyOrigin();
 #ifdef __OBJC__
 // How an ASAuthorizationController error becomes an envelope error:
 // Canceled -> cancelled; a failure whose text says the app is not associated
