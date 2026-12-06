@@ -144,9 +144,9 @@ The pointers group into:
   `LAUFEY_WEBAUTHN_PROVIDER_PLATFORM` / `_CONDITIONAL` flags) and
   `webauthn_provider_respond`: the app as the authenticator behind its pages'
   `navigator.credentials`, after the backend's browser checks, with the
-  backend's `clientDataJSON`; `LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER`. WebKitGTK;
-  `NULL` elsewhere. The contract and the JSON are in
-  [webviews.md](webviews.md#webauthn-provider).
+  backend's `clientDataJSON`; `LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER`. WebKitGTK,
+  WKWebView (the bit from macOS 11) and WebView2; `NULL` on CEF and Winit. The
+  contract and the JSON are in [webviews.md](webviews.md#webauthn-provider).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,
   read from the native menu objects. `NULL` on Winit. See [menus.md](menus.md).

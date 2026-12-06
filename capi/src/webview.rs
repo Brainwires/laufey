@@ -144,7 +144,8 @@ impl WebViewCapabilities {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY != 0
   }
   /// The app's WebAuthn provider ([`crate::set_webauthn_provider`], API 63)
-  /// receives the ceremonies pages start (WebKitGTK).
+  /// receives the ceremonies pages start (WebKitGTK, WKWebView on macOS 11+,
+  /// WebView2).
   pub fn webauthn_provider(&self) -> bool {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER != 0
   }

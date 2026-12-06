@@ -1372,7 +1372,8 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 #define LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY (1u << 22)
 // The WebAuthn provider hook (API >= 63): set_webauthn_provider's handler
 // receives the ceremonies pages start, in views and in windows' own pages
-// (WebKitGTK; NULL entry points and no bit elsewhere so far).
+// (WebKitGTK, WKWebView on macOS 11+, WebView2; NULL entry points and no bit
+// on CEF and Winit).
 #define LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER (1u << 23)
 // Bits 24..27: the engine (LAUFEY_WEBVIEW_ENGINE_*), 0 when unsupported.
 #define LAUFEY_WEBVIEW_ENGINE_SHIFT 24
@@ -3589,8 +3590,10 @@ struct laufey_backend_api {
   // Registers the app's WebAuthn provider (`handler` NULL removes it; a
   // ceremony it hasn't answered then fails with NotAllowedError). `flags`:
   // LAUFEY_WEBAUTHN_PROVIDER_*. Pages loaded after the call see it. Without
-  // a provider, ceremonies go to the backend's own authenticators (security
-  // keys, LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY). Any thread.
+  // a provider, ceremonies go to the backend's own authenticators (WebKitGTK:
+  // security keys, LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY; WKWebView and
+  // WebView2: the engine's own WebAuthn until a provider is first
+  // registered, the OS passkey API after). Any thread.
   // LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER says where it works; NULL elsewhere.
   void (*set_webauthn_provider)(void* backend_data,
                                 laufey_webauthn_provider_fn handler,

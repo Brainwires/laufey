@@ -214,7 +214,10 @@ keys).
 
 The window's own page uses the same engine, so the same rules apply to it; the
 app's passkey API (passkeys.md) is separate and needs no web-browser entitlement
-for the app's associated domains.
+for the app's associated domains. Once the app registers a
+[WebAuthn provider](#webauthn-provider), WKWebView and WebView2 pages loaded
+after that use laufey's `navigator.credentials` instead of the engine's (the
+provider first, then the OS passkey API).
 
 ### WebAuthn on WebKitGTK
 
@@ -286,24 +289,24 @@ An app can be the authenticator itself (a software passkey store, say):
 `set_webauthn_provider(handler, user_data, flags)` (API 63; Rust:
 `laufey::set_webauthn_provider`) makes it receive every ceremony a page starts,
 after the checks above, and `webauthn_provider_respond(id, json)` answers it.
-`LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER` says where the hook works (WebKitGTK
-today; the entry points are NULL elsewhere). `flags`:
-`LAUFEY_WEBAUTHN_PROVIDER_PLATFORM` (the page's
-`isUserVerifyingPlatformAuthenticatorAvailable()` is true) and `_CONDITIONAL`
-(it answers `mediation: "conditional"` requests, and
+`LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER` says where the hook works: WebKitGTK,
+WKWebView (macOS 11+) and WebView2 (the entry points are NULL on CEF and Winit).
+`flags`: `LAUFEY_WEBAUTHN_PROVIDER_PLATFORM` (the page's
+`isUserVerifyingPlatformAuthenticatorAvailable()` is true; it is also true where
+the fallthrough reaches an OS platform authenticator for any RP: WKWebView with
+the web-browser entitlement, WebView2 with Windows Hello set up) and
+`_CONDITIONAL` (it answers `mediation: "conditional"` requests, and
 `isConditionalMediationAvailable()` is true).
 
 This is the contract every engine's back end implements, so an app's provider
 works unchanged wherever the bit is reported:
 
 1. **Only engine facts.** The event's `origin` is the requesting document's
-   origin as the engine knows it (WebKitGTK: the isolated-world origin matched
-   against the committed one, above; WKWebView:
-   `WKScriptMessage.frameInfo.securityOrigin` of a main-frame message; WebView2:
-   the `WebMessageReceived` source, or the `CoreWebView2Frame`'s, checked
-   against the committed document). `topOrigin` is the top-level document's; a
-   back end that can't tell refuses sub-frames (all do in phase 1, so
-   `sameOriginWithAncestors` is always true).
+   origin as the engine knows it (the table below), and the script's own
+   `self.origin` must say the same, so an opaque (sandboxed) document is
+   refused. `topOrigin` is the top-level document's; a back end that can't tell
+   refuses sub-frames (all do in phase 1, so `sameOriginWithAncestors` is always
+   true).
 2. **The browser checks first** (secure context, RP ID and Public Suffix List,
    strict options, timeout), in the back end, whatever the provider checks
    again. Nothing failing them reaches the provider.
@@ -311,7 +314,11 @@ works unchanged wherever the bit is reported:
    (`clientDataJSON`, base64url) and their SHA-256 (`clientDataHash`): the
    provider signs over `authenticatorData || clientDataHash`. A credential whose
    own `clientDataJSON` differs is refused; the page always gets the back end's
-   bytes.
+   bytes. The one exception is WKWebView's fallthrough: AuthenticationServices
+   serializes `clientDataJSON` itself, so its answer must say exactly the same
+   members (`type`, `challenge`, `origin`, `crossOrigin` false or absent, no
+   `topOrigin`, nothing else, nothing twice), and the page gets the OS's bytes,
+   which its signature covers.
 4. **One answer.** `{"type":"credential", "credential": ...}` is WebAuthn's
    `RegistrationResponseJSON` / `AuthenticationResponseJSON` (base64url binary
    members; `id` equal to `rawId`'s base64url; `response.authenticatorData`
@@ -324,8 +331,10 @@ works unchanged wherever the bit is reported:
    `InvalidStateError`, `NotSupportedError`, `SecurityError`, `AbortError` or
    `ConstraintError` (any other name is `NotAllowedError`).
    `{"type":"fallthrough"}` hands the ceremony to the back end's own
-   authenticators (security keys), as if no provider were registered. A
-   credential that fails the checks reaches the page as `NotAllowedError`.
+   authenticators (the table below), as if no provider were registered; the
+   provider's timeout stops, the OS's own runs. A credential that fails the
+   checks reaches the page as `NotAllowedError`, whichever authenticator made
+   it.
 5. **Cancellation.** When a ceremony ends unanswered (`AbortSignal`, a
    navigation, the view closing, the timeout), the provider gets a `CANCEL`
    event `{"id": <id>}`; an answer after it is refused
@@ -334,6 +343,24 @@ works unchanged wherever the bit is reported:
 6. **Threads.** Events arrive on the UI thread, and the handler returns
    promptly; `webauthn_provider_respond` works from any thread, even from inside
    the handler.
+
+Per engine:
+
+| Engine    | Where the script runs, and how it gets in first                                                                                                                                                                                                                                                                                                                                                                                                | Who supplies the origin                                                                                                                                                                             | What `fallthrough` (and no provider) does                                                                                                                                                                                                                                                                                                                                                                                                                                     | Public Suffix List                                                                        |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| WebKitGTK | Always (it has no WebAuthn), where a provider or the security-key library can answer. The glue and its handler in a script world of their own, the top frame only.                                                                                                                                                                                                                                                                             | The glue's `self.origin`, read in its own world, equal to the origin the top frame committed (`WEBKIT_LOAD_COMMITTED`) with no navigation pending.                                                  | Security keys through `liblaufey_webauthn.so`, with laufey's `clientDataJSON` byte for byte.                                                                                                                                                                                                                                                                                                                                                                                  | libsoup's.                                                                                |
+| WKWebView | From the first document loaded after a provider is registered (before that, WebKit's own WebAuthn). The glue and its reply handler in a `WKContentWorld` of laufey's own, the main frame only; the page-world shim replaces WebKit's `navigator.credentials` and `PublicKeyCredential`, so the page never reaches WebKit's. Sub-frames keep WebKit's.                                                                                          | `WKScriptMessage.frameInfo.securityOrigin` of a main-frame message (`frameInfo.isMainFrame`).                                                                                                       | AuthenticationServices (the OS passkey sheet: iCloud Keychain, security keys, a phone). With the web-browser public-key-credential entitlement (macOS 13.5+), through the web-browser providers' client data naming the page's origin; without it the OS names `https://<rpId>` itself and takes only an RP ID of the app's associated domains, so only a page at exactly that origin can use it (any other: `NotAllowedError`). The OS serializes `clientDataJSON` (item 3). | CFNetwork's (`_CFHostIsDomainTopLevel`, WebKit's own); without it, the RP ID is the host. |
+| WebView2  | From the first document loaded after a provider is registered (before that, Chromium's own WebAuthn). `AddScriptToExecuteOnDocumentCreated` runs the glue and shim in each new document before any page script; in the top-level document they replace Chromium's `navigator.credentials` and `PublicKeyCredential`. Sub-frames return at once and keep Chromium's. WebView2 has no isolated worlds: the glue shares the page's world (below). | The `WebMessageReceived` of the WebView itself (raised for its top-level document; a frame's messages go to its `CoreWebView2Frame`): the message's `Source`, which must be the WebView's `Source`. | webauthn.dll (Windows Hello, security keys, a phone), with laufey's `clientDataJSON` byte for byte.                                                                                                                                                                                                                                                                                                                                                                           | None (Windows has no API for it): the RP ID must be the document's host.                  |
+
+On WebView2 the page can see and post on the glue's channel (it shares the
+page's world), but every request is attributed to its sending document by
+WebView2, so a page can only ever ask for its own origin; each answer names the
+requesting document's random token, and the glue of any other document ignores
+it. A child web view's web messages (`window.chrome.webview`), off otherwise,
+are turned on with the script. A ceremony ends when the main frame starts a
+navigation (WKWebView: provisional; WebView2: `NavigationStarting` not
+cancelled), commits another document, loses its content process, or the view
+closes.
 
 The `REQUEST` event (`LAUFEY_WEBAUTHN_PROVIDER_REQUEST`):
 

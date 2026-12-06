@@ -7,8 +7,8 @@
 //! built by the backend), reaches the handler as a
 //! [`WebAuthnProviderEvent::Request`]; the app answers it with
 //! [`webauthn_provider_respond`]. See docs/webviews.md ("WebAuthn provider")
-//! for the event and answer documents. WebKitGTK only so far
-//! ([`WebViewCapabilities::webauthn_provider`](crate::WebViewCapabilities)).
+//! for the event and answer documents. WebKitGTK, WKWebView (macOS 11+) and
+//! WebView2 ([`WebViewCapabilities::webauthn_provider`](crate::WebViewCapabilities)).
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -97,7 +97,8 @@ unsafe extern "C" fn provider_trampoline(
   }
 }
 
-/// Whether the backend has the provider hook (API 63; WebKitGTK).
+/// Whether the backend has the provider hook (API 63; WebKitGTK, WKWebView,
+/// WebView2).
 pub fn webauthn_provider_supported() -> bool {
   api().set_webauthn_provider.is_some()
 }
