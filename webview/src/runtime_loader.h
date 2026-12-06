@@ -661,8 +661,8 @@ class LaufeyBackend {
                                         void* /*user_data*/) {}
 
   // --- WebAuthn provider (API >= 63) ---
-  // The page WebAuthn provider hook: WebKitGTK and WKWebView implement it
-  // (the runtime loader leaves the entry points NULL elsewhere).
+  // The page WebAuthn provider hook: WebKitGTK, WKWebView and WebView2
+  // implement it (the runtime loader leaves the entry points NULL elsewhere).
   virtual void SetWebAuthnProvider(laufey_webauthn_provider_fn /*handler*/,
                                    void* /*user_data*/, uint32_t /*flags*/) {}
   virtual int32_t WebAuthnProviderRespond(uint64_t /*id*/,

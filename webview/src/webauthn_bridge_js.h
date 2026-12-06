@@ -29,6 +29,9 @@
 // "laufey-webauthn-request"; the glue posts it with the origin and, for
 // create / get / capabilities, puts the answer in data-response-<id> and
 // fires "laufey-webauthn-response". Strings only cross the worlds.
+//
+// The shim is two adjacent literals: MSVC refuses a single one past 16380
+// bytes (WebView2 includes this header too).
 
 #ifndef LAUFEY_WEBAUTHN_BRIDGE_JS_H_
 #define LAUFEY_WEBAUTHN_BRIDGE_JS_H_
@@ -79,7 +82,8 @@ inline constexpr char kWebAuthnGlueJs[] = R"JS((function () {
 })();
 )JS";
 
-inline constexpr char kWebAuthnShimJs[] = R"JS((function () {
+inline constexpr char kWebAuthnShimJs[] =
+    R"JS((function () {
   'use strict';
   if (!self.isSecureContext) return;
   // Builtins, captured before any page script runs.
@@ -265,7 +269,8 @@ inline constexpr char kWebAuthnShimJs[] = R"JS((function () {
     return out;
   }
 
-  // --- The interfaces -------------------------------------------------------------
+)JS"
+    R"JS(  // --- The interfaces -------------------------------------------------------------
   const internal = new WM();
   function slot(obj) {
     if (!apply(wmHas, internal, [obj])) throw new TE('Illegal invocation');

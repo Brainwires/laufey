@@ -86,6 +86,8 @@ elseif(PLATFORM_WINDOWS)
     src/webview_windows.cc
     src/child_webview_win.cc
     src/child_webview_win.h
+    src/webauthn_bridge_win.cc
+    src/webauthn_bridge_win.h
     src/main_windows.cc
     src/wv2_scheme_stream.cc
     src/wv2_scheme_stream.h

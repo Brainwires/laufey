@@ -467,6 +467,15 @@ uint32_t PasskeyCapabilitiesWin();
 // first visible top-level window of the process. Always ends
 // with ceremony->Finish.
 void PasskeyStartWin(std::shared_ptr<PasskeyCeremony> ceremony, void* hwnd);
+// The web view WebAuthn bridge's ceremony (laufey_webauthn_session.h's
+// fallthrough): as PasskeyStartWin, for a ceremony from
+// PasskeyBeginForWebAuthnBridge, with `client_data_json` (the bridge's
+// BuildWebAuthnClientDataJson bytes, naming the calling document's origin)
+// as the bytes the OS hashes and returns, timed out after `timeout_ms`.
+// Any thread. Always ends with ceremony->Finish.
+void PasskeyStartWinForWebAuthnBridge(std::shared_ptr<PasskeyCeremony> ceremony,
+                                      const std::string& client_data_json,
+                                      uint32_t timeout_ms, void* hwnd);
 #endif
 
 }  // namespace laufey_common

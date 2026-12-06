@@ -906,7 +906,8 @@ static uint32_t Backend_PasskeyCapabilities(void* data) {
   return 0;
 }
 
-#if defined(__linux__) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
+#if defined(__linux__) || defined(_WIN32) || \
+    (defined(__APPLE__) && !TARGET_OS_IPHONE)
 static void Backend_SetWebAuthnProvider(void* data,
                                         laufey_webauthn_provider_fn handler,
                                         void* user_data, uint32_t flags) {
@@ -2160,9 +2161,10 @@ void RuntimeLoader::InitializeBackendApi() {
   // ceremonies; Linux and iOS answer not_supported.
   backend_api_.passkey_capabilities = Backend_PasskeyCapabilities;
   backend_api_.passkey_request = Backend_PasskeyRequest;
-#if defined(__linux__) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
-  // The page WebAuthn provider hook (API 63): WebKitGTK and WKWebView
-  // (LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER says where it runs).
+#if defined(__linux__) || defined(_WIN32) || \
+    (defined(__APPLE__) && !TARGET_OS_IPHONE)
+  // The page WebAuthn provider hook (API 63): WebKitGTK, WKWebView and
+  // WebView2 (LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER says where it runs).
   backend_api_.set_webauthn_provider = Backend_SetWebAuthnProvider;
   backend_api_.webauthn_provider_respond = Backend_WebAuthnProviderRespond;
 #endif

@@ -51,6 +51,7 @@
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 #include "child_webview_win.h"
+#include "webauthn_bridge_win.h"
 
 #include <shlwapi.h>
 
@@ -680,6 +681,14 @@ class WebView2Backend : public LaufeyBackend {
   uint32_t PasskeyCapabilities() override {
     return laufey_common::PasskeyCapabilitiesWin();
   }
+  // The page WebAuthn provider hook (API 63; webauthn_bridge_win.h).
+  void SetWebAuthnProvider(laufey_webauthn_provider_fn handler, void* user_data,
+                           uint32_t flags) override {
+    laufey_webauthn_win::SetProvider(handler, user_data, flags);
+  }
+  int32_t WebAuthnProviderRespond(uint64_t id, const char* json) override {
+    return laufey_webauthn_win::Respond(id, json);
+  }
   void Share(uint32_t window_id, const laufey_common::ShareRequest& request,
              laufey_share_fn callback, void* user_data) override;
   void PasskeyRequest(uint32_t window_id, uint32_t kind,
@@ -1236,6 +1245,8 @@ LRESULT CALLBACK WebView2Backend::WindowProc(HWND hwnd, UINT msg, WPARAM wParam,
       // deferred close resolved via close_window still quits the message
       // loop when the last window goes away.
       if (wid > 0) {
+        // A WebAuthn ceremony of its page ends (webauthn_bridge_win.h).
+        laufey_webauthn_win::Detach(wid, 0);
         // Its child web views close with it (each fires CLOSED), while
         // their parent still exists.
         laufey_child_webview_win::CloseAllForWindow(wid);
@@ -1351,6 +1362,19 @@ WebView2Backend::WebView2Backend() {
            SUCCEEDED(state->webview->PostWebMessageAsJson(json.c_str()));
   };
   laufey_wv2::InitSchemeStreams(std::move(stream_hooks));
+  // The WebAuthn bridge's tasks go through the same queue, never inline.
+  laufey_webauthn_win::Init([this](std::function<void()> task) {
+    auto* boxed = new std::function<void()>(std::move(task));
+    if (!PostUiTask(
+            [](void* p) {
+              std::unique_ptr<std::function<void()>> fn(
+                  static_cast<std::function<void()>*>(p));
+              (*fn)();
+            },
+            boxed)) {
+      delete boxed;
+    }
+  });
 
   // backend-common's I/O thread (drag-out, message dialogs, clipboard
   // change events; its own STA thread, see laufey_io.h). File dialogs run on
@@ -1835,6 +1859,12 @@ void WebView2Backend::OnEnvironmentReady(uint32_t window_id, HWND hwnd,
             state->webview->AddScriptToExecuteOnDocumentCreated(
                 wDropScript.c_str(), nullptr);
 
+            // WebAuthn through the app's provider (API 63;
+            // webauthn_bridge_win.h): its own message and navigation
+            // handlers, its script once a provider is registered.
+            laufey_webauthn_win::Attach(state->webview.Get(), hwnd, window_id,
+                                        0, false);
+
             uint32_t wid = window_id;
             state->webview->add_WebMessageReceived(
                 Callback<ICoreWebView2WebMessageReceivedEventHandler>(
@@ -1876,7 +1906,10 @@ void WebView2Backend::OnEnvironmentReady(uint32_t window_id, HWND hwnd,
                         LPWSTR messageRaw = nullptr;
                         args->TryGetWebMessageAsString(&messageRaw);
                         CoTaskString message(messageRaw, CoTaskMemFree);
-                        if (messageRaw) {
+                        // The WebAuthn bridge's messages are its own
+                        // handler's (webauthn_bridge_win.h).
+                        if (messageRaw &&
+                            !laufey_webauthn_win::IsBridgeMessage(messageRaw)) {
                           LPWSTR sourceRaw = nullptr;
                           args->get_Source(&sourceRaw);
                           CoTaskString source(sourceRaw, CoTaskMemFree);
@@ -2739,6 +2772,7 @@ void WebView2Backend::CloseWindow(uint32_t window_id) {
     auto* state = GetWindow(window_id);
     if (state) {
       waiters = TakeWaiters(state);
+      laufey_webauthn_win::Detach(window_id, 0);
       if (state->controller) {
         state->controller->Close();
         state->controller.Reset();
