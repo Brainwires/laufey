@@ -56,6 +56,7 @@
 #include <vector>
 
 #include "laufey_backend_common.h"
+#include "laufey_committed_origin.h"
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
@@ -123,6 +124,11 @@ struct ChildView {
   // webview_permission_respond, by request id (strong references; refused
   // when the main frame navigates or the view closes).
   std::map<uint32_t, WebKitPermissionRequest*> permissions;
+  // The origin of the document the main frame committed, and whether a
+  // navigation is pending (laufey_committed_origin.h): a permission request
+  // names no origin, and the view's URI already names a pending navigation's
+  // target while the old document still runs.
+  laufey_common::CommittedOriginGate committed;
   // The last keydown the view's handler saw (WebKit re-sends an unhandled
   // one), whether it was reported as unhandled, and the key held down (a
   // press of it again is a repeat).
@@ -1004,22 +1010,18 @@ void OnPermissionDialogDestroy(GtkWidget* dialog, gpointer data) {
   }
 }
 
-std::string OriginOf(const std::string& url) {
-  WebKitSecurityOrigin* origin =
-      webkit_security_origin_new_for_uri(url.c_str());
-  if (!origin)
-    return url;
-  gchar* text = webkit_security_origin_to_string(origin);
-  std::string result = text ? text : url;
-  g_free(text);
-  webkit_security_origin_unref(origin);
-  return result;
+// The origin a permission request is reported under: the committed
+// document's, "" (refused) while a navigation is pending or before anything
+// committed. Never the view's URI.
+std::string RequestOrigin(ChildView* v) {
+  return v->committed.AttributableOrigin();
 }
 
 // --- Permission requests the app answers (API 59)
 //
 // WebKitGTK says neither which frame asked nor (but for storage access) which
-// origin: the request is reported as the top-level page's, without "frame".
+// origin: the request is reported as the committed top-level page's, without
+// "frame", and refused while a navigation is pending (RequestOrigin).
 
 // The kWebViewPermission* names of `request`, empty for a kind that is
 // refused without asking (as PermissionName refuses it). `origin` is set
@@ -1083,7 +1085,11 @@ gboolean OnAppPermissionRequest(ChildView* v,
     return TRUE;
   }
   if (origin.empty())
-    origin = laufey_common::WebViewOriginOf(CurrentUrl(v));
+    origin = RequestOrigin(v);
+  if (origin.empty()) {
+    webkit_permission_request_deny(request);
+    return TRUE;
+  }
   laufey_common::WebViewPermissionFields f;
   f.id = laufey_common::NextWebViewPermissionId();
   f.origin = origin;
@@ -1117,8 +1123,10 @@ gboolean OnPermissionRequest(WebKitWebView* web_view,
   if (v && v->options.permissions == laufey_common::WebViewPermissions::kApp)
     return OnAppPermissionRequest(v, request);
   const char* what = PermissionName(request);
+  std::string origin = v ? RequestOrigin(v) : std::string();
   if (!v || !what ||
-      v->options.permissions != laufey_common::WebViewPermissions::kAsk) {
+      v->options.permissions != laufey_common::WebViewPermissions::kAsk ||
+      origin.empty()) {
     webkit_permission_request_deny(request);
     return TRUE;
   }
@@ -1126,7 +1134,6 @@ gboolean OnPermissionRequest(WebKitWebView* web_view,
   GtkWindow* parent = toplevel && gtk_widget_is_toplevel(toplevel)
                           ? GTK_WINDOW(toplevel)
                           : nullptr;
-  std::string origin = OriginOf(CurrentUrl(v));
   GtkWidget* dialog = gtk_message_dialog_new(
       parent, GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION,
       GTK_BUTTONS_NONE, "%s wants to use %s", origin.c_str(), what);
@@ -1219,6 +1226,7 @@ void OnLoadChanged(WebKitWebView* web_view, WebKitLoadEvent event,
     case WEBKIT_LOAD_STARTED: {
       v->load_ended = false;
       uint32_t id = v->id;
+      v->committed.LoadStarted();
       // A new main-frame navigation: the old page's requests go away.
       CancelAppPermissions(id);
       v = Find(id);
@@ -1230,12 +1238,17 @@ void OnLoadChanged(WebKitWebView* web_view, WebKitLoadEvent event,
     case WEBKIT_LOAD_REDIRECTED:
       break;
     case WEBKIT_LOAD_COMMITTED:
+      // At commit the URI is the committed document's.
+      v->committed.Committed(laufey_common::WebViewOriginOf(CurrentUrl(v)));
       SetLoad(v, "interactive", CurrentUrl(v));
       // The back-forward list has the entry once the load commits: report
       // the history edges again.
       ScheduleUrlEvent(v->id);
       break;
     case WEBKIT_LOAD_FINISHED:
+      // Also after a failed load: the shown document is still the
+      // committed one.
+      v->committed.LoadSettled();
       if (v->load_ended) {
         // Failed (already reported), or stopped / replaced: no "complete".
         v->load_ended = false;

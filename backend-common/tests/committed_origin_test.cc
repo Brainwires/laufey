@@ -84,6 +84,33 @@ int main() {
   EXPECT(gate.Decide("app://main", "x", &origin) == Decision::kDrop);
   EXPECT(gate.LoadSettled().size() == CommittedOriginGate::kMaxHeld);
 
+  // A permission request names no origin (WebKitGTK): it is the committed
+  // document's, and none while a navigation is pending, so a page can't
+  // start a navigation to a trusted origin (a 204) and ask for the camera
+  // meanwhile under that origin.
+  {
+    CommittedOriginGate media;
+    EXPECT(media.AttributableOrigin().empty());
+    media.LoadStarted();
+    EXPECT(media.AttributableOrigin().empty());
+    media.Committed("https://evil.test");
+    EXPECT(media.AttributableOrigin() == "https://evil.test");
+    media.LoadSettled();
+    EXPECT(media.AttributableOrigin() == "https://evil.test");
+    media.LoadStarted();  // to https://victim.test, which never commits
+    EXPECT(media.AttributableOrigin().empty());
+    media.LoadSettled();
+    EXPECT(media.AttributableOrigin() == "https://evil.test");
+    media.LoadStarted();
+    media.Committed("https://victim.test");
+    EXPECT(media.AttributableOrigin() == "https://victim.test");
+    // An opaque document's origin is reported as it is ("null"), which no
+    // grant accepts (MediaCaptureGrantStands).
+    media.LoadStarted();
+    media.Committed("null");
+    EXPECT(media.AttributableOrigin() == "null");
+  }
+
   std::printf("laufey_committed_origin_test: ok\n");
   return 0;
 }

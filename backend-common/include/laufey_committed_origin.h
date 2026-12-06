@@ -22,6 +22,10 @@
 //   origin, and a message from a document that isn't the committed one is
 //   dropped.
 //
+// AttributableOrigin gives the same answer for an engine request that names
+// no origin at all (a permission request): the committed origin, or none
+// while a navigation is pending.
+//
 // Single-threaded (the engine's UI thread); header-only and engine-free, so
 // tests/committed_origin_test.cc covers it.
 
@@ -88,6 +92,15 @@ class CommittedOriginGate {
     if (origin)
       *origin = committed_;
     return Decision::kAccept;
+  }
+
+  // The origin of a request the engine attributes to the top frame without
+  // naming its origin (WebKitGTK's permission requests): the committed
+  // origin, or "" while a navigation is pending or before anything
+  // committed. A request then is refused, never attributed to the web view's
+  // URI (a pending navigation's target while the old document still runs).
+  std::string AttributableOrigin() const {
+    return has_committed_ && !pending_ ? committed_ : std::string();
   }
 
   bool pending() const {

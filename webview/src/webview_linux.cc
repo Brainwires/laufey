@@ -836,13 +836,22 @@ static bool SaveSchemeResponseIfDownload(uint32_t wid,
                                          const char* uri);
 #endif
 
+// The origin of the document the window's top frame committed, or "" while
+// a navigation is pending (CommittedOriginGate::AttributableOrigin; defined
+// after the backend). GTK thread.
+static std::string TopFrameAttributableOrigin(uint32_t window_id);
+
 // getUserMedia (API 53, laufey_media_capture.h). WebKitGTK names neither
-// the asking frame nor its origin, so the top-level document's origin is the
-// one checked; a sub-frame only gets this far when that document delegates
+// the asking frame nor its origin (WebKitUserMediaPermissionRequest keeps
+// none, through 2.52), so the top-level document's origin is the one
+// checked; a sub-frame only gets this far when that document delegates
 // the device to it (Permissions Policy, allow="microphone"), as WebKit
-// enforces before asking. Screen capture is refused. Every other permission
-// keeps WebKit's default (refused). The request is answered exactly once, on
-// the GTK thread.
+// enforces before asking. That origin is the one the top frame committed,
+// never the web view's URI (which already names a pending navigation's
+// target while the old document still runs and can still ask): a request
+// made while a navigation is pending is refused. Screen capture is refused.
+// Every other permission keeps WebKit's default (refused). The request is
+// answered exactly once, on the GTK thread.
 static gboolean on_permission_request(WebKitWebView* webview,
                                       WebKitPermissionRequest* request,
                                       gpointer user_data) {
@@ -858,31 +867,36 @@ static gboolean on_permission_request(WebKitWebView* webview,
   if (webkit_user_media_permission_is_for_display_device(media))
     kinds |= laufey_common::kMediaCaptureOther;
 #endif
-  const char* uri = webkit_web_view_get_uri(webview);
-  std::string origin = uri ? laufey_common::OriginOfUrl(uri)
-                           : std::string(laufey_common::kOpaqueOrigin);
   uint32_t wid = static_cast<uint32_t>(GPOINTER_TO_UINT(user_data));
+  std::string origin = TopFrameAttributableOrigin(wid);
+  if (origin.empty()) {
+    webkit_permission_request_deny(request);
+    return TRUE;
+  }
   g_object_ref(request);
   g_object_ref(webview);
   laufey_common::MediaCaptureRequests::Instance().Request(
-      wid, origin, origin, kinds, [request, webview, origin](bool allow) {
+      wid, origin, origin, kinds, [request, webview, wid, origin](bool allow) {
         struct Answer {
           WebKitPermissionRequest* request;
           WebKitWebView* webview;
+          uint32_t wid;
           std::string origin;
           bool allow;
         };
         // Runs at once on the GTK thread, else is queued to it. A grant
-        // stands only while the web view's top-level document is still of
-        // the origin the request was made for.
+        // stands only while the window's committed top-level document is
+        // still of the origin the request was made for, with no navigation
+        // pending.
         g_main_context_invoke_full(
             nullptr, G_PRIORITY_DEFAULT,
             [](gpointer data) -> gboolean {
               auto* answer = static_cast<Answer*>(data);
               std::string current = laufey_common::kOpaqueOrigin;
               if (answer->allow) {
-                if (const char* now = webkit_web_view_get_uri(answer->webview))
-                  current = laufey_common::OriginOfUrl(now);
+                std::string now = TopFrameAttributableOrigin(answer->wid);
+                if (!now.empty())
+                  current = now;
               }
               if (laufey_common::MediaCaptureGrantStands(
                       answer->allow, answer->origin, current))
@@ -891,7 +905,7 @@ static gboolean on_permission_request(WebKitWebView* webview,
                 webkit_permission_request_deny(answer->request);
               return G_SOURCE_REMOVE;
             },
-            new Answer{request, webview, origin, allow},
+            new Answer{request, webview, wid, origin, allow},
             [](gpointer data) {
               auto* answer = static_cast<Answer*>(data);
               g_object_unref(answer->request);
@@ -1634,6 +1648,9 @@ class WebKitGTKBackend : public LaufeyBackend {
                       const std::vector<uint32_t>& bottom_to_top) override;
 
   void HandleJsMessage(uint32_t window_id, const char* json);
+  // The window's committed top-level origin, "" while a navigation is
+  // pending or for an unknown window (TopFrameAttributableOrigin).
+  std::string AttributableOrigin(uint32_t window_id);
   // The window's top frame started / committed / ended a load: the bridge's
   // committed origin (CommittedOriginGate). `uri` is the web view's URI.
   void OnMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
@@ -1662,6 +1679,11 @@ static void NoteMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
                               const char* uri) {
   if (g_gtk_backend)
     g_gtk_backend->OnMainFrameLoad(window_id, event, uri);
+}
+
+static std::string TopFrameAttributableOrigin(uint32_t window_id) {
+  return g_gtk_backend ? g_gtk_backend->AttributableOrigin(window_id)
+                       : std::string();
 }
 
 // GtkWidget → window_id mapping for script message routing
@@ -3894,6 +3916,12 @@ void WebKitGTKBackend::HandleJsMessage(uint32_t window_id,
 
   RuntimeLoader::GetInstance()->OnJsCall(window_id, call_id, method, args,
                                          origin);
+}
+
+std::string WebKitGTKBackend::AttributableOrigin(uint32_t window_id) {
+  std::lock_guard<std::mutex> lock(windows_mutex_);
+  auto* state = GetWindow(window_id);
+  return state ? state->committed.AttributableOrigin() : std::string();
 }
 
 void WebKitGTKBackend::OnMainFrameLoad(uint32_t window_id,
