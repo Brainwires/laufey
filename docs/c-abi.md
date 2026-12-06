@@ -169,8 +169,12 @@ The pointers group into:
 - **Passkeys** (API ≥ 37) — `passkey_capabilities`, `passkey_request`: WebAuthn
   ceremonies through the OS platform authenticator, one at a time, with the
   result (a JSON envelope) delivered exactly once on any thread. macOS and
-  Windows; not supported on Linux; `NULL` on Winit (see
-  [passkeys.md](passkeys.md)).
+  Windows (the platform authenticator and security keys); Linux, which has no
+  platform authenticator API: USB security keys through libwebauthn
+  (`liblaufey_webauthn.so` beside the backend; `passkey_capabilities` says
+  whether it loaded), and an app that is its own platform authenticator for its
+  pages answers through the WebAuthn provider above; `NULL` on Winit (see
+  [passkeys.md](passkeys.md#linux)).
 - **Global shortcuts** (API ≥ 40) — `system_capabilities`,
   `set_shortcut_handler`, `register_shortcut` (any thread, never blocks, the
   result delivered exactly once: OK with the canonical accelerator, or INVALID /
