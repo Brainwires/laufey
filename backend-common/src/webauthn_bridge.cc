@@ -5,9 +5,10 @@
 
 #include "laufey_webauthn_bridge.h"
 
-#include <charconv>
 #include <cmath>
 #include <initializer_list>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -149,6 +150,28 @@ void AppendStrings(std::string* out, const std::vector<std::string>& list) {
   out->push_back(']');
 }
 
+// A finite double as JSON: the shortest of 15, 16 and 17 significant digits
+// that reads back as the same value, with the C locale's decimal point
+// whatever the process's locale (a GTK process calls setlocale()).
+// std::to_chars would do it, but for doubles it needs macOS 13.3, past the
+// webview backend's deployment target.
+std::string NumberText(double d) {
+  std::string text;
+  for (int precision : {15, 16, 17}) {
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    os.precision(precision);
+    os << d;
+    text = os.str();
+    std::istringstream is(text);
+    is.imbue(std::locale::classic());
+    double back = 0;
+    if ((is >> back) && back == d)
+      break;
+  }
+  return text;
+}
+
 // A parsed value written back (numbers locale-independent).
 void AppendValue(std::string* out, const JsonValue& v) {
   switch (v.type) {
@@ -167,9 +190,7 @@ void AppendValue(std::string* out, const JsonValue& v) {
         out->append("null");
         return;
       }
-      char buf[64];
-      auto r = std::to_chars(buf, buf + sizeof(buf), v.number);
-      out->append(buf, r.ec == std::errc() ? r.ptr : buf);
+      out->append(NumberText(v.number));
       return;
     }
     case JsonValue::Type::kString:

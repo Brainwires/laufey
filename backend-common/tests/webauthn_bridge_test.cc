@@ -403,6 +403,12 @@ void TestPageRequests() {
       R"({"op":"get","id":1,"mediation":"telepathy","publicKey":{}})", &r,
       &why));
   EXPECT(r.mediation.empty());
+  // Numbers pass through as the shortest text that reads back the same.
+  EXPECT(ParseWebAuthnPageRequest(
+      R"({"op":"get","id":2,"publicKey":{"challenge":"AA","extensions":{"a":0.1,"b":-2.5e-7,"c":1e21,"d":0.30000000000000004}}})",
+      &r, &why));
+  EXPECT(r.extensions_json ==
+         R"({"a":0.1,"b":-2.5e-07,"c":1e+21,"d":0.30000000000000004})");
   EXPECT(ParseWebAuthnPageRequest(R"({"op":"cancel","id":4})", &r, &why));
   EXPECT(r.op == "cancel" && r.id == 4);
   EXPECT(!ParseWebAuthnPageRequest(R"({"op":"steal","id":1})", &r, &why));
