@@ -1210,6 +1210,18 @@ pub struct LaufeyBackendApi {
       *mut c_void,
     ) -> i32,
   >,
+  // --- Clearing a partition's browsing data (API >= 65); NULL on Winit,
+  // which has no web views.
+  pub webview_clear_data: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      u32,
+      i64,
+      WebViewClearDataFn,
+      *mut c_void,
+    ) -> i32,
+  >,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -1232,6 +1244,9 @@ pub type WebViewEvalFn =
 pub type WebViewCaptureFn = Option<
   unsafe extern "C" fn(*mut c_void, i32, *const u8, usize, *const c_char),
 >;
+/// `laufey_webview_clear_data_fn` (API 65).
+pub type WebViewClearDataFn =
+  Option<unsafe extern "C" fn(*mut c_void, i32, u32, *const c_char)>;
 
 /// `laufey_rect_t` (API 50).
 #[repr(C)]
@@ -2241,6 +2256,7 @@ pub fn create_api_base() -> LaufeyBackendApi {
     key_list: None,
     default_browser_status: None,
     set_default_browser: None,
+    webview_clear_data: None,
   }
 }
 

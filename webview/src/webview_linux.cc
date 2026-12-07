@@ -1644,6 +1644,9 @@ class WebKitGTKBackend : public LaufeyBackend {
                                  const std::string& path) override;
   int32_t WebViewPermissionRespond(uint32_t webview_id, uint32_t request_id,
                                    bool allow) override;
+  void WebViewClearData(const laufey_common::WebViewClearRequest& request,
+                        laufey_webview_clear_data_fn done,
+                        void* user_data) override;
   bool WebViewRestack(uint32_t window_id,
                       const std::vector<uint32_t>& bottom_to_top) override;
 
@@ -2668,6 +2671,16 @@ int32_t WebKitGTKBackend::WebViewPermissionRespond(uint32_t webview_id,
                                                            request_id, allow);
   });
   return status;
+}
+
+void WebKitGTKBackend::WebViewClearData(
+    const laufey_common::WebViewClearRequest& request,
+    laufey_webview_clear_data_fn done, void* user_data) {
+  // Starts it on the GTK thread; `done` fires once, from there.
+  bool ran = gtk_invoke_sync(
+      [&] { laufey_child_webview_linux::ClearData(request, done, user_data); });
+  if (!ran)
+    done(user_data, LAUFEY_WEBVIEW_FAILED, 0, "the event loop has ended");
 }
 
 void WebKitGTKBackend::Navigate(uint32_t window_id, const std::string& url) {

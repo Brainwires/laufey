@@ -91,6 +91,7 @@
 #include "laufey_navigation_guard.h"
 #include "laufey_notifications.h"
 #include "laufey_passkey.h"
+#include "laufey_webview_clear.h"
 #include <win32_menu.h>
 
 using Microsoft::WRL::Callback;
@@ -939,6 +940,178 @@ std::string ProfileNameFor(const std::string& partition) {
   char hex[17];
   snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
   return std::string("wvh~") + hex;
+}
+
+// --- Clearing a partition's browsing data (API 65) ---------------------------
+
+// The COREWEBVIEW2_BROWSING_DATA_KINDS of LAUFEY_WEBVIEW_CLEAR_* `kinds`.
+int BrowsingDataKinds(uint32_t kinds) {
+  int out = 0;
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_COOKIES)
+    out |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES;
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_CACHE)
+    out |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE;
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_STORAGE) {
+    out |= COREWEBVIEW2_BROWSING_DATA_KINDS_FILE_SYSTEMS |
+           COREWEBVIEW2_BROWSING_DATA_KINDS_INDEXED_DB |
+           COREWEBVIEW2_BROWSING_DATA_KINDS_LOCAL_STORAGE |
+           COREWEBVIEW2_BROWSING_DATA_KINDS_WEB_SQL;
+  }
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS) {
+    out |= COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE |
+           COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS;
+  }
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_HISTORY) {
+    out |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY |
+           COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY;
+  }
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_PASSWORDS) {
+    out |= COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE |
+           COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL;
+  }
+  return out;
+}
+
+std::string HrMessage(const char* what, HRESULT hr) {
+  char message[160];
+  snprintf(message, sizeof(message), "%s (hr=0x%08lx)", what,
+           static_cast<unsigned long>(hr));
+  return message;
+}
+
+ComPtr<ICoreWebView2Profile2> ProfileOf(ICoreWebView2* webview) {
+  ComPtr<ICoreWebView2_13> w13;
+  ComPtr<ICoreWebView2Profile> profile;
+  ComPtr<ICoreWebView2Profile2> profile2;
+  if (webview && SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&w13))) &&
+      w13 && SUCCEEDED(w13->get_Profile(&profile)) && profile &&
+      SUCCEEDED(profile.As(&profile2)))
+    return profile2;
+  return nullptr;
+}
+
+// The profile of a live view of `partition`, or null.
+ComPtr<ICoreWebView2Profile2> LiveProfile(const std::string& partition) {
+  for (const auto& kv : Views()) {
+    ChildView* v = kv.second.get();
+    if (v->options.partition != partition || !v->webview)
+      continue;
+    if (ComPtr<ICoreWebView2Profile2> p = ProfileOf(v->webview.Get()))
+      return p;
+  }
+  return nullptr;
+}
+
+using ClearJoin = std::shared_ptr<laufey_common::WebViewClearJoin>;
+
+constexpr int kWorkers = COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS;
+
+// One ClearBrowsingData(InTimeRange) call; `done` gets its result (also a
+// call that failed to start).
+void RunProfileClear(ICoreWebView2Profile2* profile, int kinds,
+                     int64_t since_ms, std::function<void(HRESULT)> done) {
+  auto handler = Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
+      [done](HRESULT result) -> HRESULT {
+        done(result);
+        return S_OK;
+      });
+  auto data_kinds = static_cast<COREWEBVIEW2_BROWSING_DATA_KINDS>(kinds);
+  HRESULT hr;
+  if (since_ms > 0) {
+    // Seconds since the UNIX epoch; the end a day ahead covers a clock
+    // that moves while it runs.
+    double now = std::chrono::duration<double>(
+                     std::chrono::system_clock::now().time_since_epoch())
+                     .count();
+    hr = profile->ClearBrowsingDataInTimeRange(
+        data_kinds, static_cast<double>(since_ms) / 1000.0, now + 86400,
+        handler.Get());
+  } else {
+    hr = profile->ClearBrowsingData(data_kinds, handler.Get());
+  }
+  if (FAILED(hr))
+    done(hr);
+}
+
+// Clears `kinds` (BrowsingDataKinds) in `profile`, then runs `after`. A
+// runtime from before the SERVICE_WORKERS kind refuses it (E_INVALIDARG):
+// cleared again without it, service workers then unsupported.
+void ClearProfile(ComPtr<ICoreWebView2Profile2> profile, int kinds,
+                  int64_t since_ms, ClearJoin join,
+                  std::function<void()> after) {
+  join->Begin();
+  auto finish = [join, after](HRESULT hr) {
+    if (after)
+      after();
+    join->End(FAILED(hr) ? HrMessage("WebView2 could not clear the data", hr)
+                         : std::string());
+  };
+  RunProfileClear(
+      profile.Get(), kinds, since_ms,
+      [profile, kinds, since_ms, join, finish](HRESULT hr) {
+        if (hr == E_INVALIDARG && (kinds & kWorkers)) {
+          join->Unsupported(LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS,
+                            "this WebView2 runtime can't clear service worker "
+                            "registrations (its Cache Storage was cleared)");
+          RunProfileClear(profile.Get(), kinds & ~kWorkers, since_ms, finish);
+          return;
+        }
+        finish(hr);
+      });
+}
+
+// No live view of the persistent `partition`: its profile is opened by a
+// controller of its own, without a window (HWND_MESSAGE), closed again once
+// the data is cleared.
+void ClearWithOwnController(ICoreWebView2Environment* env,
+                            const std::string& partition, int kinds,
+                            int64_t since_ms, ClearJoin join) {
+  ComPtr<ICoreWebView2Environment10> env10;
+  ComPtr<ICoreWebView2ControllerOptions> options;
+  std::wstring profile = Wide(ProfileNameFor(partition));
+  HRESULT hr = E_NOINTERFACE;
+  if (env && SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env10))) && env10)
+    hr = env10->CreateCoreWebView2ControllerOptions(&options);
+  if (SUCCEEDED(hr) && !options)
+    hr = E_FAIL;
+  if (SUCCEEDED(hr))
+    hr = options->put_ProfileName(profile.c_str());
+  if (SUCCEEDED(hr))
+    hr = options->put_IsInPrivateModeEnabled(FALSE);
+  join->Begin();  // the controller's creation
+  if (SUCCEEDED(hr)) {
+    hr = env10->CreateCoreWebView2ControllerWithOptions(
+        HWND_MESSAGE, options.Get(),
+        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [kinds, since_ms, join](
+                HRESULT result, ICoreWebView2Controller* created) -> HRESULT {
+              ComPtr<ICoreWebView2Controller> controller(created);
+              if (FAILED(result) || !controller) {
+                join->End(HrMessage(
+                    "the partition's WebView2 profile could not be opened",
+                    FAILED(result) ? result : E_FAIL));
+                return S_OK;
+              }
+              ComPtr<ICoreWebView2> webview;
+              controller->get_CoreWebView2(&webview);
+              ComPtr<ICoreWebView2Profile2> p = ProfileOf(webview.Get());
+              if (!p) {
+                controller->Close();
+                join->End(
+                    "this WebView2 runtime can't clear browsing data "
+                    "(ICoreWebView2Profile2)");
+                return S_OK;
+              }
+              ClearProfile(p, kinds, since_ms, join,
+                           [controller] { controller->Close(); });
+              join->End();
+              return S_OK;
+            })
+            .Get());
+  }
+  if (FAILED(hr))
+    join->End(
+        HrMessage("the partition's WebView2 profile could not be opened", hr));
 }
 
 // --- Creation ----------------------------------------------------------------
@@ -2145,12 +2318,36 @@ uint32_t Capabilities() {
          // "allowPopups": "window": NewWindowRequested answered with a
          // popup view's CoreWebView2 (put_NewWindow).
          LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS |
+         // ICoreWebView2Profile2::ClearBrowsingData (API 65).
+         LAUFEY_WEBVIEW_CAP_CLEAR_DATA |
          (LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 << LAUFEY_WEBVIEW_ENGINE_SHIFT);
 }
 
 bool SupportsEnvironment(ICoreWebView2Environment* env) {
   ComPtr<ICoreWebView2Environment10> env10;
   return env && SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env10))) && env10;
+}
+
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               ICoreWebView2Environment* env, laufey_webview_clear_data_fn done,
+               void* user_data) {
+  ClearJoin join =
+      laufey_common::WebViewClearJoin::Create(request.kinds, done, user_data);
+  int kinds = BrowsingDataKinds(request.kinds);
+  if (ComPtr<ICoreWebView2Profile2> live = LiveProfile(request.partition)) {
+    ClearProfile(live, kinds, request.since_ms, join, nullptr);
+  } else if (laufey_common::IsEphemeralPartition(request.partition)) {
+    // An InPrivate profile's data goes with its last view: nothing held.
+  } else if (env) {
+    ClearWithOwnController(env, request.partition, kinds, request.since_ms,
+                           join);
+  } else {
+    join->Begin();
+    join->End(
+        "no window's web view is ready yet (the partition's profile is "
+        "opened from a window's WebView2 environment)");
+  }
+  join->Seal();
 }
 
 void NoteEnvironment(ICoreWebView2Environment* env) {

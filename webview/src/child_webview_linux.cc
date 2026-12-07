@@ -52,6 +52,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,7 @@
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
+#include "laufey_webview_clear.h"
 #include "webauthn_bridge_linux.h"
 
 using laufey_common::WebViewOptions;
@@ -397,6 +399,65 @@ WebKitWebContext* ContextFor(const std::string& partition) {
                    nullptr);
   Contexts()[partition] = context;
   return context;
+}
+
+// --- Clearing a partition's browsing data (API 65)
+// ------------------------------------------------------------------------
+
+// Whether persistent partition `partition` has a directory under the app's
+// data directory (PersistentManager's), without creating one.
+bool PersistentDirExists(const std::string& partition) {
+  if (!HasPersistentRoot())
+    return false;
+  std::string dir = laufey_common::JoinPath(
+      laufey_common::JoinPath(laufey_common::AppDataDir(), "WebViews"),
+      laufey_common::PartitionDirName(partition));
+  return g_file_test(dir.c_str(), G_FILE_TEST_IS_DIR);
+}
+
+// The WebKitWebsiteDataTypes of `kinds`; the kinds this WebKitGTK can't
+// clear go into `*unsupported`.
+int ClearDataTypes(uint32_t kinds, uint32_t* unsupported) {
+  int types = 0;
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_COOKIES)
+    types |= WEBKIT_WEBSITE_DATA_COOKIES;
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_CACHE)
+    types |= WEBKIT_WEBSITE_DATA_MEMORY_CACHE | WEBKIT_WEBSITE_DATA_DISK_CACHE;
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_STORAGE) {
+    types |= WEBKIT_WEBSITE_DATA_SESSION_STORAGE |
+             WEBKIT_WEBSITE_DATA_LOCAL_STORAGE |
+             WEBKIT_WEBSITE_DATA_INDEXEDDB_DATABASES;
+#if WEBKIT_CHECK_VERSION(2, 24, 0)
+    types |= WEBKIT_WEBSITE_DATA_DEVICE_ID_HASH_SALT;
+#endif
+  }
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS) {
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+    // The Cache API's storage is the "DOM cache".
+    types |= WEBKIT_WEBSITE_DATA_SERVICE_WORKER_REGISTRATIONS |
+             WEBKIT_WEBSITE_DATA_DOM_CACHE;
+#else
+    *unsupported |= LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS;
+#endif
+  }
+  return types;
+}
+
+void OnDataCleared(GObject* source, GAsyncResult* result, gpointer data) {
+  std::unique_ptr<std::shared_ptr<laufey_common::WebViewClearJoin>> join(
+      static_cast<std::shared_ptr<laufey_common::WebViewClearJoin>*>(data));
+  GError* error = nullptr;
+  std::string message;
+  if (!webkit_website_data_manager_clear_finish(
+          WEBKIT_WEBSITE_DATA_MANAGER(source), result, &error)) {
+    message = error && error->message
+                  ? std::string("WebKitGTK could not clear the data: ") +
+                        error->message
+                  : std::string("WebKitGTK could not clear the data");
+  }
+  if (error)
+    g_error_free(error);
+  (*join)->End(message);
 }
 
 // --- Placement
@@ -1827,7 +1888,49 @@ uint32_t Capabilities() {
   // security keys through liblaufey_webauthn.so. No PLATFORM bit: what the
   // provider is, it tells the page itself.
   caps |= laufey_webauthn_gtk::Capabilities();
+  // webkit_website_data_manager_clear on the partition's context (API 65).
+  caps |= LAUFEY_WEBVIEW_CAP_CLEAR_DATA;
   return caps;
+}
+
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               laufey_webview_clear_data_fn done, void* user_data) {
+  auto join =
+      laufey_common::WebViewClearJoin::Create(request.kinds, done, user_data);
+  join->Unsupported(LAUFEY_WEBVIEW_CLEAR_HISTORY,
+                    "WebKitGTK keeps visited links outside the website data "
+                    "manager, with no API to clear them");
+  uint32_t unsupported = 0;
+  // WebKitGTK saves no passwords or form autofill: nothing to clear.
+  int types = ClearDataTypes(
+      join->Remaining() & ~LAUFEY_WEBVIEW_CLEAR_PASSWORDS, &unsupported);
+  join->Unsupported(unsupported,
+                    "this WebKitGTK (before 2.34) can't clear service workers "
+                    "and Cache Storage");
+  if (!types) {
+    join->Seal();
+    return;
+  }
+  // No context made since launch: an in-memory partition holds nothing; a
+  // persistent one is opened only when it is on disk.
+  WebKitWebContext* context = nullptr;
+  auto it = Contexts().find(request.partition);
+  if (it != Contexts().end())
+    context = it->second;
+  else if (!laufey_common::IsEphemeralPartition(request.partition) &&
+           PersistentDirExists(request.partition))
+    context = ContextFor(request.partition);
+  if (context) {
+    GTimeSpan span = laufey_common::WebViewClearTimespanUs(
+        request.since_ms, g_get_real_time() / 1000);
+    join->Begin();
+    webkit_website_data_manager_clear(
+        webkit_web_context_get_website_data_manager(context),
+        static_cast<WebKitWebsiteDataTypes>(types), span, nullptr,
+        OnDataCleared,
+        new std::shared_ptr<laufey_common::WebViewClearJoin>(join));
+  }
+  join->Seal();
 }
 
 namespace {

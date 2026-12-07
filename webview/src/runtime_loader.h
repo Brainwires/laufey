@@ -18,6 +18,7 @@
 #include "laufey_bridge_origin.h"
 #include "laufey_js_calls.h"
 #include "laufey_sync_call.h"
+#include "laufey_webview_clear.h"
 #include "scheme_exchange.h"
 #include "webview_value.h"
 
@@ -974,6 +975,16 @@ class LaufeyBackend {
                                            uint32_t /*request_id*/,
                                            bool /*allow*/) {
     return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  // API 65 (laufey.h webview_clear_data): the trampoline checked the
+  // arguments (ParseWebViewClearData) and the
+  // LAUFEY_WEBVIEW_CAP_CLEAR_DATA bit. The backend calls `done` exactly
+  // once (a WebViewClearJoin), on any thread.
+  virtual void WebViewClearData(
+      const laufey_common::WebViewClearRequest& /*request*/,
+      laufey_webview_clear_data_fn done, void* user_data) {
+    done(user_data, LAUFEY_WEBVIEW_UNSUPPORTED, LAUFEY_WEBVIEW_CLEAR_ALL,
+         "this backend can't clear web view data");
   }
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.

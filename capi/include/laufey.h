@@ -1458,6 +1458,9 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // (WebKitGTK, WKWebView on macOS 11+, WebView2; NULL entry points and no bit
 // on CEF and Winit).
 #define LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER (1u << 23)
+// webview_clear_data works (API >= 65): a partition's browsing data can be
+// cleared, live views or not (bits 24..27 are the engine, below).
+#define LAUFEY_WEBVIEW_CAP_CLEAR_DATA (1u << 29)
 // Bits 24..27: the engine (LAUFEY_WEBVIEW_ENGINE_*), 0 when unsupported.
 #define LAUFEY_WEBVIEW_ENGINE_SHIFT 24
 #define LAUFEY_WEBVIEW_ENGINE_MASK (0xfu << 24)
@@ -1664,6 +1667,39 @@ typedef void (*laufey_webview_eval_fn)(void* user_data, int32_t status,
 typedef void (*laufey_webview_capture_fn)(void* user_data, int32_t status,
                                           const uint8_t* data, size_t len,
                                           const char* error);
+
+// --- Clearing a partition's browsing data (API >= 65) ----------------------
+//
+// Kinds for webview_clear_data (bitmask). See docs/webviews.md ("Clearing
+// browsing data") for what each is on each engine.
+#define LAUFEY_WEBVIEW_CLEAR_COOKIES (1u << 0)
+// The HTTP cache (disk and memory) and the engine's other caches of fetched
+// resources.
+#define LAUFEY_WEBVIEW_CLEAR_CACHE (1u << 1)
+// localStorage, sessionStorage, IndexedDB, Web SQL, the file system / OPFS
+// and the engine's other site storage.
+#define LAUFEY_WEBVIEW_CLEAR_STORAGE (1u << 2)
+// Service worker registrations and Cache Storage (the Cache API).
+#define LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS (1u << 3)
+// The browsing history the engine keeps (visited links, history lists).
+// A live view's back / forward list is never cleared.
+#define LAUFEY_WEBVIEW_CLEAR_HISTORY (1u << 4)
+// Saved passwords and form autofill, where the engine stores them.
+#define LAUFEY_WEBVIEW_CLEAR_PASSWORDS (1u << 5)
+#define LAUFEY_WEBVIEW_CLEAR_ALL (0x3fu)
+
+// webview_clear_data's answer. Fires EXACTLY ONCE, on any thread. `status`:
+//   LAUFEY_WEBVIEW_OK           every requested kind was cleared
+//   LAUFEY_WEBVIEW_UNSUPPORTED  the kinds in `unsupported_kinds` (never 0
+//                               then) could not be cleared here and were left
+//                               as they are; the other requested kinds were
+//                               cleared
+//   LAUFEY_WEBVIEW_FAILED       the engine failed (some kinds may have been
+//                               cleared)
+// `reason` (NULL for OK) says why, UTF-8, valid only during the call.
+typedef void (*laufey_webview_clear_data_fn)(void* user_data, int32_t status,
+                                             uint32_t unsupported_kinds,
+                                             const char* reason);
 
 struct laufey_backend_api {
   uint32_t version;
@@ -3870,6 +3906,29 @@ struct laufey_backend_api {
   int32_t (*set_default_browser)(void* backend_data,
                                  laufey_default_browser_fn done,
                                  void* user_data);
+  // --- Clearing a partition's browsing data (API >= 65) --------------------
+  //
+  // Clears the LAUFEY_WEBVIEW_CLEAR_* `kinds` of web view partition
+  // `partition` (create_webview's name; NULL or "" is the default,
+  // "webview:default"), whether or not a view of it is open: a persistent
+  // partition with no live view is cleared on disk where the engine allows;
+  // an ephemeral one that holds nothing has nothing to clear. `since_ms` > 0
+  // clears only what was stored or changed at or after that time
+  // (milliseconds since the UNIX epoch); 0 clears everything. The views of
+  // the partition keep their pages and back / forward lists: a reload sees
+  // the cleared state. Returns LAUFEY_WEBVIEW_OK when the clear started:
+  // `done` then fires exactly once (maybe before this returns). Otherwise
+  // `done` is never called: INVALID (`partition` not a valid name, `kinds` 0
+  // or with unknown bits, `since_ms` < 0, `done` NULL) or UNSUPPORTED (no
+  // web views here). A kind the engine stores but can't clear (for this
+  // partition now, or for `since_ms`) is never reported as cleared: `done`
+  // answers UNSUPPORTED with it in `unsupported_kinds`. Any thread.
+  // LAUFEY_WEBVIEW_CAP_CLEAR_DATA says where it works (elsewhere it returns
+  // UNSUPPORTED). NULL on Winit.
+  int32_t (*webview_clear_data)(void* backend_data, const char* partition,
+                                uint32_t kinds, int64_t since_ms,
+                                laufey_webview_clear_data_fn done,
+                                void* user_data);
 };
 
 #ifdef __cplusplus

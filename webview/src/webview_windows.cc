@@ -634,6 +634,9 @@ class WebView2Backend : public LaufeyBackend {
                                  const std::string& path) override;
   int32_t WebViewPermissionRespond(uint32_t webview_id, uint32_t request_id,
                                    bool allow) override;
+  void WebViewClearData(const laufey_common::WebViewClearRequest& request,
+                        laufey_webview_clear_data_fn done,
+                        void* user_data) override;
   std::string MenuSnapshot(int32_t kind, uint32_t id) override;
   bool WebViewRestack(uint32_t window_id,
                       const std::vector<uint32_t>& bottom_to_top) override;
@@ -3893,6 +3896,26 @@ int32_t WebView2Backend::WebViewPermissionRespond(uint32_t webview_id,
                                                          allow);
   });
   return status;
+}
+
+void WebView2Backend::WebViewClearData(
+    const laufey_common::WebViewClearRequest& request,
+    laufey_webview_clear_data_fn done, void* user_data) {
+  RunOnUiThread([this, request, done, user_data] {
+    // A partition with no live view is opened from any window's
+    // environment (they share one user data folder).
+    ComPtr<ICoreWebView2Environment> env;
+    {
+      std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+      for (auto& [wid, state] : windows_) {
+        if (state.environment) {
+          env = state.environment;
+          break;
+        }
+      }
+    }
+    laufey_child_webview_win::ClearData(request, env.Get(), done, user_data);
+  });
 }
 
 bool WebView2Backend::WebViewRestack(

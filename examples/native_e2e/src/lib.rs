@@ -59,6 +59,7 @@ mod title_bar_checks;
 mod tray_role_checks;
 mod webview_app_checks;
 mod webview_checks;
+mod webview_clear_checks;
 mod webview_cursor_checks;
 
 use std::collections::HashMap;
@@ -2392,6 +2393,8 @@ async fn window_api_checks() {
   webview_checks::run(&w).await;
   // Web view downloads and permission requests the app decides (API 59).
   webview_app_checks::run(&w).await;
+  // Clearing a partition's browsing data (API 65).
+  webview_clear_checks::run(&w).await;
   // The cursor over a child web view is its page's (macOS).
   webview_cursor_checks::run(&w, TITLE).await;
   // --hidpi: the rest of this battery then runs at that scale too.

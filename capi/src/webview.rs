@@ -154,6 +154,10 @@ impl WebViewCapabilities {
   pub fn popup_windows(&self) -> bool {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS != 0
   }
+  /// [`webview_clear_data`] works (API 65).
+  pub fn clear_data(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_CLEAR_DATA != 0
+  }
   pub fn engine(&self) -> Option<WebViewEngine> {
     let raw = (self.0 & ffi::LAUFEY_WEBVIEW_ENGINE_MASK)
       >> ffi::LAUFEY_WEBVIEW_ENGINE_SHIFT;
@@ -1021,6 +1025,171 @@ fn capture_with<F>(
   };
 }
 
+/// Kinds of browsing data [`webview_clear_data`] clears
+/// (`LAUFEY_WEBVIEW_CLEAR_*`); combine them with `|`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct ClearDataKinds(pub u32);
+
+impl ClearDataKinds {
+  pub const COOKIES: Self = Self(ffi::LAUFEY_WEBVIEW_CLEAR_COOKIES);
+  /// The HTTP cache and the engine's other caches of fetched resources.
+  pub const CACHE: Self = Self(ffi::LAUFEY_WEBVIEW_CLEAR_CACHE);
+  /// localStorage, sessionStorage, IndexedDB, Web SQL, the file system /
+  /// OPFS and the engine's other site storage.
+  pub const STORAGE: Self = Self(ffi::LAUFEY_WEBVIEW_CLEAR_STORAGE);
+  /// Service worker registrations and Cache Storage.
+  pub const SERVICE_WORKERS: Self =
+    Self(ffi::LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS);
+  /// The browsing history the engine keeps (never a live view's back /
+  /// forward list).
+  pub const HISTORY: Self = Self(ffi::LAUFEY_WEBVIEW_CLEAR_HISTORY);
+  /// Saved passwords and form autofill, where the engine stores them.
+  pub const PASSWORDS: Self = Self(ffi::LAUFEY_WEBVIEW_CLEAR_PASSWORDS);
+  pub const ALL: Self = Self(ffi::LAUFEY_WEBVIEW_CLEAR_ALL);
+
+  pub fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+  /// Whether every kind of `other` is in `self`.
+  pub fn contains(self, other: Self) -> bool {
+    self.0 & other.0 == other.0
+  }
+}
+
+impl std::ops::BitOr for ClearDataKinds {
+  type Output = Self;
+  fn bitor(self, rhs: Self) -> Self {
+    Self(self.0 | rhs.0)
+  }
+}
+
+impl std::ops::BitOrAssign for ClearDataKinds {
+  fn bitor_assign(&mut self, rhs: Self) {
+    self.0 |= rhs.0;
+  }
+}
+
+/// [`webview_clear_data`]'s answer: every requested kind but `unsupported`
+/// was cleared; `reason` says why those weren't (`None` when all were).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearDataOutcome {
+  pub unsupported: ClearDataKinds,
+  pub reason: Option<String>,
+}
+
+type ClearCallback =
+  Box<dyn FnOnce(Result<ClearDataOutcome, WebViewFailure>) + Send>;
+
+unsafe extern "C" fn clear_trampoline(
+  user_data: *mut c_void,
+  status: i32,
+  unsupported: u32,
+  reason: *const c_char,
+) {
+  if user_data.is_null() {
+    return;
+  }
+  // SAFETY: the box made in webview_clear_data_with; the backend fires it
+  // once.
+  let cb = unsafe { Box::from_raw(user_data as *mut ClearCallback) };
+  let reason = (!reason.is_null()).then(|| {
+    unsafe { CStr::from_ptr(reason) }
+      .to_string_lossy()
+      .into_owned()
+  });
+  match status as u32 {
+    ffi::LAUFEY_WEBVIEW_OK => cb(Ok(ClearDataOutcome {
+      unsupported: ClearDataKinds(0),
+      reason: None,
+    })),
+    ffi::LAUFEY_WEBVIEW_UNSUPPORTED if unsupported != 0 => {
+      cb(Ok(ClearDataOutcome {
+        unsupported: ClearDataKinds(unsupported),
+        reason,
+      }))
+    }
+    _ => cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: reason.unwrap_or_default(),
+    })),
+  }
+}
+
+/// Clears `kinds` of web view partition `partition` (`None`: the default,
+/// `"webview:default"`), whether or not a view of it is open. `since`:
+/// only what was stored or changed from then on (`None`: everything).
+/// `done` runs exactly once, on any thread: `Ok` with the kinds this engine
+/// could not clear (and why), or a [`WebViewFailure`] (`"invalid"`: a bad
+/// partition name or no kinds; `"unsupported"`: no web views here, see
+/// [`WebViewCapabilities::clear_data`]; `"failed"`: the engine failed). A
+/// view of the partition keeps its page: reload it to see the cleared
+/// state. See docs/webviews.md ("Clearing browsing data").
+pub fn webview_clear_data<F>(
+  partition: Option<&str>,
+  kinds: ClearDataKinds,
+  since: Option<std::time::SystemTime>,
+  done: F,
+) where
+  F: FnOnce(Result<ClearDataOutcome, WebViewFailure>) + Send + 'static,
+{
+  webview_clear_data_with(api(), partition, kinds, since, done)
+}
+
+fn since_millis(since: Option<std::time::SystemTime>) -> i64 {
+  since
+    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+    .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+    .unwrap_or(0)
+}
+
+fn webview_clear_data_with<F>(
+  api: &LaufeyBackendApi,
+  partition: Option<&str>,
+  kinds: ClearDataKinds,
+  since: Option<std::time::SystemTime>,
+  done: F,
+) where
+  F: FnOnce(Result<ClearDataOutcome, WebViewFailure>) + Send + 'static,
+{
+  let fail = |code: &'static str, message: &str| WebViewFailure {
+    code,
+    message: message.into(),
+  };
+  let Some(f) = api.webview_clear_data else {
+    done(Err(fail(
+      "unsupported",
+      "this backend can't clear web view data",
+    )));
+    return;
+  };
+  let Ok(name) = CString::new(partition.unwrap_or("")) else {
+    done(Err(fail("invalid", "the partition contains a NUL byte")));
+    return;
+  };
+  let boxed: Box<ClearCallback> = Box::new(Box::new(done));
+  let user_data = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      name.as_ptr(),
+      kinds.0,
+      since_millis(since),
+      Some(clear_trampoline),
+      user_data,
+    )
+  };
+  if status != ffi::LAUFEY_WEBVIEW_OK as i32 {
+    // Refused: the backend never calls `done`, so the box is still ours.
+    let cb = unsafe { Box::from_raw(user_data as *mut ClearCallback) };
+    let message = if status == ffi::LAUFEY_WEBVIEW_INVALID as i32 {
+      "a bad partition name, no kinds or unknown ones"
+    } else {
+      "this backend can't clear web view data"
+    };
+    cb(Err(fail(failure_code(status), message)));
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1583,5 +1752,160 @@ mod tests {
     );
     assert_eq!(failure_code(8), "error");
     assert_eq!(failure_code(6), "closed");
+  }
+
+  static LAST_CLEAR: Mutex<(String, u32, i64)> =
+    Mutex::new((String::new(), 0, 0));
+
+  unsafe extern "C" fn fake_clear(
+    _: *mut c_void,
+    partition: *const c_char,
+    kinds: u32,
+    since_ms: i64,
+    done: Option<unsafe extern "C" fn(*mut c_void, i32, u32, *const c_char)>,
+    user_data: *mut c_void,
+  ) -> i32 {
+    let partition = unsafe { CStr::from_ptr(partition) }
+      .to_string_lossy()
+      .into_owned();
+    *LAST_CLEAR.lock().unwrap() = (partition.clone(), kinds, since_ms);
+    let done = done.unwrap();
+    match partition.as_str() {
+      "bad" => return ffi::LAUFEY_WEBVIEW_INVALID as i32,
+      "none" => return ffi::LAUFEY_WEBVIEW_UNSUPPORTED as i32,
+      "partial" => {
+        let why = CString::new("history: no API").unwrap();
+        unsafe {
+          done(
+            user_data,
+            ffi::LAUFEY_WEBVIEW_UNSUPPORTED as i32,
+            ffi::LAUFEY_WEBVIEW_CLEAR_HISTORY,
+            why.as_ptr(),
+          )
+        };
+      }
+      "broken" => {
+        let why = CString::new("the engine failed").unwrap();
+        unsafe {
+          done(
+            user_data,
+            ffi::LAUFEY_WEBVIEW_FAILED as i32,
+            0,
+            why.as_ptr(),
+          )
+        };
+      }
+      _ => unsafe {
+        done(
+          user_data,
+          ffi::LAUFEY_WEBVIEW_OK as i32,
+          0,
+          std::ptr::null(),
+        )
+      },
+    }
+    ffi::LAUFEY_WEBVIEW_OK as i32
+  }
+
+  fn clear(
+    api: &LaufeyBackendApi,
+    partition: Option<&str>,
+    kinds: ClearDataKinds,
+    since: Option<std::time::SystemTime>,
+  ) -> Result<ClearDataOutcome, WebViewFailure> {
+    let (tx, rx) = mpsc::channel();
+    webview_clear_data_with(api, partition, kinds, since, move |r| {
+      let _ = tx.send(r);
+    });
+    rx.recv().unwrap()
+  }
+
+  #[test]
+  fn clear_data_kinds_match_the_header() {
+    assert_eq!(ClearDataKinds::ALL.0, 0x3f);
+    let all = ClearDataKinds::COOKIES
+      | ClearDataKinds::CACHE
+      | ClearDataKinds::STORAGE
+      | ClearDataKinds::SERVICE_WORKERS
+      | ClearDataKinds::HISTORY
+      | ClearDataKinds::PASSWORDS;
+    assert_eq!(all, ClearDataKinds::ALL);
+    let mut some = ClearDataKinds::default();
+    assert!(some.is_empty());
+    some |= ClearDataKinds::COOKIES;
+    assert!(some.contains(ClearDataKinds::COOKIES));
+    assert!(!some.contains(ClearDataKinds::COOKIES | ClearDataKinds::CACHE));
+    assert!(
+      WebViewCapabilities(ffi::LAUFEY_WEBVIEW_CAP_CLEAR_DATA).clear_data()
+    );
+    assert!(!WebViewCapabilities(0).clear_data());
+  }
+
+  #[test]
+  fn clear_data_results() {
+    let none: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    assert_eq!(
+      clear(&none, None, ClearDataKinds::ALL, None)
+        .unwrap_err()
+        .code,
+      "unsupported"
+    );
+    let mut api: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    api.webview_clear_data = Some(fake_clear);
+    // The default partition is "" over the ABI, with no time range.
+    assert_eq!(
+      clear(&api, None, ClearDataKinds::COOKIES, None),
+      Ok(ClearDataOutcome {
+        unsupported: ClearDataKinds(0),
+        reason: None
+      })
+    );
+    assert_eq!(
+      *LAST_CLEAR.lock().unwrap(),
+      (String::new(), ffi::LAUFEY_WEBVIEW_CLEAR_COOKIES, 0)
+    );
+    // A time range goes as milliseconds since the epoch.
+    let since = std::time::UNIX_EPOCH
+      + std::time::Duration::from_millis(1_700_000_000_123);
+    clear(&api, Some("p"), ClearDataKinds::ALL, Some(since)).unwrap();
+    assert_eq!(
+      *LAST_CLEAR.lock().unwrap(),
+      ("p".to_string(), 0x3f, 1_700_000_000_123)
+    );
+    assert_eq!(
+      clear(&api, Some("partial"), ClearDataKinds::ALL, None),
+      Ok(ClearDataOutcome {
+        unsupported: ClearDataKinds::HISTORY,
+        reason: Some("history: no API".into())
+      })
+    );
+    assert_eq!(
+      clear(&api, Some("broken"), ClearDataKinds::ALL, None),
+      Err(WebViewFailure {
+        code: "failed",
+        message: "the engine failed".into()
+      })
+    );
+    // Refused calls answer at once (the backend never calls back).
+    assert_eq!(
+      clear(&api, Some("bad"), ClearDataKinds::ALL, None)
+        .unwrap_err()
+        .code,
+      "invalid"
+    );
+    assert_eq!(
+      clear(&api, Some("none"), ClearDataKinds::ALL, None)
+        .unwrap_err()
+        .code,
+      "unsupported"
+    );
+    assert_eq!(
+      clear(&api, Some("nul\0"), ClearDataKinds::ALL, None)
+        .unwrap_err()
+        .code,
+      "invalid"
+    );
+    assert_eq!(since_millis(None), 0);
+    assert_eq!(since_millis(Some(std::time::UNIX_EPOCH)), 0);
   }
 }
