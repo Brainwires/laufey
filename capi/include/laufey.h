@@ -1436,6 +1436,10 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // Bits 24..27: the engine (LAUFEY_WEBVIEW_ENGINE_*), 0 when unsupported.
 #define LAUFEY_WEBVIEW_ENGINE_SHIFT 24
 #define LAUFEY_WEBVIEW_ENGINE_MASK (0xfu << 24)
+// "allowPopups": "window" (laufey 0.14): a popup opens in a new top-level
+// window with a view of its own (else create_webview refuses the option as
+// INVALID). See create_webview.
+#define LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS (1u << 28)
 #define LAUFEY_WEBVIEW_ENGINE_CEF 1
 #define LAUFEY_WEBVIEW_ENGINE_WKWEBVIEW 2
 #define LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 3
@@ -1494,10 +1498,11 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 //               window's page, reported with "reason": "hidden"; BLUR with
 //               "reason": "blur". Any other change has no "reason".
 //   NEW_WINDOW  {"url": string, "disposition": "popup" | "tab" |
-//                "background-tab" | "foreground-tab"}:
-//               - "popup" / "tab": a popup was refused (only under
-//                 "allowPopups": "deny"); "popup" when the page asked for
-//                 window features
+//                "background-tab" | "foreground-tab" | "popup-window",
+//                "windowId"?: number, "webviewId"?: number}:
+//               - "popup" / "tab": a popup was refused (under "allowPopups":
+//                 "deny", or one "window" could not open); "popup" when the
+//                 page asked for window features
 //               - "background-tab" / "foreground-tab": the user activated a
 //                 link with Cmd (macOS) / Ctrl (Windows, Linux) held or with
 //                 the middle button; "foreground-tab" when Shift was held
@@ -1507,9 +1512,17 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 //                 (WKWebView, WebKitGTK) reports the click's modifiers and
 //                 button; on WebView2 they are the keys held at the
 //                 view's last mouse press (or at the request, for a keyboard
-//                 activation) and that press's button. Not on CEF yet: there
-//                 such a click is a popup ("tab") as before
-//   CLOSED      {}: the last event of the id
+//                 activation) and that press's button; on CEF Chromium's own
+//                 disposition, checked against the keys and button of the
+//                 view's last mouse press (a plain target=_blank click stays
+//                 a popup)
+//               - "popup-window" (under "allowPopups": "window"): the popup
+//                 opened in a new window, "windowId", with a view of its own,
+//                 "webviewId" (see create_webview). It comes before any event
+//                 of that view
+//   CLOSED      {}: the last event of the id. A popup view's ("allowPopups":
+//               "window") is {"openerId": number} instead: it comes through
+//               its owner's on_event and does not end the owner's user_data
 #define LAUFEY_WEBVIEW_EVENT_TITLE 1
 #define LAUFEY_WEBVIEW_EVENT_URL 2
 #define LAUFEY_WEBVIEW_EVENT_LOAD 3
@@ -3427,7 +3440,8 @@ struct laufey_backend_api {
   //   "visible"      bool (default true)
   //   "allowPopups"  "same-view" (default: the popup's URL loads in this
   //                  view), "browser" (it opens in the OS browser), "deny"
-  //                  (nothing opens; a NEW_WINDOW event fires). A link
+  //                  (nothing opens; a NEW_WINDOW event fires), "window"
+  //                  (LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS: see below). A link
   //                  opened with Cmd / Ctrl / the middle button is never a
   //                  popup: NEW_WINDOW "background-tab" / "foreground-tab"
   //   "downloads"    "deny" (default), "ask" (a save panel), "browser" (the
@@ -3456,6 +3470,33 @@ struct laufey_backend_api {
   // success): UNSUPPORTED, INVALID, NOT_ALLOWED_URL, NO_WINDOW, LIMIT,
   // FAILED. `on_event` receives the view's events, starting after this call
   // returns. Any thread (it waits for the UI thread). NULL on Winit.
+  //
+  // "allowPopups": "window" (laufey 0.14): a popup the page opens with a
+  // user gesture (window.open, a target=_blank link or form) opens in a new
+  // top-level window laufey creates as create_window would (an id of the
+  // same series; its page stays blank under the popup's view), sized to the
+  // page's window features (width / height: the content size, default
+  // 800 x 600, clamped to 100..8192; left / top: its screen position), and
+  // shown. In it a view of its own fills the page area: the opener's options
+  // (partition, so the same cookies and storage; downloads, permissions,
+  // userAgent, contextMenu, clipboard*, forwardKeys, allowPopups) and, where
+  // the engine keeps it (all four: WKWebView, WebView2, WebKitGTK, CEF), the
+  // page's window.opener. The opener's NEW_WINDOW {"disposition":
+  // "popup-window", "windowId", "webviewId"} comes first; then the popup
+  // view's events come through the opener's `on_event` / `user_data` (the
+  // ones create_webview took, also for a popup's popup) with the popup's own
+  // id, and webview_* calls take that id. Its CLOSED is {"openerId": n} and
+  // leaves `user_data` alone; after the CLOSED of the view create_webview
+  // made, nothing of its popups is reported (they stay open until closed).
+  // The window's title follows the popup's page; the page's window.close()
+  // closes the window; close_window or the user (through the close-requested
+  // handler, as for any window) closes the view with it; webview_close on the
+  // popup view closes its window too; webview_set_bounds changes nothing for
+  // it (it keeps filling the window). Not opened (NEW_WINDOW "popup" / "tab",
+  // as under "deny"): a popup without a user gesture (WebKit engines block
+  // those without an event), a URL the view could not load, a 17th popup
+  // open at once under one create_webview view, or a window the app is
+  // quitting too late to create.
   uint32_t (*create_webview)(void* backend_data, uint32_t window_id,
                              const char* options_json,
                              laufey_webview_event_fn on_event, void* user_data,

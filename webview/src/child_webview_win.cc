@@ -209,6 +209,13 @@ struct ChildView {
   bool press_middle = false;
   bool press_ctrl = false;
   bool press_shift = false;
+  // The environment the controller came from (a popup's comes from its
+  // opener's: put_NewWindow wants the opener's browser).
+  ComPtr<ICoreWebView2Environment> env;
+  // "allowPopups": "window": the opener's NewWindowRequested, held (with its
+  // deferral) until this popup's CoreWebView2 exists to answer it.
+  ComPtr<ICoreWebView2NewWindowRequestedEventArgs> new_window_args;
+  ComPtr<ICoreWebView2Deferral> new_window_deferral;
 };
 
 // UI thread only.
@@ -376,11 +383,41 @@ void HandlePopup(ChildView* v, const std::string& url, bool popup) {
       OpenInBrowser(url);
       break;
     case laufey_common::WebViewPopups::kDeny:
+    case laufey_common::WebViewPopups::kWindow:  // when none could open
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
            laufey_common::WebViewNewWindowJson(
                url.empty() ? "about:blank" : url, popup));
       break;
   }
+}
+
+// "allowPopups": "window": a popup's view in a new window answers the
+// opener's NewWindowRequested `args` (held with its deferral until the
+// popup's CoreWebView2 exists). False when none could open (a URL the view
+// could not load, the popup limit, no window): the request is the caller's.
+bool OpenPopupWindow(ChildView* opener,
+                     ICoreWebView2NewWindowRequestedEventArgs* args,
+                     const std::string& url,
+                     ICoreWebView2WindowFeatures* features);
+
+// The window's HWND (WebView2Backend's), for a popup's window.
+std::function<HWND(uint32_t)>& WindowLookup() {
+  static auto* lookup = new std::function<HWND(uint32_t)>();
+  return *lookup;
+}
+
+// Answers a popup's held NewWindowRequested: with its CoreWebView2 (the
+// page's window.open() gets the popup, window.opener kept), or with none
+// (null).
+void AnswerNewWindow(ChildView* v, ICoreWebView2* webview) {
+  if (!v->new_window_deferral)
+    return;
+  if (webview && v->new_window_args)
+    v->new_window_args->put_NewWindow(webview);
+  ComPtr<ICoreWebView2Deferral> deferral = v->new_window_deferral;
+  v->new_window_args.Reset();
+  v->new_window_deferral.Reset();
+  deferral->Complete();
 }
 
 // How long after its press a click's NewWindowRequested may come and still
@@ -814,6 +851,7 @@ double ScaleFor(ChildView* v) {
 
 // Places the host (and the controller inside it) at the view's bounds,
 // relative to where the page's controller sits in the parent's client area.
+// A popup's view fills it (the window's client area until its page exists).
 void ApplyBounds(ChildView* v) {
   if (!v->host)
     return;
@@ -821,6 +859,19 @@ void ApplyBounds(ChildView* v) {
   RECT page = {0, 0, 0, 0};
   if (v->page)
     v->page->get_Bounds(&page);
+  else if (v->options.popup_window && v->parent)
+    GetClientRect(v->parent, &page);
+  if (v->options.popup_window) {
+    int width = page.right - page.left;
+    int height = page.bottom - page.top;
+    SetWindowPos(v->host, nullptr, page.left, page.top, width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (v->controller) {
+      RECT inner = {0, 0, width, height};
+      v->controller->put_Bounds(inner);
+    }
+    return;
+  }
   int x = page.left + static_cast<int>(std::lround(v->bounds.x * scale));
   int y = page.top + static_cast<int>(std::lround(v->bounds.y * scale));
   int width = static_cast<int>(std::lround(v->bounds.width * scale));
@@ -1766,6 +1817,9 @@ void Configure(ChildView* view) {
             if (raw)
               CoTaskMemFree(raw);
             v->title = title;
+            // A popup's window is titled after its page.
+            if (v->options.popup_window)
+              laufey_common::SetWebViewPopupWindowTitle(v->window_id, title);
             Emit(id, LAUFEY_WEBVIEW_EVENT_TITLE,
                  laufey_common::WebViewTitleJson(v->title));
             return S_OK;
@@ -1830,11 +1884,29 @@ void Configure(ChildView* view) {
                      laufey_common::WebViewNewWindowJson(url, disposition));
               return S_OK;
             }
-            HandlePopup(v, url, popup);
+            // "window": a view of its own in a new window answers it (the
+            // page keeps window.opener); only for a user action.
+            if (v->options.popups == laufey_common::WebViewPopups::kWindow &&
+                user && OpenPopupWindow(v, args, url, features.Get()))
+              return S_OK;
+            if (ChildView* still = Find(id))
+              HandlePopup(still, url, popup);
             return S_OK;
           })
           .Get(),
       nullptr);
+
+  // A popup's page called window.close(): the view closes with its window.
+  if (view->options.popup_window) {
+    webview->add_WindowCloseRequested(
+        Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
+            [id](ICoreWebView2*, IUnknown*) -> HRESULT {
+              laufey_child_webview_win::Close(id);
+              return S_OK;
+            })
+            .Get(),
+        nullptr);
+  }
 
   ComPtr<ICoreWebView2_4> webview4;
   if (SUCCEEDED(view->webview.As(&webview4)) && webview4) {
@@ -2011,6 +2083,11 @@ void OnControllerCreated(uint32_t id, HRESULT result,
   Configure(v);
   ApplyBounds(v);
   ApplyVisible(v);
+  // A popup's CoreWebView2 answers the opener's request before anything
+  // loads in it (WebView2 then loads the popup's URL there).
+  AnswerNewWindow(v, v->webview.Get());
+  if (v->options.popup_window && v->controller)
+    v->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
   // Console events from the first document on: the first load waits for
   // Runtime.enable (and starts whatever its answer).
   SendDevTools(id, "Runtime.enable", "{}",
@@ -2065,6 +2142,9 @@ uint32_t Capabilities() {
          LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS |
          LAUFEY_WEBVIEW_CAP_DOWNLOAD_PAUSE |
          LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS |
+         // "allowPopups": "window": NewWindowRequested answered with a
+         // popup view's CoreWebView2 (put_NewWindow).
+         LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS |
          (LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 << LAUFEY_WEBVIEW_ENGINE_SHIFT);
 }
 
@@ -2078,18 +2158,12 @@ void NoteEnvironment(ICoreWebView2Environment* env) {
     g_env_profiles.store(SupportsEnvironment(env) ? 1 : 2);
 }
 
-uint32_t Create(uint32_t window_id, HWND parent, const WebViewOptions& options,
-                laufey_webview_event_fn on_event, void* user_data,
-                int32_t* status_out) {
-  if (!parent || !IsWindow(parent)) {
-    *status_out = LAUFEY_WEBVIEW_NO_WINDOW;
-    return 0;
-  }
-  uint32_t id = WebViewSinks::Instance().Add(window_id, on_event, user_data);
-  if (!id) {
-    *status_out = LAUFEY_WEBVIEW_LIMIT;
-    return 0;
-  }
+namespace {
+
+// The view's host window in `parent` and its record, under `id` (the sink
+// already added); nullptr (and the id abandoned) when the host can't be made.
+ChildView* RegisterView(uint32_t id, uint32_t window_id, HWND parent,
+                        const WebViewOptions& options) {
   HWND host = nullptr;
   if (RegisterHostClass()) {
     host = CreateWindowExW(
@@ -2098,8 +2172,7 @@ uint32_t Create(uint32_t window_id, HWND parent, const WebViewOptions& options,
   }
   if (!host) {
     WebViewSinks::Instance().Abandon(id);
-    *status_out = LAUFEY_WEBVIEW_FAILED;
-    return 0;
+    return nullptr;
   }
   auto v = std::make_unique<ChildView>();
   v->id = id;
@@ -2116,9 +2189,114 @@ uint32_t Create(uint32_t window_id, HWND parent, const WebViewOptions& options,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   ApplyBounds(raw);
   ApplyVisible(raw);
+  return raw;
+}
+
+}  // namespace
+
+uint32_t Create(uint32_t window_id, HWND parent, const WebViewOptions& options,
+                laufey_webview_event_fn on_event, void* user_data,
+                int32_t* status_out) {
+  if (!parent || !IsWindow(parent)) {
+    *status_out = LAUFEY_WEBVIEW_NO_WINDOW;
+    return 0;
+  }
+  uint32_t id = WebViewSinks::Instance().Add(window_id, on_event, user_data);
+  if (!id) {
+    *status_out = LAUFEY_WEBVIEW_LIMIT;
+    return 0;
+  }
+  if (!RegisterView(id, window_id, parent, options)) {
+    *status_out = LAUFEY_WEBVIEW_FAILED;
+    return 0;
+  }
   *status_out = LAUFEY_WEBVIEW_OK;
   return id;
 }
+
+void SetWindowLookup(std::function<HWND(uint32_t window_id)> lookup) {
+  WindowLookup() = std::move(lookup);
+}
+
+namespace {
+
+bool OpenPopupWindow(ChildView* opener,
+                     ICoreWebView2NewWindowRequestedEventArgs* args,
+                     const std::string& url,
+                     ICoreWebView2WindowFeatures* features) {
+  if (!args || !opener->env || !WindowLookup() ||
+      !laufey_common::IsAllowedWebViewNavigation(url) ||
+      !WebViewSinks::Instance().CanAddPopup(opener->id))
+    return false;
+  laufey_common::WebViewPopupFeatures f;
+  if (features) {
+    BOOL has_position = FALSE, has_size = FALSE;
+    features->get_HasPosition(&has_position);
+    features->get_HasSize(&has_size);
+    UINT32 value = 0;
+    if (has_position) {
+      f.has_x = SUCCEEDED(features->get_Left(&value));
+      f.x = value;
+      f.has_y = SUCCEEDED(features->get_Top(&value));
+      f.y = value;
+    }
+    if (has_size) {
+      f.has_width = SUCCEEDED(features->get_Width(&value));
+      f.width = value;
+      f.has_height = SUCCEEDED(features->get_Height(&value));
+      f.height = value;
+    }
+  }
+  uint32_t opener_id = opener->id;
+  ComPtr<ICoreWebView2Environment> env = opener->env;
+  WebViewOptions options = opener->options;
+  uint32_t window_id = laufey_common::CreateWebViewPopupWindow(
+      laufey_common::WebViewPopupWindowGeometry(f));
+  if (!window_id)
+    return false;
+  HWND parent = WindowLookup()(window_id);
+  uint32_t id = parent && IsWindow(parent)
+                    ? WebViewSinks::Instance().AddPopup(window_id, opener_id)
+                    : 0;
+  if (!id) {
+    laufey_common::CloseWebViewPopupWindow(window_id);
+    return false;
+  }
+  options.url.clear();  // the opener's request loads it (put_NewWindow)
+  options.bounds = {};
+  options.visible = true;
+  options.popup_window = true;
+  ChildView* v = RegisterView(id, window_id, parent, options);
+  if (!v) {
+    laufey_common::CloseWebViewPopupWindow(window_id);
+    return false;
+  }
+  v->pending_url = url;  // the state's URL until the first URL event
+  v->first_load = true;  // nothing for StartFirstLoad to navigate
+  v->new_window_args = args;
+  if (FAILED(args->GetDeferral(&v->new_window_deferral)) ||
+      !v->new_window_deferral) {
+    v->new_window_args.Reset();
+    Close(id);  // its CLOSED, and its window
+    return false;
+  }
+  Emit(opener_id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+       laufey_common::WebViewPopupWindowJson(url, window_id, id));
+  // From the opener's environment (one browser with the opener, as
+  // put_NewWindow wants), before the new window's own page exists; the same
+  // profile as the opener's (the partition).
+  HRESULT hr = Start(id, env.Get(), nullptr);
+  if (FAILED(hr)) {
+    char message[96];
+    snprintf(message, sizeof(message),
+             "the web view could not be created (hr=0x%08lx)",
+             static_cast<unsigned long>(hr));
+    Fail(id, message);
+  }
+  return true;
+}
+
+}  // namespace
 
 HRESULT Start(uint32_t id, ICoreWebView2Environment* env,
               ICoreWebView2Controller* page) {
@@ -2141,6 +2319,7 @@ HRESULT Start(uint32_t id, ICoreWebView2Environment* env,
   if (FAILED(hr))
     return hr;
   v->page = page;
+  v->env = env;
   // Above the page's controller (whose window may be newer than the host),
   // at the bounds now that the page's place and scale are known.
   SetWindowPos(v->host, HWND_TOP, 0, 0, 0, 0,
@@ -2446,12 +2625,16 @@ bool Restack(const std::vector<uint32_t>& bottom_to_top) {
   return all;
 }
 
-bool Close(uint32_t id) {
+namespace {
+
+bool CloseView(uint32_t id, bool close_popup_window) {
   auto it = Views().find(id);
   if (it == Views().end())
     return false;
   std::unique_ptr<ChildView> v = std::move(it->second);
   Views().erase(it);
+  // A popup still being created: the opener's window.open() gets null.
+  AnswerNewWindow(v.get(), nullptr);
   // Every pending evaluate / capture answers now (CLOSED: the view is gone).
   FailPending(v.get(), "the web view is closed");
   // Its downloads are cancelled and its permission requests refused, each
@@ -2469,7 +2652,16 @@ bool Close(uint32_t id) {
   if (v->host)
     DestroyWindow(v->host);
   WebViewSinks::Instance().Close(id);
+  // A popup's window goes with it, unless the window is what is closing.
+  if (v->options.popup_window && close_popup_window)
+    laufey_common::CloseWebViewPopupWindow(v->window_id);
   return true;
+}
+
+}  // namespace
+
+bool Close(uint32_t id) {
+  return CloseView(id, true);
 }
 
 bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys) {
@@ -2595,7 +2787,7 @@ void CloseAllForWindow(uint32_t window_id) {
       ids.push_back(kv.first);
   }
   for (uint32_t id : ids)
-    Close(id);
+    CloseView(id, false);
 }
 
 }  // namespace laufey_child_webview_win

@@ -511,8 +511,25 @@ void InstallNativeMouseMonitor() {
                                            event.type ==
                                                NSEventTypeRightMouseDown ||
                                            event.type ==
-                                               NSEventTypeOtherMouseDown)
+                                               NSEventTypeOtherMouseDown) {
                                          MakeOverlayKey(win);
+                                         // For the popup / new-tab request
+                                         // a link click may cause.
+                                         NSEventModifierFlags m =
+                                             event.modifierFlags;
+                                         laufey_cef_child_webview::
+                                             MacNoteMousePress(
+                                                 (__bridge void*)win,
+                                                 event.type ==
+                                                         NSEventTypeOtherMouseDown &&
+                                                     event.buttonNumber == 2,
+                                                 (m &
+                                                  NSEventModifierFlagCommand) !=
+                                                     0,
+                                                 (m &
+                                                  NSEventModifierFlagShift) !=
+                                                     0);
+                                       }
                                        return event;
                                      }
                                      uint32_t wid = LaufeyIdForNSWindow(win);
@@ -1035,6 +1052,12 @@ void LaufeyCefBlurOverlayMac(void* browser_view) {
 void* LaufeyCefOverlayWindowMac(void* browser_view) {
   NSView* view = (__bridge NSView*)browser_view;
   return view ? (__bridge void*)view.window : nullptr;
+}
+
+void LaufeyCefHeldModifiersMac(bool* command, bool* shift) {
+  NSEventModifierFlags m = [NSEvent modifierFlags];
+  *command = (m & NSEventModifierFlagCommand) != 0;
+  *shift = (m & NSEventModifierFlagShift) != 0;
 }
 
 void LaufeyCefEnsureKeyUpMonitorMac() {

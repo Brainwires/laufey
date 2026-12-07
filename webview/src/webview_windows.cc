@@ -1332,6 +1332,12 @@ static void LoadExecutableIcons(HINSTANCE instance, HICON* big_icon,
 
 WebView2Backend::WebView2Backend() {
   g_win_backend = this;
+  // "allowPopups": "window": a popup's view finds its new window's HWND.
+  laufey_child_webview_win::SetWindowLookup([this](uint32_t window_id) -> HWND {
+    std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+    WinWindowState* state = GetWindow(window_id);
+    return state ? state->hwnd : nullptr;
+  });
 
   // The backend is constructed on the UI thread (WinMain, before the runtime
   // thread is spawned). Remember it: all WebView2 work is marshaled here.

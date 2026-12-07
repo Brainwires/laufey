@@ -418,6 +418,14 @@ gboolean OnGetChildPosition(GtkOverlay* overlay, GtkWidget* widget,
   // GTK wants a size request before an allocation.
   GtkRequisition min;
   gtk_widget_get_preferred_size(widget, &min, nullptr);
+  if (v->options.popup_window) {
+    // A popup's view fills its window's page.
+    allocation->x = 0;
+    allocation->y = 0;
+    allocation->width = gtk_widget_get_allocated_width(GTK_WIDGET(overlay));
+    allocation->height = gtk_widget_get_allocated_height(GTK_WIDGET(overlay));
+    return TRUE;
+  }
   allocation->x = ClampCoordinate(v->bounds.x, -kMaxCoordinate);
   allocation->y = ClampCoordinate(v->bounds.y, -kMaxCoordinate);
   allocation->width = ClampCoordinate(v->bounds.width, 0);
@@ -495,12 +503,15 @@ bool EmitLinkClick(ChildView* v, WebKitNavigationAction* action,
   return true;
 }
 
+GtkWidget* OpenPopupWindow(ChildView* opener, const std::string& url);
+
 // A popup the page asked for (window.open, a target=_blank link, the
-// context menu's "open in new window"): nothing new is created; the URL
-// loads here, opens in the browser, or is reported, as the view's
+// context menu's "open in new window"): nothing new is created (but under
+// "window", the popup's own view in a new window, returned for "create");
+// the URL loads here, opens in the browser, or is reported, as the view's
 // allowPopups says. A link opened with Ctrl / the middle button is
 // EmitLinkClick's.
-void HandlePopup(ChildView* v, WebKitNavigationAction* action) {
+GtkWidget* HandlePopup(ChildView* v, WebKitNavigationAction* action) {
   WebKitURIRequest* request =
       action ? webkit_navigation_action_get_request(action) : nullptr;
   std::string url =
@@ -510,7 +521,7 @@ void HandlePopup(ChildView* v, WebKitNavigationAction* action) {
   if (EmitLinkClick(v, action, url)) {
     v->open_url.clear();
     v->open_popup = false;
-    return;
+    return nullptr;
   }
   bool popup = !v->open_url.empty() && v->open_url == url && v->open_popup;
   v->open_url.clear();
@@ -523,17 +534,25 @@ void HandlePopup(ChildView* v, WebKitNavigationAction* action) {
     case laufey_common::WebViewPopups::kBrowser:
       OpenInBrowser(url);
       break;
+    case laufey_common::WebViewPopups::kWindow:
+      // Only one a user action started (WebKit blocks the others first).
+      if (action && webkit_navigation_action_is_user_gesture(action)) {
+        if (GtkWidget* opened = OpenPopupWindow(v, url))
+          return opened;
+      }
+      [[fallthrough]];  // none could open: refused as under "deny"
     case laufey_common::WebViewPopups::kDeny:
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
            laufey_common::WebViewNewWindowJson(url, popup));
       break;
   }
+  return nullptr;
 }
 
 GtkWidget* OnCreate(WebKitWebView* web_view, WebKitNavigationAction* action,
                     gpointer data) {
   if (ChildView* v = Find(DataId(data)))
-    HandlePopup(v, action);
+    return HandlePopup(v, action);
   return nullptr;  // no second web view: the page's window.open() gets null
 }
 
@@ -1207,10 +1226,26 @@ gboolean OnDecidePolicy(WebKitWebView* web_view, WebKitPolicyDecision* decision,
       return TRUE;
     }
     case WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION: {
-      if (v) {
-        HandlePopup(v, webkit_navigation_policy_decision_get_navigation_action(
-                           WEBKIT_NAVIGATION_POLICY_DECISION(decision)));
+      WebKitNavigationAction* action =
+          webkit_navigation_policy_decision_get_navigation_action(
+              WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+      if (v && v->options.popups == laufey_common::WebViewPopups::kWindow) {
+        // "window": "create" opens it (HandlePopup), unless the user opened
+        // the link elsewhere (Ctrl / the middle button).
+        WebKitURIRequest* request =
+            action ? webkit_navigation_action_get_request(action) : nullptr;
+        std::string url =
+            Str(request ? webkit_uri_request_get_uri(request) : nullptr);
+        if (url.empty())
+          url = "about:blank";
+        if (EmitLinkClick(v, action, url))
+          webkit_policy_decision_ignore(decision);
+        else
+          webkit_policy_decision_use(decision);
+        return TRUE;
       }
+      if (v)
+        HandlePopup(v, action);
       // Never "create": no second web view.
       webkit_policy_decision_ignore(decision);
       return TRUE;
@@ -1332,9 +1367,55 @@ void OnTitle(GObject* object, GParamSpec*, gpointer data) {
   ChildView* v = Find(DataId(data));
   if (!v)
     return;
-  Emit(
-      v->id, LAUFEY_WEBVIEW_EVENT_TITLE,
-      laufey_common::WebViewTitleJson(Str(webkit_web_view_get_title(v->view))));
+  std::string title = Str(webkit_web_view_get_title(v->view));
+  // A popup's window is titled after its page.
+  if (v->options.popup_window)
+    laufey_common::SetWebViewPopupWindowTitle(v->window_id, title);
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_TITLE,
+       laufey_common::WebViewTitleJson(title));
+}
+
+// A popup's page called window.close() (WebKit asks only of a view a script
+// opened): the view closes with its window.
+void OnClose(WebKitWebView*, gpointer data) {
+  ChildView* v = Find(DataId(data));
+  if (!v || !v->options.popup_window)
+    return;
+  // Not inside the view's own signal: from the loop.
+  g_idle_add(
+      [](gpointer id) -> gboolean {
+        laufey_child_webview_linux::Close(DataId(id));
+        return G_SOURCE_REMOVE;
+      },
+      data);
+}
+
+// A popup's view may show: the page's window features place its window, and
+// the view takes the keyboard.
+void OnReadyToShow(WebKitWebView* web_view, gpointer data) {
+  ChildView* v = Find(DataId(data));
+  if (!v || !v->options.popup_window)
+    return;
+  WebKitWindowProperties* props =
+      webkit_web_view_get_window_properties(web_view);
+  GdkRectangle geometry = {0, 0, 0, 0};
+  if (props)
+    webkit_window_properties_get_geometry(props, &geometry);
+  laufey_common::WebViewPopupFeatures f;
+  // WebKit leaves what the page did not give at 0.
+  f.has_width = geometry.width > 0;
+  f.width = geometry.width;
+  f.has_height = geometry.height > 0;
+  f.height = geometry.height;
+  f.has_x = f.has_y = geometry.x != 0 || geometry.y != 0;
+  f.x = geometry.x;
+  f.y = geometry.y;
+  if (f.has_width || f.has_height || f.has_x)
+    laufey_common::PlaceWebViewPopupWindow(
+        v->window_id, laufey_common::WebViewPopupWindowGeometry(f));
+  v->visible = true;
+  gtk_widget_set_visible(GTK_WIDGET(v->view), TRUE);
+  gtk_widget_grab_focus(GTK_WIDGET(v->view));
 }
 
 void OnUri(GObject* object, GParamSpec*, gpointer data) {
@@ -1738,6 +1819,9 @@ uint32_t Capabilities() {
   caps |= LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS;
 #endif
   caps |= LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS;
+  // "allowPopups": "window": "create" returns a related view in a window of
+  // its own (OpenPopupWindow).
+  caps |= LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS;
   // WebKitGTK has no WebAuthn (WebKit bug 205350): the bridge
   // (webauthn_bridge_linux.h) gives pages the app's provider (API 63) and
   // security keys through liblaufey_webauthn.so. No PLATFORM bit: what the
@@ -1746,20 +1830,13 @@ uint32_t Capabilities() {
   return caps;
 }
 
-uint32_t Create(uint32_t window_id, void* overlay_ptr,
-                const WebViewOptions& options, laufey_webview_event_fn on_event,
-                void* user_data, int32_t* status_out) {
-  GtkWidget* overlay = static_cast<GtkWidget*>(overlay_ptr);
-  if (!overlay || !GTK_IS_OVERLAY(overlay)) {
-    *status_out = LAUFEY_WEBVIEW_NO_WINDOW;
-    return 0;
-  }
-  uint32_t id = WebViewSinks::Instance().Add(window_id, on_event, user_data);
-  if (!id) {
-    *status_out = LAUFEY_WEBVIEW_LIMIT;
-    return 0;
-  }
+namespace {
 
+// A view's WebKitWebView, set up and recorded under `id` (the sink already
+// added) in `overlay`. `related`: the opener of a popup (its web context, so
+// its partition, and window.opener), else none.
+WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
+                        WebKitWebView* related, const WebViewOptions& options) {
   WebKitUserContentManager* content_manager = webkit_user_content_manager_new();
   WebKitUserScript* shim = webkit_user_script_new(
       kConsoleShim, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
@@ -1773,9 +1850,17 @@ uint32_t Create(uint32_t window_id, void* overlay_ptr,
   webkit_user_content_manager_register_script_message_handler(content_manager,
                                                               kConsoleHandler);
 
-  WebKitWebView* view = WEBKIT_WEB_VIEW(g_object_new(
-      WEBKIT_TYPE_WEB_VIEW, "web-context", ContextFor(options.partition),
-      "user-content-manager", content_manager, nullptr));
+  // A popup's view comes from its opener (its context, settings and the
+  // page's window.opener) with a content manager of its own.
+  WebKitWebView* view =
+      related
+          ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view",
+                                         related, "user-content-manager",
+                                         content_manager, nullptr))
+          : WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context",
+                                         ContextFor(options.partition),
+                                         "user-content-manager",
+                                         content_manager, nullptr));
   g_object_ref_sink(view);
   // WebAuthn for the view's top frame (webauthn_bridge_linux.h).
   laufey_webauthn_gtk::Attach(view, content_manager, window_id, id);
@@ -1789,6 +1874,10 @@ uint32_t Create(uint32_t window_id, void* overlay_ptr,
   // getUserMedia exists (WebKitGTK leaves it off); who may capture is
   // OnPermissionRequest's decision.
   webkit_settings_set_enable_media_stream(settings, TRUE);
+  // "allowPopups": "window": only a popup a user action started opens one.
+  if (options.popups == laufey_common::WebViewPopups::kWindow)
+    webkit_settings_set_javascript_can_open_windows_automatically(settings,
+                                                                  FALSE);
 
   gpointer data = IdData(id);
   g_signal_connect(view, "decide-policy", G_CALLBACK(OnDecidePolicy), data);
@@ -1808,6 +1897,8 @@ uint32_t Create(uint32_t window_id, void* overlay_ptr,
   g_signal_connect(view, "key-press-event", G_CALLBACK(OnKeyPress), data);
   g_signal_connect(view, "key-release-event", G_CALLBACK(OnKeyRelease), data);
   g_signal_connect(view, "button-press-event", G_CALLBACK(OnButtonPress), data);
+  g_signal_connect(view, "close", G_CALLBACK(OnClose), data);
+  g_signal_connect(view, "ready-to-show", G_CALLBACK(OnReadyToShow), data);
   g_signal_connect(webkit_web_view_get_back_forward_list(view), "changed",
                    G_CALLBACK(OnBackForwardChanged), data);
 
@@ -1827,11 +1918,74 @@ uint32_t Create(uint32_t window_id, void* overlay_ptr,
   gtk_widget_set_no_show_all(GTK_WIDGET(view), TRUE);
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), GTK_WIDGET(view));
   gtk_widget_set_visible(GTK_WIDGET(view), options.visible);
+  return view;
+}
 
+// The window's GtkOverlay (WebKitGTKBackend's), for a popup's window.
+std::function<GtkWidget*(uint32_t)>& OverlayLookup() {
+  static auto* lookup = new std::function<GtkWidget*(uint32_t)>();
+  return *lookup;
+}
+
+}  // namespace
+
+uint32_t Create(uint32_t window_id, void* overlay_ptr,
+                const WebViewOptions& options, laufey_webview_event_fn on_event,
+                void* user_data, int32_t* status_out) {
+  GtkWidget* overlay = static_cast<GtkWidget*>(overlay_ptr);
+  if (!overlay || !GTK_IS_OVERLAY(overlay)) {
+    *status_out = LAUFEY_WEBVIEW_NO_WINDOW;
+    return 0;
+  }
+  uint32_t id = WebViewSinks::Instance().Add(window_id, on_event, user_data);
+  if (!id) {
+    *status_out = LAUFEY_WEBVIEW_LIMIT;
+    return 0;
+  }
+  WebKitWebView* view = MakeView(id, window_id, overlay, nullptr, options);
   webkit_web_view_load_uri(view, options.url.c_str());
   *status_out = LAUFEY_WEBVIEW_OK;
   return id;
 }
+
+void SetOverlayLookup(std::function<GtkWidget*(uint32_t window_id)> lookup) {
+  OverlayLookup() = std::move(lookup);
+}
+
+namespace {
+
+GtkWidget* OpenPopupWindow(ChildView* opener, const std::string& url) {
+  if (!laufey_common::IsAllowedWebViewNavigation(url) ||
+      !WebViewSinks::Instance().CanAddPopup(opener->id) || !OverlayLookup())
+    return nullptr;
+  // WebKit tells the page's window features only at ready-to-show
+  // (OnReadyToShow places the window then).
+  uint32_t window_id = laufey_common::CreateWebViewPopupWindow(
+      laufey_common::WebViewPopupGeometry());
+  if (!window_id)
+    return nullptr;
+  GtkWidget* overlay = OverlayLookup()(window_id);
+  uint32_t opener_id = opener->id;
+  WebKitWebView* related = opener->view;
+  uint32_t id =
+      overlay ? WebViewSinks::Instance().AddPopup(window_id, opener_id) : 0;
+  if (!id) {
+    laufey_common::CloseWebViewPopupWindow(window_id);
+    return nullptr;
+  }
+  WebViewOptions options = opener->options;
+  options.url = url;
+  options.bounds = {};
+  options.visible = false;  // until ready-to-show
+  options.popup_window = true;
+  WebKitWebView* view = MakeView(id, window_id, overlay, related, options);
+  Emit(opener_id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+       laufey_common::WebViewPopupWindowJson(url, window_id, id));
+  // "create" hands WebKit a floating reference; ours (MakeView's) stays.
+  return GTK_WIDGET(view);
+}
+
+}  // namespace
 
 bool SetBounds(uint32_t id, double x, double y, double width, double height) {
   ChildView* v = Find(id);
@@ -1968,7 +2122,9 @@ bool Restack(const std::vector<uint32_t>& bottom_to_top) {
   return all;
 }
 
-bool Close(uint32_t id) {
+namespace {
+
+bool CloseView(uint32_t id, bool close_popup_window) {
   if (!Find(id))
     return false;
   // Its downloads and permission requests end before CLOSED ("cancelled").
@@ -2002,7 +2158,16 @@ bool Close(uint32_t id) {
   g_object_unref(v.content_manager);
   g_object_unref(v.overlay);
   WebViewSinks::Instance().Close(id);
+  // A popup's window goes with it, unless the window is what is closing.
+  if (v.options.popup_window && close_popup_window)
+    laufey_common::CloseWebViewPopupWindow(v.window_id);
   return true;
+}
+
+}  // namespace
+
+bool Close(uint32_t id) {
+  return CloseView(id, true);
 }
 
 bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys) {
@@ -2081,7 +2246,7 @@ void CloseAllForWindow(uint32_t window_id) {
       ids.push_back(kv.first);
   }
   for (uint32_t id : ids)
-    Close(id);
+    CloseView(id, false);
 }
 
 bool TakeKeyBeforeMenu(GtkWidget* focus, void* event_ptr) {

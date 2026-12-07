@@ -9,6 +9,7 @@
 #define LAUFEY_CHILD_WEBVIEW_LINUX_H_
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@ uint32_t Create(uint32_t window_id, void* overlay,
                 const laufey_common::WebViewOptions& options,
                 laufey_webview_event_fn on_event, void* user_data,
                 int32_t* status_out);
+// A popup's view ("allowPopups": "window") keeps filling its window.
 bool SetBounds(uint32_t id, double x, double y, double width, double height);
 bool SetVisible(uint32_t id, bool visible);
 int32_t Navigate(uint32_t id, const std::string& url);
@@ -43,6 +45,7 @@ void Capture(uint32_t id, int32_t format, int32_t quality, double scale,
              laufey_webview_capture_fn callback, void* user_data);
 // Orders the window's views bottom to top.
 bool Restack(const std::vector<uint32_t>& bottom_to_top);
+// A popup's view closes its window too.
 bool Close(uint32_t id);
 // Replaces the view's "forwardKeys" (canonical forms).
 bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys);
@@ -51,8 +54,12 @@ bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys);
 int32_t DownloadControl(uint32_t id, uint32_t download_id, int32_t action,
                         const std::string& path);
 int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
-// The window is closing: close its views (each fires CLOSED).
+// The window is closing: close its views (each fires CLOSED; a popup's view
+// leaves its window to the close under way).
 void CloseAllForWindow(uint32_t window_id);
+// "allowPopups": "window": how a popup's view finds its new window's
+// GtkOverlay (or nullptr). The backend sets it once; GTK thread.
+void SetOverlayLookup(std::function<GtkWidget*(uint32_t window_id)> lookup);
 // Whether `widget` is a child web view or inside one: its keys belong to that
 // view's page, never to the window's own keyboard events. GTK thread.
 bool OwnsWidget(GtkWidget* widget);

@@ -51,6 +51,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -704,6 +705,12 @@ void ApplyFrame(ChildView* v) {
   NSView* parent = v->view.superview;
   if (!parent)
     return;
+  if (v->options.popup_window) {
+    // A popup's view fills its window's page, and follows its size.
+    v->view.frame = parent.bounds;
+    v->view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    return;
+  }
   v->view.frame = FrameFor(parent, v->bounds);
   // Keep the top-left corner where it is when the window resizes.
   v->view.autoresizingMask =
@@ -1100,6 +1107,15 @@ API_AVAILABLE(macos(11.3))
 
 @end
 
+namespace laufey_child_webview_mac {
+// "allowPopups": "window": a popup's view in a new window, made from the
+// configuration WebKit gave (so the page keeps window.opener); nil when none
+// could open (a URL the view could not load, the popup limit, no window).
+WKWebView* OpenPopupWindow(ChildView* opener,
+                           WKWebViewConfiguration* configuration,
+                           const std::string& url, WKWindowFeatures* features);
+}  // namespace laufey_child_webview_mac
+
 @interface LaufeyChildWebViewDelegate
     : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 @property(nonatomic, assign) uint32_t viewId;
@@ -1117,8 +1133,12 @@ API_AVAILABLE(macos(11.3))
   if (!v)
     return;
   if ([keyPath isEqualToString:@"title"]) {
+    std::string title = Utf8(v->view.title);
+    // A popup's window is titled after its page.
+    if (v->options.popup_window)
+      laufey_common::SetWebViewPopupWindowTitle(v->window_id, title);
     Emit(v->id, LAUFEY_WEBVIEW_EVENT_TITLE,
-         laufey_common::WebViewTitleJson(Utf8(v->view.title)));
+         laufey_common::WebViewTitleJson(title));
   } else {
     ScheduleUrlEvent(v->id);
   }
@@ -1335,12 +1355,33 @@ API_AVAILABLE(macos(11.3))
     case laufey_common::WebViewPopups::kBrowser:
       OpenInBrowser(url);
       break;
+    case laufey_common::WebViewPopups::kWindow:
+      // A view of its own in a new window: WebKit loads the request there,
+      // and the page keeps window.opener.
+      if (WKWebView* opened = laufey_child_webview_mac::OpenPopupWindow(
+              v, configuration, url, features))
+        return opened;
+      [[fallthrough]];  // none could open: refused as under "deny"
     case laufey_common::WebViewPopups::kDeny:
-      Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
-           laufey_common::WebViewNewWindowJson(url, popup));
+      if (ChildView* still = Find(self.viewId))
+        Emit(still->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+             laufey_common::WebViewNewWindowJson(url, popup));
       break;
   }
   return nil;  // no second web view: the page's window.open() gets null
+}
+
+// The page called window.close(): a popup's view closes with its window
+// (WebKit asks only of a view a script opened).
+- (void)webViewDidClose:(WKWebView*)webView {
+  ChildView* v = Find(self.viewId);
+  if (!v || !v->options.popup_window)
+    return;
+  uint32_t id = v->id;
+  // Not inside the view's own delegate call: from the queue.
+  dispatch_async(dispatch_get_main_queue(), ^{
+    laufey_child_webview_mac::Close(id);
+  });
 }
 
 - (void)webView:(WKWebView*)webView
@@ -1590,6 +1631,9 @@ uint32_t Capabilities() {
     caps |= LAUFEY_WEBVIEW_CAP_PERMISSION_PROMPTS |
             LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS;
   }
+  // "allowPopups": "window": createWebViewWithConfiguration's popup view in
+  // a window of its own (OpenPopupWindow).
+  caps |= LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS;
   // WKDownload (API 59). No LAUFEY_WEBVIEW_CAP_DOWNLOAD_PAUSE: a WKDownload
   // can only be cancelled with resume data, which resumes only where the
   // server allows ranges, so a pause could lose the download.
@@ -1611,6 +1655,171 @@ uint32_t Capabilities() {
   return caps;
 }
 
+namespace {
+
+// A view's WKWebView, set up and recorded under `id` (the sink already
+// added), not yet in a window. `base`: the configuration WebKit gave a popup
+// (its store, process pool and opener), else a new one for the partition.
+LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
+                             WKWebViewConfiguration* base,
+                             const WebViewOptions& options) {
+  WKWebViewConfiguration* config = base;
+  if (!config) {
+    config = [[WKWebViewConfiguration alloc] init];
+    config.websiteDataStore = StoreFor(options.partition);
+  } else {
+    // A popup's own scripts and handlers (the opener's report to it).
+    config.userContentController = [[WKUserContentController alloc] init];
+  }
+  LaufeyChildWebViewDelegate* delegate =
+      [[LaufeyChildWebViewDelegate alloc] init];
+  delegate.viewId = id;
+  WKUserScript* shim = [[WKUserScript alloc]
+        initWithSource:kConsoleShim
+         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+      forMainFrameOnly:YES];
+  [config.userContentController addUserScript:shim];
+  [config.userContentController addScriptMessageHandler:delegate
+                                                   name:kConsoleHandler];
+  NSString* menu = [kContextMenuShim
+      stringByAppendingString:options.app_context_menu ? @"(true);"
+                                                       : @"(false);"];
+  [config.userContentController
+      addUserScript:
+          [[WKUserScript alloc]
+                initWithSource:menu
+                 injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+              forMainFrameOnly:NO]];
+  [config.userContentController addScriptMessageHandler:delegate
+                                                   name:kContextMenuHandler];
+  if (!options.clipboard_read || !options.clipboard_write) {
+    NSString* clip = [kClipboardShim
+        stringByAppendingFormat:@"(%@, %@);",
+                                options.clipboard_read ? @"true" : @"false",
+                                options.clipboard_write ? @"true" : @"false"];
+    [config.userContentController
+        addUserScript:
+            [[WKUserScript alloc]
+                  initWithSource:clip
+                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                forMainFrameOnly:NO]];
+  }
+  if (options.clipboard_read) {
+    // Reads without WebKit's Paste callout (the private preferences wry
+    // sets too; absent ones are skipped).
+    for (NSString* key in
+         @[ @"javaScriptCanAccessClipboard", @"DOMPasteAllowed" ]) {
+      @try {
+        [config.preferences setValue:@YES forKey:key];
+      } @catch (NSException*) {
+      }
+    }
+  }
+  // "allowPopups": "window": only a popup a user action started opens one
+  // (WebKit's default on macOS lets a page open them at will).
+  if (options.popups == laufey_common::WebViewPopups::kWindow)
+    config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+  // Web Inspector before macOS 13.3 (`inspectable` below after it), as for
+  // the window's page.
+  @try {
+    [config.preferences setValue:@(laufey_common::LaunchInspectable())
+                          forKey:@"developerExtrasEnabled"];
+  } @catch (NSException*) {
+  }
+
+  LaufeyChildWebView* view =
+      [[LaufeyChildWebView alloc] initWithFrame:NSZeroRect
+                                  configuration:config];
+  view.laufeyViewId = id;
+  // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
+  laufey_webauthn_mac::Attach((__bridge void*)view, window_id, id);
+  view.navigationDelegate = delegate;
+  view.UIDelegate = delegate;
+  if (!options.user_agent.empty())
+    view.customUserAgent = NS(options.user_agent);
+  // Web Inspector follows the app's own page (LAUFEY_INSPECTABLE).
+  if (@available(macOS 13.3, *))
+    view.inspectable = laufey_common::LaunchInspectable();
+  for (NSString* key in @[ @"title", @"URL", @"canGoBack", @"canGoForward" ])
+    [view addObserver:delegate forKeyPath:key options:0 context:nullptr];
+
+  ChildView& v = Views()[id];
+  v.id = id;
+  v.window_id = window_id;
+  v.view = view;
+  v.delegate = delegate;
+  v.options = options;
+  v.bounds = options.bounds;
+  v.visible = options.visible;
+  return view;
+}
+
+void AddToPage(ChildView* v, NSView* page_view) {
+  KeepPageMovesOffChildren(page_view);
+  [page_view addSubview:v->view];
+  ApplyFrame(v);
+  v->view.hidden = !v->visible;
+}
+
+// The window's page WKWebView (WKWebViewBackend's), for a popup's window.
+std::function<void*(uint32_t)>& PageViewLookup() {
+  static auto* lookup = new std::function<void*(uint32_t)>();
+  return *lookup;
+}
+
+}  // namespace
+
+WKWebView* OpenPopupWindow(ChildView* opener,
+                           WKWebViewConfiguration* configuration,
+                           const std::string& url, WKWindowFeatures* features) {
+  if (!laufey_common::IsAllowedWebViewNavigation(url) ||
+      !WebViewSinks::Instance().CanAddPopup(opener->id) || !PageViewLookup())
+    return nil;
+  laufey_common::WebViewPopupFeatures f;
+  f.has_x = features.x != nil;
+  f.x = features.x.doubleValue;
+  f.has_y = features.y != nil;
+  f.y = features.y.doubleValue;
+  f.has_width = features.width != nil;
+  f.width = features.width.doubleValue;
+  f.has_height = features.height != nil;
+  f.height = features.height.doubleValue;
+  uint32_t window_id = laufey_common::CreateWebViewPopupWindow(
+      laufey_common::WebViewPopupWindowGeometry(f));
+  if (!window_id)
+    return nil;
+  uint32_t opener_id = opener->id;
+  uint32_t id = WebViewSinks::Instance().AddPopup(window_id, opener_id);
+  if (!id) {
+    laufey_common::CloseWebViewPopupWindow(window_id);
+    return nil;
+  }
+  WebViewOptions options = opener->options;
+  options.url = url;
+  options.bounds = {};
+  options.visible = true;
+  options.popup_window = true;
+  LaufeyChildWebView* view = MakeView(id, window_id, configuration, options);
+  Emit(opener_id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+       laufey_common::WebViewPopupWindowJson(url, window_id, id));
+  // The window is built by a main-queue block CreateWindowEx queued: this one
+  // runs after it.
+  dispatch_async(dispatch_get_main_queue(), ^{
+    ChildView* v = Find(id);
+    if (!v)
+      return;
+    NSView* page = (__bridge NSView*)PageViewLookup()(window_id);
+    if (!page) {
+      laufey_child_webview_mac::Close(id);  // the window never opened
+      return;
+    }
+    AddToPage(v, page);
+    if (NSWindow* window = page.window)
+      [window makeFirstResponder:v->view];
+  });
+  return view;
+}
+
 uint32_t Create(uint32_t window_id, void* page_view_ptr,
                 const WebViewOptions& options, laufey_webview_event_fn on_event,
                 void* user_data, int32_t* status_out) {
@@ -1625,89 +1834,8 @@ uint32_t Create(uint32_t window_id, void* page_view_ptr,
     return 0;
   }
   @autoreleasepool {
-    WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
-    config.websiteDataStore = StoreFor(options.partition);
-    LaufeyChildWebViewDelegate* delegate =
-        [[LaufeyChildWebViewDelegate alloc] init];
-    delegate.viewId = id;
-    WKUserScript* shim = [[WKUserScript alloc]
-          initWithSource:kConsoleShim
-           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-        forMainFrameOnly:YES];
-    [config.userContentController addUserScript:shim];
-    [config.userContentController addScriptMessageHandler:delegate
-                                                     name:kConsoleHandler];
-    NSString* menu = [kContextMenuShim
-        stringByAppendingString:options.app_context_menu ? @"(true);"
-                                                         : @"(false);"];
-    [config.userContentController
-        addUserScript:
-            [[WKUserScript alloc]
-                  initWithSource:menu
-                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                forMainFrameOnly:NO]];
-    [config.userContentController addScriptMessageHandler:delegate
-                                                     name:kContextMenuHandler];
-    if (!options.clipboard_read || !options.clipboard_write) {
-      NSString* clip = [kClipboardShim
-          stringByAppendingFormat:@"(%@, %@);",
-                                  options.clipboard_read ? @"true" : @"false",
-                                  options.clipboard_write ? @"true" : @"false"];
-      [config.userContentController
-          addUserScript:
-              [[WKUserScript alloc]
-                    initWithSource:clip
-                     injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                  forMainFrameOnly:NO]];
-    }
-    if (options.clipboard_read) {
-      // Reads without WebKit's Paste callout (the private preferences wry
-      // sets too; absent ones are skipped).
-      for (NSString* key in
-           @[ @"javaScriptCanAccessClipboard", @"DOMPasteAllowed" ]) {
-        @try {
-          [config.preferences setValue:@YES forKey:key];
-        } @catch (NSException*) {
-        }
-      }
-    }
-    // Web Inspector before macOS 13.3 (`inspectable` below after it), as for
-    // the window's page.
-    @try {
-      [config.preferences setValue:@(laufey_common::LaunchInspectable())
-                            forKey:@"developerExtrasEnabled"];
-    } @catch (NSException*) {
-    }
-
-    LaufeyChildWebView* view =
-        [[LaufeyChildWebView alloc] initWithFrame:NSZeroRect
-                                    configuration:config];
-    view.laufeyViewId = id;
-    // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
-    laufey_webauthn_mac::Attach((__bridge void*)view, window_id, id);
-    view.navigationDelegate = delegate;
-    view.UIDelegate = delegate;
-    if (!options.user_agent.empty())
-      view.customUserAgent = NS(options.user_agent);
-    // Web Inspector follows the app's own page (LAUFEY_INSPECTABLE).
-    if (@available(macOS 13.3, *))
-      view.inspectable = laufey_common::LaunchInspectable();
-    for (NSString* key in @[ @"title", @"URL", @"canGoBack", @"canGoForward" ])
-      [view addObserver:delegate forKeyPath:key options:0 context:nullptr];
-
-    ChildView& v = Views()[id];
-    v.id = id;
-    v.window_id = window_id;
-    v.view = view;
-    v.delegate = delegate;
-    v.options = options;
-    v.bounds = options.bounds;
-    v.visible = options.visible;
-    KeepPageMovesOffChildren(page_view);
-    [page_view addSubview:view];
-    ApplyFrame(&v);
-    view.hidden = !options.visible;
-
+    LaufeyChildWebView* view = MakeView(id, window_id, nil, options);
+    AddToPage(Find(id), page_view);
     NSURL* url = [NSURL URLWithString:NS(options.url)];
     if (url)
       [view loadRequest:[NSURLRequest requestWithURL:url]];
@@ -1716,11 +1844,15 @@ uint32_t Create(uint32_t window_id, void* page_view_ptr,
   return id;
 }
 
+void SetPageViewLookup(std::function<void*(uint32_t window_id)> lookup) {
+  PageViewLookup() = std::move(lookup);
+}
+
 bool SetBounds(uint32_t id, double x, double y, double width, double height) {
   ChildView* v = Find(id);
   if (!v)
     return false;
-  v->bounds = {x, y, width, height};
+  v->bounds = {x, y, width, height};  // a popup's keeps filling its window
   ApplyFrame(v);
   return true;
 }
@@ -2025,7 +2157,9 @@ bool Restack(const std::vector<uint32_t>& bottom_to_top) {
   return true;
 }
 
-bool Close(uint32_t id) {
+namespace {
+
+bool CloseView(uint32_t id, bool close_popup_window) {
   auto it = Views().find(id);
   if (it == Views().end())
     return false;
@@ -2050,7 +2184,16 @@ bool Close(uint32_t id) {
   CancelAppDownloadsOfView(id);
   CancelAppPermissionsOfView(id);
   WebViewSinks::Instance().Close(id);
+  // A popup's window goes with it, unless the window is what is closing.
+  if (v.options.popup_window && close_popup_window)
+    laufey_common::CloseWebViewPopupWindow(v.window_id);
   return true;
+}
+
+}  // namespace
+
+bool Close(uint32_t id) {
+  return CloseView(id, true);
 }
 
 bool SetZoom(uint32_t view_id, double factor) {
@@ -2280,7 +2423,7 @@ void CloseAllForWindow(uint32_t window_id) {
       ids.push_back(kv.first);
   }
   for (uint32_t id : ids)
-    Close(id);
+    CloseView(id, false);
 }
 
 bool OwnsResponder(void* responder_ptr) {

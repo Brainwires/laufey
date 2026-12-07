@@ -30,13 +30,20 @@
 //     (WebViewDownloadAccepts), the SAVE path check
 //     (IsValidWebViewDownloadPath) and the progress throttle.
 //   - WebViewSinks: id allocation, each view's window and event sink, the
-//     per-window limit, and the exactly-once CLOSED.
+//     per-window limit, and the exactly-once CLOSED; popup views
+//     ("allowPopups": "window") reporting through their opener's sink.
+//   - Popup windows: WebViewPopupWindowGeometry (window features to a
+//     window), the NEW_WINDOW "popup-window" JSON, and the backend's
+//     WebViewPopupWindowHost (how an engine opens / closes a popup's window).
+//   - WebViewChromiumLinkClickDisposition: CEF's link-click dispositions,
+//     checked against the input laufey saw.
 
 #ifndef LAUFEY_WEBVIEW_H_
 #define LAUFEY_WEBVIEW_H_
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -48,7 +55,9 @@
 
 namespace laufey_common {
 
-enum class WebViewPopups { kSameView, kBrowser, kDeny };
+// kWindow: a popup opens in a new top-level window of the app's, hosting a
+// view of the opener's partition (LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS).
+enum class WebViewPopups { kSameView, kBrowser, kDeny, kWindow };
 // kApp (API 59): the app decides each download / permission request from the
 // view's DOWNLOAD / PERMISSION_REQUEST events.
 enum class WebViewDownloads { kDeny, kAsk, kBrowser, kApp };
@@ -78,6 +87,12 @@ struct WebViewOptions {
   // "forwardKeys", each in its canonical form (CanonicalAccelerator), with
   // its leading '!' when it goes before the app menu's accelerators.
   std::vector<std::string> forward_keys;
+  // Not an option (never parsed): the view is a popup's, alone in the window
+  // laufey opened for it ("allowPopups": "window"). It fills the window's
+  // page area whatever its bounds say, the window's title follows its page,
+  // the page's window.close() closes the window, and closing the view closes
+  // the window.
+  bool popup_window = false;
 };
 
 // "forwardKeys" limits: entries, and characters per entry.
@@ -104,10 +119,11 @@ int32_t ParseWebViewOptions(const std::string& json, WebViewOptions* out,
                             std::string* error);
 
 // LAUFEY_WEBVIEW_OK, or LAUFEY_WEBVIEW_INVALID with a message when the
-// options ask for "downloads": "app" or "permissions": "app" and
-// `capabilities` (the backend's webview_capabilities) lacks
-// LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS / _PERMISSION_REQUESTS: an app that
-// meant to decide them itself must never get the engine's default instead.
+// options ask for "downloads": "app", "permissions": "app" or "allowPopups":
+// "window" and `capabilities` (the backend's webview_capabilities) lacks
+// LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS / _PERMISSION_REQUESTS / _POPUP_WINDOWS:
+// an app that meant to decide them itself (or to get its popups as windows)
+// must never get the engine's default instead.
 // Every backend calls it right after ParseWebViewOptions.
 int32_t CheckWebViewOptionsSupported(const WebViewOptions& options,
                                      uint32_t capabilities, std::string* error);
@@ -190,6 +206,107 @@ std::string WebViewNewWindowJson(const std::string& url,
 // A refused popup: "popup" when the page asked for window features, "tab"
 // otherwise.
 std::string WebViewNewWindowJson(const std::string& url, bool popup);
+
+// CEF (Chromium) names the disposition of every popup / new-tab request,
+// but says NEW_FOREGROUND_TAB for a plain target=_blank click as well as for
+// a Ctrl+Shift one, so its word is checked against the input laufey saw:
+// `chromium` is what Chromium said, `user_gesture` whether a user action
+// started it, and `primary` / `shift` / `middle` the modifiers and button of
+// the click (or the keys held now). The tab disposition of a link the user
+// opened elsewhere (as WebViewLinkClickDisposition), or nullptr for anything
+// else (a popup, which the view's allowPopups decides):
+//   - NEW_BACKGROUND_TAB comes only from such a click: background-tab, or
+//     foreground-tab when Shift was seen;
+//   - NEW_FOREGROUND_TAB is one only when the input says so (a primary
+//     modifier, or the middle button, with Shift);
+//   - any other disposition, or no user gesture, is never one.
+enum class WebViewChromiumDisposition {
+  kForegroundTab,
+  kBackgroundTab,
+  kOther
+};
+const char* WebViewChromiumLinkClickDisposition(
+    WebViewChromiumDisposition chromium, bool user_gesture, bool primary,
+    bool shift, bool middle);
+
+// --- Popup windows ("allowPopups": "window") --------------------------------
+
+constexpr const char* kWebViewNewWindowPopupWindow = "popup-window";
+// A popup window's content size without (or outside) the page's window
+// features, in CSS pixels.
+constexpr int kWebViewPopupDefaultWidth = 800;
+constexpr int kWebViewPopupDefaultHeight = 600;
+constexpr int kWebViewPopupMinSize = 100;
+constexpr int kWebViewPopupMaxSize = 8192;
+// The most popup views open at once under one view create_webview made (its
+// popups, theirs, ...); one more is refused like a popup under "deny".
+constexpr size_t kMaxWebViewPopupWindows = 16;
+
+// The page's window features (window.open's width / height / left / top),
+// each where it was given.
+struct WebViewPopupFeatures {
+  bool has_x = false;
+  bool has_y = false;
+  bool has_width = false;
+  bool has_height = false;
+  double x = 0;
+  double y = 0;
+  double width = 0;
+  double height = 0;
+};
+
+// The window a popup opens in: its content size (the features' size, else
+// the default; each clamped to kWebViewPopupMinSize..kWebViewPopupMaxSize)
+// and, when the page gave left or top, its position on the screen (the other
+// one 0; each clamped to +-kWebViewPopupMaxPosition).
+struct WebViewPopupGeometry {
+  int width = kWebViewPopupDefaultWidth;
+  int height = kWebViewPopupDefaultHeight;
+  bool has_position = false;
+  int x = 0;
+  int y = 0;
+};
+constexpr int kWebViewPopupMaxPosition = 100000;
+WebViewPopupGeometry WebViewPopupWindowGeometry(const WebViewPopupFeatures& f);
+
+// NEW_WINDOW for a popup that opened in a window of its own:
+// {"url", "disposition": "popup-window", "windowId", "webviewId"}.
+std::string WebViewPopupWindowJson(const std::string& url, uint32_t window_id,
+                                   uint32_t webview_id);
+// A popup view's CLOSED: {"openerId": n} (the view that opened it), which
+// tells the embedder this CLOSED does not end the sink's user_data.
+std::string WebViewPopupClosedJson(uint32_t opener_id);
+
+// How a backend opens and closes the window of a popup ("allowPopups":
+// "window"). The backend's runtime loader sets it once; the engines' child
+// view code calls it on the UI thread. Unset members: no popup windows
+// (CreateWebViewPopupWindow answers 0).
+struct WebViewPopupWindowHost {
+  // Allocates a window id and creates an ordinary top-level window (as
+  // create_window does) with `geometry`'s content size, moved to its
+  // position when it has one, and shown. The window's page stays blank (the
+  // popup's view covers it). 0: refused (the app is quitting). Where the
+  // backend builds windows asynchronously (WKWebView) the window may exist
+  // only once the UI thread's queue has run past the call.
+  std::function<uint32_t(const WebViewPopupGeometry& geometry)> create_window;
+  // close_window for it (the close the app would make).
+  std::function<void(uint32_t window_id)> close_window;
+  // set_title for it.
+  std::function<void(uint32_t window_id, const std::string& title)> set_title;
+  // Sizes (content size) and, when it has a position, moves it: for an
+  // engine that learns the page's window features only once the window is
+  // open (WebKitGTK's ready-to-show).
+  std::function<void(uint32_t window_id, const WebViewPopupGeometry& geometry)>
+      place_window;
+};
+void SetWebViewPopupWindowHost(WebViewPopupWindowHost host);
+// 0 when no host is set or it refused.
+uint32_t CreateWebViewPopupWindow(const WebViewPopupGeometry& geometry);
+void CloseWebViewPopupWindow(uint32_t window_id);
+void SetWebViewPopupWindowTitle(uint32_t window_id, const std::string& title);
+void PlaceWebViewPopupWindow(uint32_t window_id,
+                             const WebViewPopupGeometry& geometry);
+bool HasWebViewPopupWindowHost();
 std::string WebViewFindResultJson(int matches, int active_match);
 
 struct WebViewContextMenuFields {
@@ -501,6 +618,23 @@ class WebViewSinks {
   // Drops an id without an event (a creation that failed after Add).
   void Abandon(uint32_t webview_id);
 
+  // A popup view ("allowPopups": "window") that `opener_id` opened, in the
+  // popup's window `window_id`. It has no sink of its own: its events go to
+  // the sink of the view create_webview made at the root of its openers (the
+  // owner) with the popup's own id, while that view is open; after the
+  // owner's CLOSED nothing of the popup's is sent. Its own CLOSED carries
+  // WebViewPopupClosedJson(opener_id) (not "{}"). 0 when the opener is
+  // unknown, when the owner already has kMaxWebViewPopupWindows popups open,
+  // or when the window is full.
+  uint32_t AddPopup(uint32_t window_id, uint32_t opener_id);
+  // Whether AddPopup would take one more popup of `opener_id` (its owner is
+  // open and below the limit), so an engine opens no window in vain.
+  bool CanAddPopup(uint32_t opener_id);
+  // Whether `webview_id` is a popup view (AddPopup's).
+  bool IsPopup(uint32_t webview_id);
+  // The popup views open under `owner_id` (a create_webview view).
+  size_t PopupCount(uint32_t owner_id);
+
   // Stacking among a window's views (webview_set_z_order): Add gives one
   // more than the window's highest. False for an unknown id.
   bool SetZOrder(uint32_t webview_id, int32_t z_order);
@@ -519,7 +653,15 @@ class WebViewSinks {
     laufey_webview_event_fn fn;
     void* user_data;
     int32_t z_order;
+    // A popup's: the view whose sink it reports through, and its opener;
+    // 0 for a view create_webview made.
+    uint32_t owner = 0;
+    uint32_t opener = 0;
   };
+  uint32_t AddLocked(uint32_t window_id, laufey_webview_event_fn fn,
+                     void* user_data);
+  // The open owner of `opener_id`'s popups if it may take one more, else 0.
+  uint32_t PopupOwnerLocked(uint32_t opener_id);
   std::recursive_mutex mu_;
   std::map<uint32_t, Sink> sinks_;
   uint32_t next_id_ = 1;

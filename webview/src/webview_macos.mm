@@ -1834,7 +1834,14 @@ int NSButtonToLaufey(NSInteger buttonNumber) {
 
 // --- WKWebViewBackend implementation ---
 
-WKWebViewBackend::WKWebViewBackend() {}
+WKWebViewBackend::WKWebViewBackend() {
+  // "allowPopups": "window": a popup's view finds its new window's page.
+  laufey_child_webview_mac::SetPageViewLookup([this](uint32_t window_id) {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    MacWindowState* state = GetWindow(window_id);
+    return state ? (__bridge void*)state->webview : nullptr;
+  });
+}
 
 WKWebViewBackend::~WKWebViewBackend() {
   RemoveGlobalMonitors();

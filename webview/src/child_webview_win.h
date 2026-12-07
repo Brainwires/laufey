@@ -64,6 +64,7 @@ void Fail(uint32_t id, const std::string& message);
 // before create_webview returned).
 void Abandon(uint32_t id);
 
+// A popup's view ("allowPopups": "window") keeps filling its window.
 bool SetBounds(uint32_t id, double x, double y, double width, double height);
 bool SetVisible(uint32_t id, bool visible);
 int32_t Navigate(uint32_t id, const std::string& url);
@@ -77,6 +78,7 @@ void Capture(uint32_t id, int32_t format, int32_t quality, double scale,
              laufey_webview_capture_fn callback, void* user_data);
 // Orders the window's views bottom to top.
 bool Restack(const std::vector<uint32_t>& bottom_to_top);
+// A popup's view closes its window too.
 bool Close(uint32_t id);
 // Replaces the view's "forwardKeys" (canonical forms).
 bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys);
@@ -102,8 +104,12 @@ int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
 
 // The window resized or changed its scale: lays its views out again.
 void RelayoutForWindow(uint32_t window_id);
-// The window is closing: closes its views (each fires CLOSED).
+// The window is closing: closes its views (each fires CLOSED; a popup's view
+// leaves its window to the close under way).
 void CloseAllForWindow(uint32_t window_id);
+// "allowPopups": "window": how a popup's view finds its new window's HWND
+// (or nullptr). The backend sets it once; UI thread.
+void SetWindowLookup(std::function<HWND(uint32_t window_id)> lookup);
 
 }  // namespace laufey_child_webview_win
 

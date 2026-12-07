@@ -92,14 +92,14 @@ A web view is a browsing context of its own:
 
 ## Popups, downloads and permissions
 
-| Option        | Values                                                                                                                                                                      |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `allowPopups` | `"same-view"` (default): the popup's URL loads in the view. `"browser"`: it opens in the OS browser. `"deny"`: nothing opens and a `NEW_WINDOW` event says what was asked.  |
-| `downloads`   | `"deny"` (default), `"ask"` (a save panel; WebView2's own download UI), `"browser"` (the URL opens in the OS browser), `"app"` (API 59: the app decides, below).            |
-| `permissions` | `"deny"` (default: refused without a prompt), `"ask"` (the engine's prompt, or a message dialog naming the origin on CEF and WebKitGTK), `"app"` (API 59: the app answers). |
+| Option        | Values                                                                                                                                                                                                                                          |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `allowPopups` | `"same-view"` (default): the popup's URL loads in the view. `"browser"`: it opens in the OS browser. `"deny"`: nothing opens and a `NEW_WINDOW` event says what was asked. `"window"`: it opens in a new window with a view of its own (below). |
+| `downloads`   | `"deny"` (default), `"ask"` (a save panel; WebView2's own download UI), `"browser"` (the URL opens in the OS browser), `"app"` (API 59: the app decides, below).                                                                                |
+| `permissions` | `"deny"` (default: refused without a prompt), `"ask"` (the engine's prompt, or a message dialog naming the origin on CEF and WebKitGTK), `"app"` (API 59: the app answers).                                                                     |
 
-No second view is ever created for a popup: the page's `window.open()` returns
-`null`.
+Except under `"window"`, no second view is ever created for a popup: the page's
+`window.open()` returns `null`.
 
 A link the user opens elsewhere is never a popup: activating a link with Cmd
 (macOS) or Ctrl (Windows, Linux) held, or with the middle button, loads nothing
@@ -110,15 +110,72 @@ view could not load (`javascript:`, `mailto:`, ...) raises no event. WKWebView
 and WebKitGTK report the click's own modifiers and button; WebView2 does not, so
 laufey takes the keys held at the view's last mouse press (2 seconds at most
 before the request) and that press's button, or the keys held at the request for
-a keyboard activation (Ctrl+Enter). CEF reports such a click as a popup
-(`"tab"`) for now.
+a keyboard activation (Ctrl+Enter). CEF names a disposition for every popup and
+new-tab request (`OnBeforePopup`, and `OnOpenURLFromTab` for a link without a
+target), but Chromium says "new foreground tab" for a plain `target=_blank`
+click as well as for a Ctrl+Shift one, so laufey checks its word against the
+input it saw: the keys and button of the view's last mouse press (2 seconds at
+most before the request; the OS input hooks laufey already runs on each
+platform), the modifiers of the view's last keydown (Ctrl+Enter), and the keys
+held at the request (macOS, Windows). "New background tab" is always such a
+click; "new foreground tab" is one only when Shift was seen with Ctrl / Cmd or
+the middle button; a plain `target=_blank` click stays a popup.
 
-| `disposition`      | When                                                                   |
-| ------------------ | ---------------------------------------------------------------------- |
-| `"popup"`          | A refused popup (`allowPopups: "deny"`) that asked for window features |
-| `"tab"`            | Any other refused popup                                                |
-| `"background-tab"` | A link opened with Cmd / Ctrl or the middle button                     |
-| `"foreground-tab"` | The same with Shift held too                                           |
+| `disposition`      | When                                                                                    |
+| ------------------ | --------------------------------------------------------------------------------------- |
+| `"popup"`          | A refused popup (`allowPopups: "deny"`, or one `"window"` could not open) with features |
+| `"tab"`            | Any other refused popup                                                                 |
+| `"background-tab"` | A link opened with Cmd / Ctrl or the middle button                                      |
+| `"foreground-tab"` | The same with Shift held too                                                            |
+| `"popup-window"`   | A popup opened in a window of its own (`allowPopups: "window"`), with its ids           |
+
+## Popups in windows of their own
+
+With `"allowPopups": "window"` (`LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS`; an engine
+without it refuses the option as `LAUFEY_WEBVIEW_INVALID`) a popup the page
+opens with a user gesture (`window.open()`, a `target=_blank` link or form)
+opens as a browser would open it: in a new top-level window. laufey creates the
+window as `create_window` would (an id of the same series, closed with
+`close_window`, its close button going through the close-requested handler like
+any window's) and, filling its page area, a view of its own:
+
+- **The opener's settings.** The same partition (cookies and storage),
+  `downloads`, `permissions`, `userAgent`, `contextMenu`, `clipboardRead`,
+  `clipboardWrite`, `forwardKeys` and `allowPopups` (a popup's popup opens a
+  window too). The navigation rules are the same as any view's: none of the
+  window's guard, http(s) and `about:blank` only (a popup to another scheme is
+  refused).
+- **`window.opener`.** The popup's page is related to the opener's, as each
+  engine relates them: WKWebView's `createWebViewWithConfiguration` returns the
+  popup's view made from the configuration WebKit gave; WebView2's
+  `NewWindowRequested` is answered (`put_NewWindow`) with the popup's
+  `CoreWebView2`, made from the opener's environment and profile; WebKitGTK's
+  `create` returns a view made with `related-view`; CEF lets `OnBeforePopup`
+  create the popup's browser (the opener's request context) and lays its
+  `BrowserView` over the new window. OAuth-style flows that `postMessage` to the
+  opener work.
+- **Window features.** `width` / `height` give the window's content size
+  (default 800 x 600, each clamped to 100..8192); `left` / `top` its position on
+  the screen. WebKitGTK tells them only once the popup is ready to show, so its
+  window opens at the default size and is then resized and moved.
+- **Events.** The opener's `NEW_WINDOW` comes first:
+  `{"url", "disposition": "popup-window", "windowId", "webviewId"}`. Then the
+  popup view's events come to the opener's sink (the `on_event` and `user_data`
+  of the view `create_webview` made, for a popup's popup too) with the popup's
+  own id, and every `webview_*` call takes that id. The popup's `CLOSED` is
+  `{"openerId": n}` (the view that opened it), which does not end the sink's
+  `user_data`; the opener's own `CLOSED` (`{}`) still does, and after it nothing
+  of its popups is reported (they stay open until closed).
+- **Closing.** The window's title follows the popup's page. The page's
+  `window.close()` closes the window; closing the window (`close_window`, or the
+  user) closes the view; `webview_close` on the popup's view closes its window
+  too. `webview_set_bounds` changes nothing for it: it keeps filling the window.
+- **Refused** (a `NEW_WINDOW` `"popup"` / `"tab"`, as under `"deny"`): a popup
+  without a user gesture (WKWebView and WebKitGTK block those before laufey
+  hears of them, so no event), a URL the view could not load, a 17th popup open
+  at once under one `create_webview` view, and a window the app is quitting too
+  late to open. On CEF a popup's first request may still carry the engine's user
+  agent: `userAgent` is applied once its browser exists.
 
 ## Downloads the app decides (API 59)
 

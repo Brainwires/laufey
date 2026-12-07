@@ -246,8 +246,16 @@ static bool ResolveWindow(XIDeviceEvent* dev, uint32_t* out_wid, double* out_x,
   // Over a child web view the input is its page's (API 58), never the
   // window's mouse events.
   if (laufey_cef_child_webview::CoversScreenPixel(
-          static_cast<int>(dev->root_x), static_cast<int>(dev->root_y)))
+          static_cast<int>(dev->root_x), static_cast<int>(dev->root_y))) {
+    // The view keeps the press and the keys held, for the popup / new-tab
+    // request a link click may cause (button 2: the middle one).
+    if (dev->evtype == XI_ButtonPress && dev->detail >= 1 && dev->detail <= 3)
+      laufey_cef_child_webview::NoteMousePress(
+          static_cast<int>(dev->root_x), static_cast<int>(dev->root_y),
+          dev->detail == 2, (dev->mods.effective & ControlMask) != 0,
+          (dev->mods.effective & ShiftMask) != 0);
     return false;
+  }
 
   *out_wid = wid;
   *out_x = dev->event_x;

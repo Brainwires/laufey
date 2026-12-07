@@ -140,6 +140,9 @@ class LaufeyWindowDelegate : public CefWindowDelegate {
   // restore or fullscreen change.
   void OnWindowBoundsChanged(CefRefPtr<CefWindow> window,
                              const CefRect& new_bounds) override;
+  // Its child web views are placed again (a popup's keeps filling it).
+  void OnLayoutChanged(CefRefPtr<CefView> view,
+                       const CefRect& new_bounds) override;
   void OnWindowFullscreenTransition(CefRefPtr<CefWindow> window,
                                     bool is_completed) override;
 
