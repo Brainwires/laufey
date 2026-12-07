@@ -670,6 +670,16 @@ class LaufeyBackend {
     return LAUFEY_WEBVIEW_INVALID;
   }
 
+  // --- Platform authenticator (API >= 64) ---
+  // The native window user verification is owned by, for `window_id` (not
+  // 0): false when there is no such window. The default names none (macOS's
+  // and polkit's prompts take no window); WebView2 overrides it with the
+  // HWND Windows Hello's dialog belongs to.
+  virtual bool UserVerificationWindow(uint32_t /*window_id*/, void** native) {
+    *native = nullptr;
+    return true;
+  }
+
   // --- Passkeys (API >= 37) ---
   // The macOS and Windows backends override both with laufey_passkey.h
   // (backend-common, which iOS doesn't link). The defaults are the answer of

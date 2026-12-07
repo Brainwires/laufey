@@ -772,4 +772,11 @@ void* PasskeyLinuxLibraryHandleForTesting() {
   return LoadShim().handle;
 }
 
+void* PasskeyLinuxLibraryHandle(std::string* error) {
+  const Shim& shim = LoadShim();
+  if (!shim.handle && error)
+    *error = shim.error;
+  return shim.handle;
+}
+
 }  // namespace laufey_common

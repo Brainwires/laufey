@@ -455,6 +455,10 @@ void SetPasskeyLinuxUiForTesting(const PasskeyLinuxUi* ui);
 void SetPasskeyLinuxLibraryForTesting(const std::string& path);
 // The loaded library's dlopen() handle (null when it isn't loaded).
 void* PasskeyLinuxLibraryHandleForTesting();
+// liblaufey_webauthn.so's dlopen() handle for its other entry points (the
+// platform authenticator's software keys), loaded on first use; null with
+// why in `error` when it isn't there.
+void* PasskeyLinuxLibraryHandle(std::string* error);
 #endif
 
 #ifdef _WIN32

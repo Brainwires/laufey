@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 63;
+pub const LAUFEY_API_VERSION: u32 = 64;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1144,6 +1144,62 @@ pub struct LaufeyBackendApi {
   >,
   pub webauthn_provider_respond:
     Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> i32>,
+  // --- Platform authenticator (API >= 64); NULL on Winit.
+  pub authenticator_capabilities:
+    Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> u32>,
+  pub verify_user: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      u32,
+      *const c_char,
+      *const c_char,
+      u32,
+      Option<unsafe extern "C" fn(*mut c_void, i32, *const c_char)>,
+      *mut c_void,
+    ),
+  >,
+  pub key_create: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      u32,
+      *mut *mut c_char,
+      *mut *mut c_char,
+    ) -> i32,
+  >,
+  pub key_sign: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      u32,
+      *const c_char,
+      *const c_char,
+      u32,
+      *const c_char,
+      *const c_char,
+      u32,
+      *mut *mut c_char,
+      *mut *mut c_char,
+    ) -> i32,
+  >,
+  pub key_get: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *mut *mut c_char,
+      *mut *mut c_char,
+    ) -> i32,
+  >,
+  pub key_delete: Option<
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_char) -> i32,
+  >,
+  pub key_list: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *mut *mut c_char,
+      *mut *mut c_char,
+    ) -> i32,
+  >,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2166,6 +2222,13 @@ pub fn create_api_base() -> LaufeyBackendApi {
     set_window_backdrop_ex: None,
     set_webauthn_provider: None,
     webauthn_provider_respond: None,
+    authenticator_capabilities: None,
+    verify_user: None,
+    key_create: None,
+    key_sign: None,
+    key_get: None,
+    key_delete: None,
+    key_list: None,
   }
 }
 
