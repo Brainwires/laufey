@@ -19,7 +19,7 @@ There is also an **iOS** backend (UIKit + WKWebView, statically linked) — see
 
 ## CEF
 
-Embeds Chromium 158 (CEF 158.0.6, Chromium 158.0.8127.89) through the Chromium
+Embeds Chromium 158 (CEF 158.0.7, Chromium 158.0.8127.108) through the Chromium
 Embedded Framework and runs Chromium's real multi-process architecture — a
 browser process plus renderer, GPU, and utility subprocesses, with the same
 rendering and DevTools you get in Chrome. The engine is bundled into the app, so
@@ -426,7 +426,10 @@ published no 157 build; 158.0.3, its first 158 stable build, came out on
 2026-11-20 and 158.0.6 on 2026-11-25). Chrome stable is 159, so the pin is one
 major behind and `cef/staleness-waiver` is gone. The six SHA-256s match the
 `.sha256` files CEF publishes beside each archive and the `.sha1` values in its
-index. What CEF 157 and 158 changed for the host:
+index. It now pins CEF 158.0.7 (Chromium 158.0.8127.108), the next stable patch
+build of the same branch for all six platforms; each archive's SHA-256 was taken
+from the download itself, which also matched the SHA-1 in CEF's index. What CEF
+157 and 158 changed for the host:
 
 - CEF disables Chromium's `AperitifHelpers` feature on macOS before the host's
   command line hook: Chromium 158 turns it on by default, and it launches

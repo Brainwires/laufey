@@ -13,8 +13,8 @@
 
         arch = if system == "aarch64-darwin" then "macosarm64" else "macosx64";
 
-        cefVersion = "158.0.6";
-        cefFullVersion = "158.0.6+g23f1736+chromium-158.0.8127.89";
+        cefVersion = "158.0.7";
+        cefFullVersion = "158.0.7+g8900448+chromium-158.0.8127.108";
 
         cefUrlVersion = builtins.replaceStrings ["+"] ["%2B"] cefFullVersion;
 
@@ -22,8 +22,8 @@
           url = "https://cef-builds.spotifycdn.com/cef_binary_${cefUrlVersion}_${arch}_minimal.tar.bz2";
           name = "cef-minimal.tar.bz2";
           hash = if system == "aarch64-darwin"
-            then "sha256-U/aH4aZiggw1LOuITjQt3PX/FhC8FmxK4J8eDLsnjZ0="
-            else "sha256-hFKpX9jZD9zXBFDvwQrUam3DSxm769bylNan2MR17fY=";
+            then "sha256-RaN10RIEC9WxqjjfHe22FStbxE/Vz17l/KhaMFCqdkc="
+            else "sha256-bx5L1IAj5jnb3KP6Fr6v/O/ikD/azny0Wh5aCnKVrNg=";
         };
 
         cef = pkgs.stdenv.mkDerivation {
