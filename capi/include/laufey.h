@@ -3710,10 +3710,10 @@ struct laufey_backend_api {
   // Secret Service, the secure store, and handled in this process only while
   // it signs) is kept from other apps, not from the app that made it (macOS's
   // login keychain hands that app its bytes). Pass LAUFEY_KEY_HARDWARE_ONLY
-  // for a key that never leaves. Each call BLOCKS (Linux: on the Secret Service, at
-  // most about 20 s; key_sign: also on the user) and must not be made on the
-  // UI thread. Strings out are freed with string_free; out pointers may be
-  // NULL. LAUFEY_KEY_* statuses; `*reason` says why for anything but OK.
+  // for a key that never leaves. Each call BLOCKS (Linux: on the Secret
+  // Service, at most about 20 s; key_sign: also on the user) and must not be
+  // made on the UI thread. Strings out are freed with string_free; out pointers
+  // may be NULL. LAUFEY_KEY_* statuses; `*reason` says why for anything but OK.
   //
   // Makes a key: LAUFEY_KEY_* flags. Secure Enclave or TPM when present,
   // else software (reported as such), unless LAUFEY_KEY_HARDWARE_ONLY.

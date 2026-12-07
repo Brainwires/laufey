@@ -151,11 +151,11 @@ The pointers group into:
   (`LAUFEY_AUTHENTICATOR_CAP_*`), `verify_user` (the OS verifying the user:
   LocalAuthentication, Windows Hello owned by a window, polkit;
   `LAUFEY_USER_VERIFICATION_*` through a `laufey_user_verification_fn`) and the
-  key calls `key_create`, `key_sign`, `key_get`, `key_delete`, `key_list`
-  (P-256 keys in the Secure Enclave, the TPM or software, each reporting
-  which; `LAUFEY_KEY_*` statuses, DER or raw signatures): what an app
-  needs to be the authenticator behind its WebAuthn provider. The WebView
-  backend on macOS, Windows and Linux; `NULL` on CEF and Winit. See
+  key calls `key_create`, `key_sign`, `key_get`, `key_delete`, `key_list` (P-256
+  keys in the Secure Enclave, the TPM or software, each reporting which;
+  `LAUFEY_KEY_*` statuses, DER or raw signatures): what an app needs to be the
+  authenticator behind its WebAuthn provider. The WebView backend on macOS,
+  Windows and Linux; `NULL` on CEF and Winit. See
   [webviews.md](webviews.md#being-the-authenticator-user-verification-and-keys).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,

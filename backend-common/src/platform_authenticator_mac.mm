@@ -26,10 +26,10 @@
 //     keys in the login keychain, whose default access list trusts only the
 //     creating app; a key needing user verification gets verify_user before
 //     each signature ("app"). The app itself can read such a key's bytes
-//     (as on Linux, where laufey handles the scalar). A rebuilt unsigned or ad-hoc app is another
-//     app to the login keychain's access list: macOS asks before it uses
-//     an older build's key (the signature waits for that answer, which the
-//     timeout can't dismiss).
+//     (as on Linux, where laufey handles the scalar). A rebuilt unsigned or
+//     ad-hoc app is another app to the login keychain's access list: macOS asks
+//     before it uses an older build's key (the signature waits for that answer,
+//     which the timeout can't dismiss).
 // Each key's kSecAttrApplicationTag is its PlatformKeyName.
 
 #include "laufey_platform_authenticator.h"
