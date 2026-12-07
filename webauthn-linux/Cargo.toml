@@ -40,12 +40,13 @@ virt-test = [
 ]
 
 # RUSTSEC-2026-0387 (crypto-bigint 0.5.5, through p256 0.13): libwebauthn
-# 0.10.0 and its snow 0.10 dependency both require p256 0.13, so both come
-# from Brainwires forks moved to p256 0.14 (crypto-bigint 0.7.6+). Pinned to
-# exact commits; drop these once upstream releases move to p256 0.14.
+# 0.10.0 requires p256 0.13, so it comes from a Brainwires fork moved to
+# p256 0.14 (crypto-bigint 0.7.6+) and without its unused curve25519-dalek 4
+# requirement (RUSTSEC-2026-0620), pinned to an exact commit; drop it once
+# an upstream release moves to p256 0.14. snow 0.10.3 (p256 0.14,
+# curve25519-dalek 5.1) comes from crates.io.
 [patch.crates-io]
-libwebauthn = { git = "https://github.com/Brainwires/libwebauthn.git", rev = "6f17d563350cdc534187b9f227ec2b3606203b78" }
-snow = { git = "https://github.com/Brainwires/snow.git", rev = "9cc3cc0613f63338e862fc933bed45ccdf690b3e" }
+libwebauthn = { git = "https://github.com/Brainwires/libwebauthn.git", rev = "13265313ea9229e1c91d8d0bfa2d1b8187fc5b8d" }
 
 # Small: it ships beside every Linux backend. Panics unwind (a ceremony's
 # panic becomes an `unknown` result on its own thread).
