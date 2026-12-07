@@ -16,6 +16,7 @@
 #include "laufey_platform_features.h"
 #include "laufey_title_bar.h"
 #include "laufey_secret_store.h"
+#include "laufey_platform_authenticator.h"
 #include "laufey_auth_session.h"
 #include "laufey_ui_tasks.h"
 #include "laufey_webview.h"
@@ -965,6 +966,53 @@ static void Backend_PasskeyRequest(void* data, uint32_t window_id,
 static LaufeyBackend* BackendOf(void* data) {
   return static_cast<RuntimeLoader*>(data)->GetBackend();
 }
+
+#if defined(__linux__) || defined(_WIN32) || \
+    (defined(__APPLE__) && !TARGET_OS_IPHONE)
+// --- Platform authenticator (API >= 64) ---
+
+// The native window for `window_id` (0: none, the OS or backend-common
+// picks); false when there is no such window.
+static bool UserVerificationWindowOf(void* data, uint32_t window_id,
+                                     void** native) {
+  *native = nullptr;
+  if (window_id == 0)
+    return true;
+  LaufeyBackend* backend = BackendOf(data);
+  return backend && backend->UserVerificationWindow(window_id, native);
+}
+
+static void Backend_VerifyUser(void* data, uint32_t window_id,
+                               const char* reason, const char* polkit_action,
+                               uint32_t timeout_ms,
+                               laufey_user_verification_fn callback,
+                               void* user_data) {
+  if (!callback)
+    return;
+  void* native = nullptr;
+  if (!UserVerificationWindowOf(data, window_id, &native)) {
+    laufey_common::VerifyUserWindowNotFound(window_id, callback, user_data);
+    return;
+  }
+  laufey_common::VerifyUserForAbi(native, reason, polkit_action, timeout_ms,
+                                  callback, user_data);
+}
+
+static int32_t Backend_KeySign(void* data, uint32_t window_id, const char* tag,
+                               const char* data_b64url, uint32_t format,
+                               const char* prompt, const char* polkit_action,
+                               uint32_t timeout_ms, char** signature_b64url,
+                               char** reason) {
+  void* native = nullptr;
+  if (!UserVerificationWindowOf(data, window_id, &native)) {
+    return laufey_common::KeySignWindowNotFound(window_id, signature_b64url,
+                                                reason);
+  }
+  return laufey_common::KeySignForAbi(native, tag, data_b64url, format, prompt,
+                                      polkit_action, timeout_ms,
+                                      signature_b64url, reason);
+}
+#endif
 
 static void Backend_SetFileDropHandler(void* data, laufey_file_drop_fn handler,
                                        void* user_data) {
@@ -2167,6 +2215,31 @@ void RuntimeLoader::InitializeBackendApi() {
   // WebView2 (LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER says where it runs).
   backend_api_.set_webauthn_provider = Backend_SetWebAuthnProvider;
   backend_api_.webauthn_provider_respond = Backend_WebAuthnProviderRespond;
+#endif
+#if defined(__linux__) || defined(_WIN32) || \
+    (defined(__APPLE__) && !TARGET_OS_IPHONE)
+  // The platform authenticator (API 64): the OS verifying the user and
+  // non-exportable P-256 keys (laufey_platform_authenticator.h).
+  backend_api_.authenticator_capabilities = [](void*, char** reason) {
+    return laufey_common::AuthenticatorCapabilitiesForAbi(reason);
+  };
+  backend_api_.verify_user = Backend_VerifyUser;
+  backend_api_.key_create = [](void*, const char* tag, uint32_t flags,
+                               char** key_json, char** reason) {
+    return laufey_common::KeyCreateForAbi(tag, flags, key_json, reason);
+  };
+  backend_api_.key_sign = Backend_KeySign;
+  backend_api_.key_get = [](void*, const char* tag, char** key_json,
+                            char** reason) {
+    return laufey_common::KeyGetForAbi(tag, key_json, reason);
+  };
+  backend_api_.key_delete = [](void*, const char* tag, char** reason) {
+    return laufey_common::KeyDeleteForAbi(tag, reason);
+  };
+  backend_api_.key_list = [](void*, const char* tag_prefix, char** keys_json,
+                             char** reason) {
+    return laufey_common::KeyListForAbi(tag_prefix, keys_json, reason);
+  };
 #endif
   // The share sheet (API 49).
   backend_api_.share = Backend_Share;

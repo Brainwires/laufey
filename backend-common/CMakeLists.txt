@@ -49,6 +49,7 @@ set(LAUFEY_COMMON_SRCS
   src/single_instance.cc
   src/jump_list.cc
   src/passkey.cc
+  src/platform_authenticator.cc
   src/webauthn_bridge.cc
   src/webauthn_provider.cc
   src/webauthn_session.cc
@@ -90,6 +91,7 @@ if(APPLE)
     src/tray_mac.mm
     src/single_instance_mac.mm
     src/passkey_mac.mm
+    src/platform_authenticator_mac.mm
     src/window_mac.mm
     src/io_mac.mm
     src/shortcuts_mac.mm
@@ -130,6 +132,7 @@ elseif(UNIX)
     src/title_bar_linux.cc
     src/window_blur_linux.cc
     src/passkey_linux.cc
+    src/platform_authenticator_linux.cc
     src/secret_store_linux.cc
     src/termination_signals_linux.cc
     src/overlay_linux.cc
@@ -147,6 +150,7 @@ elseif(WIN32)
     src/clipboard_win.cc
     src/tray_win.cc
     src/passkey_win.cc
+    src/platform_authenticator_win.cc
     src/window_win.cc
     src/io_win.cc
     src/shortcuts_win.cc
@@ -191,6 +195,8 @@ if(WIN32)
     sapi
     # SetWindowSubclass (the skip-taskbar setter, API 50).
     comctl32
+    # The platform authenticator's keys (NCrypt, API 64).
+    ncrypt
   )
 elseif(APPLE)
   find_library(USERNOTIFICATIONS_FRAMEWORK UserNotifications REQUIRED)
@@ -207,6 +213,8 @@ elseif(APPLE)
   find_library(SECURITY_FRAMEWORK Security REQUIRED)
   # Text to speech (AVSpeechSynthesizer, API 50).
   find_library(AVFOUNDATION_FRAMEWORK AVFoundation REQUIRED)
+  # The platform authenticator's user verification (LAContext, API 64).
+  find_library(LOCALAUTHENTICATION_FRAMEWORK LocalAuthentication REQUIRED)
   target_link_libraries(laufey_backend_common PUBLIC
     ${AVFOUNDATION_FRAMEWORK}
     ${USERNOTIFICATIONS_FRAMEWORK}
@@ -216,6 +224,7 @@ elseif(APPLE)
     ${CARBON_FRAMEWORK}
     ${SERVICEMANAGEMENT_FRAMEWORK}
     ${SECURITY_FRAMEWORK}
+    ${LOCALAUTHENTICATION_FRAMEWORK}
     # The CEF cookie key migration (cef_keychain_mac.mm): the system SQLite.
     sqlite3
   )
@@ -574,6 +583,18 @@ if(LAUFEY_BUILD_TESTS)
   add_test(NAME laufey_webauthn_session_test
            COMMAND laufey_webauthn_session_test)
 
+  # The platform authenticator's engine-independent half
+  # (laufey_platform_authenticator.h): tags, polkit action ids, key names,
+  # COSE and DER encodings, the OS answers mapped, the ABI's argument checks.
+  add_executable(laufey_platform_authenticator_test
+                 tests/platform_authenticator_test.cc)
+  target_link_libraries(laufey_platform_authenticator_test PRIVATE
+    laufey_backend_common
+    Threads::Threads
+  )
+  add_test(NAME laufey_platform_authenticator_test
+           COMMAND laufey_platform_authenticator_test)
+
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Linux security keys (passkey_linux.cc): the pure parts here; whole
     # ceremonies against liblaufey_webauthn.so's virtual key when
@@ -733,6 +754,21 @@ if(LAUFEY_BUILD_TESTS)
     add_test(NAME laufey_secret_store_dbus_test
              COMMAND laufey_secret_store_dbus_test)
     set_tests_properties(laufey_secret_store_dbus_test PROPERTIES
+                         SKIP_RETURN_CODE 77)
+
+    # The platform authenticator on Linux: polkit's CheckAuthorization
+    # against a mock authority on a private bus (GTestDBus; skipped without
+    # dbus-daemon), and software keys in an in-memory store through
+    # liblaufey_webauthn.so when LAUFEY_TEST_WEBAUTHN_LIBRARY names one.
+    add_executable(laufey_platform_authenticator_linux_test
+                   tests/platform_authenticator_linux_test.cc)
+    target_link_libraries(laufey_platform_authenticator_linux_test PRIVATE
+      laufey_backend_common
+      Threads::Threads
+    )
+    add_test(NAME laufey_platform_authenticator_linux_test
+             COMMAND laufey_platform_authenticator_linux_test)
+    set_tests_properties(laufey_platform_authenticator_linux_test PROPERTIES
                          SKIP_RETURN_CODE 77)
 
     # The Linux platform-features probe against mock services (a tray
@@ -969,6 +1005,18 @@ if(LAUFEY_BUILD_TESTS)
     set_tests_properties(laufey_secret_store_win_test PROPERTIES
                          SKIP_RETURN_CODE 77)
 
+    # The platform authenticator on Windows: NCrypt keys (software, and the
+    # TPM where there is one), Windows Hello's availability (never a
+    # prompt); skipped (77) without the Software Key Storage Provider.
+    add_executable(laufey_platform_authenticator_win_test
+                   tests/platform_authenticator_win_test.cc)
+    target_link_libraries(laufey_platform_authenticator_win_test PRIVATE
+      laufey_backend_common)
+    add_test(NAME laufey_platform_authenticator_win_test
+             COMMAND laufey_platform_authenticator_win_test)
+    set_tests_properties(laufey_platform_authenticator_win_test PROPERTIES
+                         SKIP_RETURN_CODE 77)
+
     # The OLE drag source the Windows native e2e drags real files out of
     # with SendInput (scripts/native-e2e-run.sh --io).
     add_executable(laufey_ole_drag_source tests/ole_drag_source.cc)
@@ -987,6 +1035,22 @@ if(LAUFEY_BUILD_TESTS)
     )
     target_compile_options(laufey_passkey_mac_test PRIVATE -fobjc-arc)
     add_test(NAME laufey_passkey_mac_test COMMAND laufey_passkey_mac_test)
+
+    # The platform authenticator on macOS: login-keychain software keys
+    # (made, used, listed, deleted; the signature verified), the Secure
+    # Enclave refused without a keychain access group, LocalAuthentication's
+    # availability (never a prompt).
+    add_executable(laufey_platform_authenticator_mac_test
+                   tests/platform_authenticator_mac_test.mm)
+    target_link_libraries(laufey_platform_authenticator_mac_test PRIVATE
+      laufey_backend_common
+    )
+    target_compile_options(laufey_platform_authenticator_mac_test PRIVATE
+                           -fobjc-arc)
+    add_test(NAME laufey_platform_authenticator_mac_test
+             COMMAND laufey_platform_authenticator_mac_test)
+    set_tests_properties(laufey_platform_authenticator_mac_test PROPERTIES
+                         SKIP_RETURN_CODE 77)
 
     # The Close Window item the app menus get (no window, no app run).
     add_executable(laufey_menu_close_mac_test tests/menu_close_mac_test.mm)

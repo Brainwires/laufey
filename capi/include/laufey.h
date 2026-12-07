@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 63
+#define LAUFEY_API_VERSION 64
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1017,6 +1017,64 @@ typedef void (*laufey_passkey_result_fn)(void* user_data,
 // any thread).
 typedef void (*laufey_webauthn_provider_fn)(void* user_data, uint32_t kind,
                                             const char* event_json);
+
+// --- Platform authenticator: user verification and keys (API >= 64) --------
+//
+// What an app needs to be a real authenticator behind its WebAuthn provider:
+// the OS verifying the user (verify_user) and P-256 signing keys the OS holds
+// (key_create / key_sign / key_get / key_delete / key_list). See
+// docs/webviews.md ("Being the authenticator").
+//
+// verify_user results (the callback's `result`).
+#define LAUFEY_USER_VERIFICATION_VERIFIED 0     // the OS verified the user
+#define LAUFEY_USER_VERIFICATION_CANCELLED 1    // dismissed, or timed out
+#define LAUFEY_USER_VERIFICATION_UNAVAILABLE 2  // nothing here can verify
+#define LAUFEY_USER_VERIFICATION_FAILED 3       // not verified, or bad input
+// The answer of verify_user, EXACTLY ONCE, on any thread: `result`
+// LAUFEY_USER_VERIFICATION_*, `reason` a NUL-terminated UTF-8 explanation
+// (NULL for VERIFIED) valid only for the call.
+typedef void (*laufey_user_verification_fn)(void* user_data, int32_t result,
+                                            const char* reason);
+
+// authenticator_capabilities bits.
+// verify_user can ask the user now (macOS: LocalAuthentication can evaluate
+// device-owner authentication; Windows: Windows Hello is set up; Linux:
+// polkit's authority is on the system bus).
+#define LAUFEY_AUTHENTICATOR_CAP_USER_VERIFICATION (1u << 0)
+// The key entry points work (a key's protection is in its document).
+#define LAUFEY_AUTHENTICATOR_CAP_KEYS (1u << 1)
+// key_create makes Secure Enclave keys (macOS, the app signed with a
+// keychain access group).
+#define LAUFEY_AUTHENTICATOR_CAP_KEYS_SECURE_ENCLAVE (1u << 2)
+// key_create makes TPM keys (Windows, the Platform Crypto Provider with
+// P-256).
+#define LAUFEY_AUTHENTICATOR_CAP_KEYS_TPM (1u << 3)
+// LAUFEY_KEY_REQUIRE_USER_VERIFICATION binds the verification to the key in
+// the OS (macOS data-protection keychain: an access control the key can't be
+// used without); elsewhere laufey verifies the user before each signature.
+#define LAUFEY_AUTHENTICATOR_CAP_KEYS_BOUND_USER_VERIFICATION (1u << 4)
+
+// Statuses of the key entry points.
+#define LAUFEY_KEY_OK 0
+#define LAUFEY_KEY_NOT_FOUND 1    // no key with that tag
+#define LAUFEY_KEY_UNAVAILABLE 2  // the OS facility can't answer (reason)
+#define LAUFEY_KEY_FAILED 3       // bad arguments, or the OS call failed
+#define LAUFEY_KEY_CANCELLED 4    // key_sign: the user didn't verify
+#define LAUFEY_KEY_EXISTS 5       // key_create: the tag is taken
+// key_create flags.
+// Every signature needs the user verified (see
+// LAUFEY_AUTHENTICATOR_CAP_KEYS_BOUND_USER_VERIFICATION for who enforces it).
+#define LAUFEY_KEY_REQUIRE_USER_VERIFICATION (1u << 0)
+// Secure Enclave or TPM only: UNAVAILABLE instead of a software key.
+#define LAUFEY_KEY_HARDWARE_ONLY (1u << 1)
+// key_sign formats: ECDSA over SHA-256(data) as DER (an X9.62
+// Ecdsa-Sig-Value, what WebAuthn's ES256 signatures are) or raw r || s
+// (IEEE P1363, 64 bytes; JOSE / WebCrypto).
+#define LAUFEY_KEY_SIGNATURE_DER 0
+#define LAUFEY_KEY_SIGNATURE_RAW 1
+// Largest data key_sign signs (decoded bytes), and the longest tag.
+#define LAUFEY_KEY_MAX_SIGN_BYTES 65536
+#define LAUFEY_KEY_MAX_TAG_BYTES 128
 
 // --- UI-thread tasks (API >= 42) -------------------------------------------
 //
@@ -3606,6 +3664,82 @@ struct laufey_backend_api {
   // NotAllowedError. Any thread. NULL where set_webauthn_provider is.
   int32_t (*webauthn_provider_respond)(void* backend_data, uint64_t id,
                                        const char* response_json);
+
+  // --- Platform authenticator: user verification and keys (API >= 64) -------
+  //
+  // The OS verifying the user and P-256 signing keys the OS holds, for an
+  // app that is the authenticator behind its WebAuthn provider (or any other
+  // signer). See docs/webviews.md ("Being the authenticator"). The WebView
+  // backend on macOS, Windows and Linux; NULL on CEF, Winit and iOS.
+  //
+  // What exists here (LAUFEY_AUTHENTICATOR_CAP_*). Asks the OS (macOS: a
+  // LocalAuthentication evaluation check and an ephemeral Secure Enclave
+  // key, once; Windows: Windows Hello's availability, the TPM provider;
+  // Linux: the system bus): may block for up to a few seconds, so never on
+  // the UI thread. `*reason` (may be NULL; string_free) says why user
+  // verification or hardware keys are missing.
+  uint32_t (*authenticator_capabilities)(void* backend_data, char** reason);
+  // Asks the OS to verify the user, with `reason` (UTF-8, non-empty) shown
+  // in its prompt: macOS LocalAuthentication's device-owner authentication
+  // (Touch ID, a paired watch or the account password; the system's own
+  // panel, not owned by a window), Windows Hello's UserConsentVerifier owned
+  // by `window_id`'s window (0: the app's foreground or first visible
+  // window), Linux polkit's CheckAuthorization of `polkit_action` (an action
+  // the app installs, `auth_self` for the active session; the reason goes as
+  // polkit.message, which the agent shows where polkit allows) with the
+  // session's authentication agent. `polkit_action` is ignored elsewhere and
+  // may be NULL; on Linux without it the answer is UNAVAILABLE. Gives up
+  // after `timeout_ms` (0: 120 s; at most 600 s), dismissing the prompt
+  // where the OS can, with CANCELLED. `callback` runs EXACTLY ONCE on any
+  // thread (synchronously for bad arguments, on a worker thread otherwise).
+  // Any thread; a NULL callback makes it a no-op.
+  void (*verify_user)(void* backend_data, uint32_t window_id,
+                      const char* reason, const char* polkit_action,
+                      uint32_t timeout_ms, laufey_user_verification_fn callback,
+                      void* user_data);
+  // Keys: `tag` names a key within this app (1..LAUFEY_KEY_MAX_TAG_BYTES of
+  // A-Z a-z 0-9 . _ -; the app id keeps apps apart). A key's document:
+  //   {"tag","protection":"secure-enclave"|"tpm"|"software",
+  //    "userVerification":"none"|"os"|"app","algorithm":-7,
+  //    "publicKey":<SEC1 uncompressed point>,"cosePublicKey":<COSE_Key>}
+  // binary members unpadded base64url. "os": the OS refuses the key without
+  // the user verified; "app": laufey verifies the user (verify_user) before
+  // each signature. The private key stays in the OS facility: a Secure
+  // Enclave or TPM key never leaves it; a software key (the Keychain, the
+  // Windows Software Key Storage Provider, on Linux the scalar sealed in the
+  // Secret Service, the secure store, and handled in this process only while
+  // it signs) is kept from other apps, not from the app that made it (macOS's
+  // login keychain hands that app its bytes). Pass LAUFEY_KEY_HARDWARE_ONLY
+  // for a key that never leaves. Each call BLOCKS (Linux: on the Secret
+  // Service, at most about 20 s; key_sign: also on the user) and must not be
+  // made on the UI thread. Strings out are freed with string_free; out pointers
+  // may be NULL. LAUFEY_KEY_* statuses; `*reason` says why for anything but OK.
+  //
+  // Makes a key: LAUFEY_KEY_* flags. Secure Enclave or TPM when present,
+  // else software (reported as such), unless LAUFEY_KEY_HARDWARE_ONLY.
+  // EXISTS when the tag is taken.
+  int32_t (*key_create)(void* backend_data, const char* tag, uint32_t flags,
+                        char** key_json, char** reason);
+  // Signs `data_b64url` (base64url, 1..LAUFEY_KEY_MAX_SIGN_BYTES decoded
+  // bytes; WebAuthn: authenticatorData || clientDataHash): ECDSA P-256 over
+  // SHA-256(data), as LAUFEY_KEY_SIGNATURE_DER or _RAW, base64url. A key
+  // needing user verification asks for it first with `prompt` (and, on
+  // Linux, `polkit_action`), within `timeout_ms` (0: 120 s): CANCELLED when
+  // the user doesn't verify.
+  int32_t (*key_sign)(void* backend_data, uint32_t window_id, const char* tag,
+                      const char* data_b64url, uint32_t format,
+                      const char* prompt, const char* polkit_action,
+                      uint32_t timeout_ms, char** signature_b64url,
+                      char** reason);
+  // The key's document (NOT_FOUND without one).
+  int32_t (*key_get)(void* backend_data, const char* tag, char** key_json,
+                     char** reason);
+  // Deletes the key for good (NOT_FOUND without one).
+  int32_t (*key_delete)(void* backend_data, const char* tag, char** reason);
+  // The app's keys whose tag starts with `tag_prefix` (NULL or "": all), as
+  // a JSON array of key documents sorted by tag.
+  int32_t (*key_list)(void* backend_data, const char* tag_prefix,
+                      char** keys_json, char** reason);
 };
 
 #ifdef __cplusplus

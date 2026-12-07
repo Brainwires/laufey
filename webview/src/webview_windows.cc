@@ -695,6 +695,13 @@ class WebView2Backend : public LaufeyBackend {
                       const char* options_json,
                       laufey_passkey_result_fn callback,
                       void* user_data) override;
+  // Windows Hello's dialog owner for the platform authenticator (API 64).
+  bool UserVerificationWindow(uint32_t window_id, void** native) override {
+    std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+    WinWindowState* state = GetWindow(window_id);
+    *native = state ? state->hwnd : nullptr;
+    return *native != nullptr;
+  }
 
   int ShowDialog(uint32_t window_id, int dialog_type, const std::string& title,
                  const std::string& message, const std::string& default_value,

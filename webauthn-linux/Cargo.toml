@@ -31,7 +31,7 @@ crate-type = ["cdylib", "rlib"]
 # shipped build.
 virt-test = [
   "libwebauthn/virt",
-  "dep:p256",
+  "p256/ecdh",
   "dep:ciborium",
   "dep:aes",
   "dep:cbc",
@@ -61,7 +61,9 @@ libwebauthn = "=0.10.0"
 tokio = { version = "1.45", features = ["rt", "time", "sync", "macros"] }
 serde_json = "1"
 sha2 = "0.10"
-p256 = { version = "0.14", features = ["ecdsa", "ecdh", "getrandom"], optional = true }
+# The platform authenticator's software keys (src/soft_key.rs); libwebauthn
+# depends on it already.
+p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
 ciborium = { version = "0.2", optional = true }
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", optional = true }

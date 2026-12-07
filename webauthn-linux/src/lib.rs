@@ -20,6 +20,10 @@
 //! there instead (the backend took it from the engine and checked the RP ID
 //! against it).
 //!
+//! It also does the arithmetic of the platform authenticator's Linux
+//! software keys (`soft_key`: P-256 key generation, public points, ECDSA),
+//! whose scalars the backend keeps sealed in the Secret Service.
+//!
 //! Nothing here logs: challenges, user handles, PINs and credentials never
 //! reach stderr, and error messages name no values.
 
@@ -27,6 +31,9 @@
 mod ceremony;
 #[cfg(target_os = "linux")]
 pub use ceremony::*;
+
+#[cfg(target_os = "linux")]
+mod soft_key;
 
 #[cfg(all(target_os = "linux", any(test, feature = "virt-test")))]
 pub mod virtual_key;
