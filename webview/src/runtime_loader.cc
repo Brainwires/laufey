@@ -17,6 +17,7 @@
 #include "laufey_title_bar.h"
 #include "laufey_secret_store.h"
 #include "laufey_platform_authenticator.h"
+#include "laufey_default_browser.h"
 #include "laufey_auth_session.h"
 #include "laufey_ui_tasks.h"
 #include "laufey_webview.h"
@@ -2239,6 +2240,19 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.key_list = [](void*, const char* tag_prefix, char** keys_json,
                              char** reason) {
     return laufey_common::KeyListForAbi(tag_prefix, keys_json, reason);
+  };
+#endif
+#if defined(__linux__) || defined(_WIN32) || \
+    (defined(__APPLE__) && !TARGET_OS_IPHONE)
+  // The default web browser (API 65): LaunchServices, the Windows
+  // association registry and Settings, xdg-settings
+  // (laufey_default_browser.h).
+  backend_api_.default_browser_status = [](void*, char** json_out) {
+    return laufey_common::DefaultBrowserStatusForAbi(json_out);
+  };
+  backend_api_.set_default_browser = [](void*, laufey_default_browser_fn done,
+                                        void* user_data) {
+    return laufey_common::SetDefaultBrowserForAbi(done, user_data);
   };
 #endif
   // The share sheet (API 49).

@@ -16,6 +16,7 @@
 #include "custom_schemes.h"
 #include "laufey_backend_common.h"
 #include "laufey_dock_badge.h"
+#include "laufey_default_browser.h"
 #include "laufey_dock_progress.h"
 #include "laufey_io.h"
 #include "laufey_jump_list.h"
@@ -4447,6 +4448,14 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.test_trigger_shortcut = Backend_TestTriggerShortcut;
   backend_api_.get_launch_at_login = Backend_GetLaunchAtLogin;
   backend_api_.set_launch_at_login = Backend_SetLaunchAtLogin;
+  // The default web browser (API 65): laufey_default_browser.h.
+  backend_api_.default_browser_status = [](void*, char** json_out) {
+    return laufey_common::DefaultBrowserStatusForAbi(json_out);
+  };
+  backend_api_.set_default_browser = [](void*, laufey_default_browser_fn done,
+                                        void* user_data) {
+    return laufey_common::SetDefaultBrowserForAbi(done, user_data);
+  };
   backend_api_.close_devtools = Backend_CloseDevTools;
   backend_api_.is_devtools_open = Backend_IsDevToolsOpen;
   backend_api_.is_devtools_enabled = Backend_IsDevToolsEnabled;

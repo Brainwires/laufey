@@ -157,6 +157,13 @@ The pointers group into:
   authenticator behind its WebAuthn provider. The WebView backend on macOS,
   Windows and Linux; `NULL` on CEF and Winit. See
   [webviews.md](webviews.md#being-the-authenticator-user-verification-and-keys).
+- **Default browser** (API ≥ 65) — `default_browser_status` (a JSON document:
+  `isDefault`, `canSet`, `reason`, `schemes.http` / `schemes.https`) and
+  `set_default_browser` (asynchronous, a `laufey_default_browser_fn` called once
+  with a `LAUFEY_DEFAULT_BROWSER_*` result: macOS's own confirmation, Windows'
+  Settings > Default apps opened at the app, `xdg-settings` on Linux). The
+  WebView and CEF backends on macOS, Windows and Linux; `NULL` on Winit and iOS.
+  What the package must declare is in [default-browser.md](default-browser.md).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,
   read from the native menu objects. `NULL` on Winit. See [menus.md](menus.md).
