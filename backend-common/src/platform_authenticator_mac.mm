@@ -410,6 +410,8 @@ KeyStatus PlatformKeyCreate(const std::string& tag, uint32_t flags,
     attrs[(id)kSecUseDataProtectionKeychain] = dp ? @YES : @NO;
     if (enclave)
       attrs[(id)kSecAttrTokenID] = (id)kSecAttrTokenIDSecureEnclave;
+    else
+      attrs[(id)kSecAttrIsExtractable] = @NO;  // read here by older keychains
     CFErrorRef error = nullptr;
     SecKeyRef priv_key =
         SecKeyCreateRandomKey((__bridge CFDictionaryRef)attrs, &error);
@@ -428,6 +430,21 @@ KeyStatus PlatformKeyCreate(const std::string& tag, uint32_t flags,
       if (error)
         CFRelease(error);
       return status;
+    }
+    // A software key must not leave the keychain: if this keychain still
+    // hands out the private key's bytes, the key is removed and refused
+    // rather than kept with a promise it doesn't hold.
+    if (!enclave) {
+      CFDataRef exported = SecKeyCopyExternalRepresentation(priv_key, nullptr);
+      if (exported) {
+        CFRelease(exported);
+        CFRelease(priv_key);
+        NSMutableDictionary* q = PrivateKeyQuery(dp);
+        q[(id)kSecAttrApplicationTag] = Bytes(name);
+        SecItemDelete((__bridge CFDictionaryRef)q);
+        *reason = "this keychain can't hold a key that never leaves it";
+        return KeyStatus::kUnavailable;
+      }
     }
     Found made;
     made.data_protection = dp;
