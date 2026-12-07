@@ -11,7 +11,10 @@
 // "https://<rpId>". A non-browser app may only use an RP ID listed in its
 // com.apple.developer.associated-domains entitlement (webcredentials:<rp-id>)
 // and confirmed by the domain's apple-app-site-association file; otherwise
-// the request fails and is reported as invalid_rp.
+// the request fails and is reported as invalid_rp. The web view WebAuthn
+// bridge (PasskeyStartMacForWebAuthnBridge) instead names the calling
+// document's origin through the web-browser providers' client data, where
+// the process holds the web-browser public-key-credential entitlement.
 
 #include "laufey_passkey.h"
 
@@ -333,9 +336,24 @@ bool HasTransport(const PasskeyCredentialDescriptor& d,
   return false;
 }
 
+// The web view WebAuthn bridge's client data (macOS 13.5+, the web-browser
+// entitlement): the calling document's origin, top frame only. nil (the
+// app's own API, and the bridge without the entitlement): the OS builds
+// clientDataJSON with origin "https://<rpId>".
+API_AVAILABLE(macos(13.5))
+ASPublicKeyCredentialClientData* BridgeClientData(NSData* challenge,
+                                                  NSString* origin) {
+  ASPublicKeyCredentialClientData* data =
+      [[ASPublicKeyCredentialClientData alloc] initWithChallenge:challenge
+                                                          origin:origin];
+  data.crossOrigin =
+      ASPublicKeyCredentialClientDataCrossOriginValueSameOriginWithAncestors;
+  return data;
+}
+
 API_AVAILABLE(macos(12.0))
 NSArray<ASAuthorizationRequest*>* BuildCreateRequests(
-    const PasskeyCreationOptions& o) {
+    const PasskeyCreationOptions& o, NSString* origin) {
   NSString* rp_id = ToNSString(o.rp_id);
   NSData* challenge = ToData(o.challenge);
   NSData* user_id = ToData(o.user_id);
@@ -352,9 +370,24 @@ NSArray<ASAuthorizationRequest*>* BuildCreateRequests(
         [[ASAuthorizationPlatformPublicKeyCredentialProvider alloc]
             initWithRelyingPartyIdentifier:rp_id];
     ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest* request =
-        [provider createCredentialRegistrationRequestWithChallenge:challenge
-                                                              name:name
-                                                            userID:user_id];
+        nil;
+    if (origin) {
+      if (@available(macOS 13.5, *)) {
+        request = [provider
+            createCredentialRegistrationRequestWithClientData:BridgeClientData(
+                                                                  challenge,
+                                                                  origin)
+                                                         name:name
+                                                       userID:user_id];
+      }
+    } else {
+      request =
+          [provider createCredentialRegistrationRequestWithChallenge:challenge
+                                                                name:name
+                                                              userID:user_id];
+    }
+    if (!request)
+      return @[];
     if (!o.user_verification.empty())
       request.userVerificationPreference = UvPreference(o.user_verification);
     // No attestation preference: iCloud Keychain passkeys fail when one is
@@ -374,10 +407,26 @@ NSArray<ASAuthorizationRequest*>* BuildCreateRequests(
         [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc]
             initWithRelyingPartyIdentifier:rp_id];
     ASAuthorizationSecurityKeyPublicKeyCredentialRegistrationRequest* request =
-        [provider createCredentialRegistrationRequestWithChallenge:challenge
-                                                       displayName:display_name
-                                                              name:name
-                                                            userID:user_id];
+        nil;
+    if (origin) {
+      if (@available(macOS 13.5, *)) {
+        request = [provider
+            createCredentialRegistrationRequestWithClientData:BridgeClientData(
+                                                                  challenge,
+                                                                  origin)
+                                                  displayName:display_name
+                                                         name:name
+                                                       userID:user_id];
+      }
+    } else {
+      request = [provider
+          createCredentialRegistrationRequestWithChallenge:challenge
+                                               displayName:display_name
+                                                      name:name
+                                                    userID:user_id];
+    }
+    if (!request)
+      return @[];
     // Security-key registrations need explicit algorithms; ES256 when the
     // options list none.
     NSMutableArray* params = [NSMutableArray array];
@@ -405,7 +454,7 @@ NSArray<ASAuthorizationRequest*>* BuildCreateRequests(
 
 API_AVAILABLE(macos(12.0))
 NSArray<ASAuthorizationRequest*>* BuildGetRequests(
-    const PasskeyRequestOptions& o) {
+    const PasskeyRequestOptions& o, NSString* origin) {
   NSString* rp_id = ToNSString(o.rp_id);
   NSData* challenge = ToData(o.challenge);
   const auto& allow = o.allow_credentials;
@@ -434,8 +483,20 @@ NSArray<ASAuthorizationRequest*>* BuildGetRequests(
     ASAuthorizationPlatformPublicKeyCredentialProvider* provider =
         [[ASAuthorizationPlatformPublicKeyCredentialProvider alloc]
             initWithRelyingPartyIdentifier:rp_id];
-    ASAuthorizationPlatformPublicKeyCredentialAssertionRequest* request =
-        [provider createCredentialAssertionRequestWithChallenge:challenge];
+    ASAuthorizationPlatformPublicKeyCredentialAssertionRequest* request = nil;
+    if (origin) {
+      if (@available(macOS 13.5, *)) {
+        request = [provider
+            createCredentialAssertionRequestWithClientData:BridgeClientData(
+                                                               challenge,
+                                                               origin)];
+      }
+    } else {
+      request =
+          [provider createCredentialAssertionRequestWithChallenge:challenge];
+    }
+    if (!request)
+      return @[];
     if (!o.user_verification.empty())
       request.userVerificationPreference = UvPreference(o.user_verification);
     if (!allow.empty())
@@ -447,7 +508,20 @@ NSArray<ASAuthorizationRequest*>* BuildGetRequests(
         [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc]
             initWithRelyingPartyIdentifier:rp_id];
     ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest* request =
-        [provider createCredentialAssertionRequestWithChallenge:challenge];
+        nil;
+    if (origin) {
+      if (@available(macOS 13.5, *)) {
+        request = [provider
+            createCredentialAssertionRequestWithClientData:BridgeClientData(
+                                                               challenge,
+                                                               origin)];
+      }
+    } else {
+      request =
+          [provider createCredentialAssertionRequestWithChallenge:challenge];
+    }
+    if (!request)
+      return @[];
     if (!o.user_verification.empty())
       request.userVerificationPreference = UvPreference(o.user_verification);
     if (!allow.empty())
@@ -499,8 +573,13 @@ uint32_t PasskeyCapabilitiesMac() {
   return 0;
 }
 
-void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
-                     void* ns_window) {
+namespace {
+
+// PasskeyStartMac, and the bridge's: `origin` non-nil asks for client data
+// naming it (BridgeClientData), `timeout_ms` non-zero replaces the options'
+// timeout.
+void StartMac(std::shared_ptr<PasskeyCeremony> ceremony, void* ns_window,
+              NSString* origin, uint32_t timeout_ms) {
   if (!ceremony)
     return;
   NSWindow* window = (__bridge NSWindow*)ns_window;
@@ -508,7 +587,7 @@ void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
     // Callers are supposed to be on the main thread already; hop rather
     // than touch AppKit from here. `window` is retained by the block.
     dispatch_async(dispatch_get_main_queue(), ^{
-      PasskeyStartMac(ceremony, (__bridge void*)window);
+      StartMac(ceremony, (__bridge void*)window, origin, timeout_ms);
     });
     return;
   }
@@ -532,8 +611,8 @@ void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
       NSArray<ASAuthorizationRequest*>* requests = nil;
       @try {
         requests = ceremony->is_create()
-                       ? BuildCreateRequests(ceremony->creation())
-                       : BuildGetRequests(ceremony->request());
+                       ? BuildCreateRequests(ceremony->creation(), origin)
+                       : BuildGetRequests(ceremony->request(), origin);
       } @catch (NSException* e) {
         ceremony->Finish(PasskeyErrorEnvelope(
             kPasskeyUnknown,
@@ -570,8 +649,10 @@ void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
         });
       });
       // AuthenticationServices has no timeout of its own: run ours when the
-      // options carry one (WebAuthn's `timeout`).
-      if (ceremony->has_timeout())
+      // options carry one (WebAuthn's `timeout`), or the bridge's.
+      if (timeout_ms)
+        ceremony->StartTimeout(timeout_ms);
+      else if (ceremony->has_timeout())
         ceremony->StartTimeout(ceremony->timeout_ms());
 
       @try {
@@ -587,6 +668,43 @@ void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
     ceremony->Finish(PasskeyErrorEnvelope(kPasskeyNotSupported,
                                           "passkeys need macOS 12 or newer"));
   }
+}
+
+}  // namespace
+
+void PasskeyStartMac(std::shared_ptr<PasskeyCeremony> ceremony,
+                     void* ns_window) {
+  StartMac(std::move(ceremony), ns_window, nil, 0);
+}
+
+bool PasskeyMacBridgeAnyOrigin() {
+  if (@available(macOS 13.5, *))
+    return HasWebBrowserPublicKeyCredentialEntitlement();
+  return false;
+}
+
+void PasskeyStartMacForWebAuthnBridge(std::shared_ptr<PasskeyCeremony> ceremony,
+                                      const std::string& origin,
+                                      uint32_t timeout_ms, void* ns_window) {
+  if (!ceremony)
+    return;
+  const std::string rp_id = ceremony->is_create() ? ceremony->creation().rp_id
+                                                  : ceremony->request().rp_id;
+  if (PasskeyMacBridgeAnyOrigin()) {
+    StartMac(std::move(ceremony), ns_window, ToNSString(origin), timeout_ms);
+    return;
+  }
+  // Without the entitlement the OS names "https://<rpId>" itself, and takes
+  // only an RP ID of the app's associated domains: only the page at exactly
+  // that origin can use it.
+  if (origin != "https://" + rp_id) {
+    ceremony->Finish(PasskeyErrorEnvelope(
+        kPasskeyUnknown,
+        "this app's passkeys serve only https://<rpId> pages of its "
+        "associated domains"));
+    return;
+  }
+  StartMac(std::move(ceremony), ns_window, nil, timeout_ms);
 }
 
 }  // namespace laufey_common

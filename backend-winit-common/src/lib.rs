@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 62;
+pub const LAUFEY_API_VERSION: u32 = 63;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1133,6 +1133,17 @@ pub struct LaufeyBackendApi {
   pub set_window_backdrop_ex: Option<
     unsafe extern "C" fn(*mut c_void, u32, c_int, c_int, c_int, f64) -> bool,
   >,
+  // --- WebAuthn provider (API >= 63); NULL on Winit (no web engine).
+  pub set_webauthn_provider: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char)>,
+      *mut c_void,
+      u32,
+    ),
+  >,
+  pub webauthn_provider_respond:
+    Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> i32>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2153,6 +2164,8 @@ pub fn create_api_base() -> LaufeyBackendApi {
     get_pointer_state: None,
     set_dock_progress: None,
     set_window_backdrop_ex: None,
+    set_webauthn_provider: None,
+    webauthn_provider_respond: None,
   }
 }
 

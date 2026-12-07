@@ -139,6 +139,14 @@ The pointers group into:
   `_DOWNLOAD_PAUSE` and `_PERMISSION_REQUESTS`.
   `LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM` and `_WEBAUTHN_SECURITY_KEY` say
   whether a view's page can run WebAuthn for any relying party (webviews.md).
+- **WebAuthn provider** (API ≥ 63) — `set_webauthn_provider` (a handler for
+  `LAUFEY_WEBAUTHN_PROVIDER_REQUEST` / `_CANCEL` events, with
+  `LAUFEY_WEBAUTHN_PROVIDER_PLATFORM` / `_CONDITIONAL` flags) and
+  `webauthn_provider_respond`: the app as the authenticator behind its pages'
+  `navigator.credentials`, after the backend's browser checks, with the
+  backend's `clientDataJSON`; `LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER`. WebKitGTK,
+  WKWebView (the bit from macOS 11) and WebView2; `NULL` on CEF and Winit. The
+  contract and the JSON are in [webviews.md](webviews.md#webauthn-provider).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,
   read from the native menu objects. `NULL` on Winit. See [menus.md](menus.md).
@@ -161,8 +169,12 @@ The pointers group into:
 - **Passkeys** (API ≥ 37) — `passkey_capabilities`, `passkey_request`: WebAuthn
   ceremonies through the OS platform authenticator, one at a time, with the
   result (a JSON envelope) delivered exactly once on any thread. macOS and
-  Windows; not supported on Linux; `NULL` on Winit (see
-  [passkeys.md](passkeys.md)).
+  Windows (the platform authenticator and security keys); Linux, which has no
+  platform authenticator API: USB security keys through libwebauthn
+  (`liblaufey_webauthn.so` beside the backend; `passkey_capabilities` says
+  whether it loaded), and an app that is its own platform authenticator for its
+  pages answers through the WebAuthn provider above; `NULL` on Winit (see
+  [passkeys.md](passkeys.md#linux)).
 - **Global shortcuts** (API ≥ 40) — `system_capabilities`,
   `set_shortcut_handler`, `register_shortcut` (any thread, never blocks, the
   result delivered exactly once: OK with the canonical accelerator, or INVALID /

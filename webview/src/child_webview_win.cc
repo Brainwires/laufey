@@ -68,6 +68,7 @@
 #define NOMINMAX
 #endif
 #include "child_webview_win.h"
+#include "webauthn_bridge_win.h"
 
 #include <shellapi.h>
 #include <wrl.h>
@@ -1621,6 +1622,11 @@ void Configure(ChildView* view) {
     }
   }
 
+  // WebAuthn through the app's provider (API 63; webauthn_bridge_win.h).
+  // Web messages stay off until its script is installed.
+  laufey_webauthn_win::Attach(webview, GetAncestor(view->host, GA_ROOT),
+                              view->window_id, id, true);
+
   webview->add_NavigationStarting(
       Callback<ICoreWebView2NavigationStartingEventHandler>(
           [id](ICoreWebView2*,
@@ -1993,7 +1999,8 @@ uint32_t Capabilities() {
   // Hello set up after launch shows from the next launch.
   static const uint32_t webauthn = laufey_common::WebViewWebAuthnCapabilities(
       laufey_common::PasskeyCapabilitiesWin(), true);
-  return webauthn | LAUFEY_WEBVIEW_CAP_SUPPORTED | LAUFEY_WEBVIEW_CAP_CAPTURE |
+  return webauthn | laufey_webauthn_win::Capabilities() |
+         LAUFEY_WEBVIEW_CAP_SUPPORTED | LAUFEY_WEBVIEW_CAP_CAPTURE |
          LAUFEY_WEBVIEW_CAP_EVALUATE | LAUFEY_WEBVIEW_CAP_Z_ORDER |
          // AcceleratorKeyPressed (OnAcceleratorKey).
          LAUFEY_WEBVIEW_CAP_MENU_ACCELERATORS |
@@ -2405,6 +2412,7 @@ bool Close(uint32_t id) {
     v->exception_receiver->remove_DevToolsProtocolEventReceived(
         v->exception_token);
   ReturnFocus(v.get());
+  laufey_webauthn_win::Detach(v->window_id, id);
   if (v->controller)
     v->controller->Close();
   if (v->host)

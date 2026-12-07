@@ -33,6 +33,7 @@
 #include "laufey_passkey.h"
 #include "laufey_single_instance.h"
 #include "laufey_webauthn_abi.h"
+#include "laufey_webauthn_bridge.h"
 
 namespace laufey_common {
 
@@ -48,6 +49,8 @@ struct Shim {
   void* handle = nullptr;
   laufey_webauthn_capabilities_fn capabilities = nullptr;
   laufey_webauthn_start_fn start = nullptr;
+  // The web view bridge's entry point; null in a library from before it.
+  laufey_webauthn_start_for_origin_fn start_for_origin = nullptr;
   laufey_webauthn_cancel_fn cancel = nullptr;
   laufey_webauthn_release_fn release = nullptr;
   laufey_webauthn_pin_reply_fn pin_reply = nullptr;
@@ -109,11 +112,14 @@ const Shim& LoadShim() {
       dlsym(s->handle, "laufey_webauthn_release"));
   s->pin_reply = reinterpret_cast<laufey_webauthn_pin_reply_fn>(
       dlsym(s->handle, "laufey_webauthn_pin_reply"));
+  s->start_for_origin = reinterpret_cast<laufey_webauthn_start_for_origin_fn>(
+      dlsym(s->handle, "laufey_webauthn_start_for_origin"));
   if (!abi || !s->capabilities || !s->start || !s->cancel || !s->release ||
       !s->pin_reply || abi() != LAUFEY_WEBAUTHN_ABI_VERSION) {
     s->error = std::string(LAUFEY_WEBAUTHN_LIBRARY) +
                " speaks another ABI than this backend";
     s->start = nullptr;
+    s->start_for_origin = nullptr;
   }
   return *s;
 }
@@ -327,6 +333,56 @@ std::string PasskeyLinuxEnvelope(bool create, const std::string& result) {
   return PasskeyAssertionEnvelope(r);
 }
 
+std::string PasskeyLinuxBridgeEnvelope(bool create, const std::string& result,
+                                       const std::string& rp_id,
+                                       const std::string& client_data_json) {
+  JsonValue root;
+  std::string error;
+  if (!JsonReader(result).ParseDocument(&root, &error) ||
+      root.type != JsonValue::Type::kObject) {
+    return PasskeyLinuxEnvelope(create, result);
+  }
+  const JsonValue* ok = nullptr;
+  std::string dom_exception;
+  for (const auto& [k, v] : root.object) {
+    if (k == "ok")
+      ok = &v;
+    else if (k == "domException" && v.type == JsonValue::Type::kString)
+      dom_exception = v.string;
+  }
+  if (ok && ok->type == JsonValue::Type::kBool && ok->boolean) {
+    // What the key signed must be the clientDataJSON built here from the
+    // engine's origin, byte for byte, and the credential must pass the
+    // bridge's checks (the RP ID hash among them); anything else never
+    // reaches the page.
+    WebAuthnCredentialParts parts;
+    std::string client_data, why;
+    std::vector<uint8_t> bytes;
+    if (!WebAuthnCredentialPartsFromLibrary(create, result, &parts,
+                                            &client_data, &why)) {
+      return PasskeyErrorEnvelope(kPasskeyUnknown, why);
+    }
+    if (client_data_json.empty() || !Base64UrlDecode(client_data, &bytes) ||
+        std::string(bytes.begin(), bytes.end()) != client_data_json) {
+      return PasskeyErrorEnvelope(
+          kPasskeyUnknown,
+          "the security key library's clientDataJSON is not the bridge's");
+    }
+    if (!ValidateWebAuthnCredential(create, rp_id, &parts, &why))
+      return PasskeyErrorEnvelope(kPasskeyUnknown, why);
+    return WebAuthnCredentialEnvelope(create, parts, client_data_json);
+  }
+  std::string envelope = PasskeyLinuxEnvelope(create, result);
+  // The one DOMException the envelope's code can't tell (an excluded
+  // credential): carried in the error object, a known name only.
+  if (dom_exception == "InvalidStateError" && envelope.size() >= 2 &&
+      envelope.compare(envelope.size() - 2, 2, "}}") == 0) {
+    envelope.insert(envelope.size() - 2,
+                    ",\"domException\":\"InvalidStateError\"");
+  }
+  return envelope;
+}
+
 namespace {
 
 // --- The UI
@@ -341,6 +397,9 @@ struct LinuxCeremony : std::enable_shared_from_this<LinuxCeremony> {
   laufey_webauthn_callbacks_t callbacks = {};
   laufey_webauthn_handle_t* handle = nullptr;
   std::string rp_id;
+  // The web view bridge: the clientDataJSON the key must have signed (empty:
+  // the app's own passkey API).
+  std::string bridge_client_data;
   GtkWidget* parent = nullptr;  // a GtkWindow, or null (GTK thread only)
   // GTK thread only.
   GtkWidget* status_dialog = nullptr;
@@ -534,8 +593,12 @@ void OnDone(void* user_data, const char* result_json) {
     lc->done = true;
     keep = std::move(lc->self);
   }
-  std::string envelope = PasskeyLinuxEnvelope(lc->ceremony->is_create(),
-                                              result_json ? result_json : "");
+  std::string result = result_json ? result_json : "";
+  std::string envelope =
+      lc->bridge_client_data.empty()
+          ? PasskeyLinuxEnvelope(lc->ceremony->is_create(), result)
+          : PasskeyLinuxBridgeEnvelope(lc->ceremony->is_create(), result,
+                                       lc->rp_id, lc->bridge_client_data);
   lc->ceremony->Finish(envelope);
   if (g_test_ui) {
     if (g_test_ui->closed)
@@ -575,11 +638,21 @@ uint32_t PasskeyCapabilitiesLinux(std::string* reason) {
   return LAUFEY_PASSKEY_SECURITY_KEYS;
 }
 
-void PasskeyStartLinux(std::shared_ptr<PasskeyCeremony> ceremony,
-                       void* gtk_window, const void* window_key) {
+namespace {
+
+// `origin`: the web view bridge's caller (its serialized origin), or null
+// for the app's own API.
+void StartLinux(std::shared_ptr<PasskeyCeremony> ceremony, void* gtk_window,
+                const void* window_key, const std::string* origin) {
   const Shim& shim = LoadShim();
   if (!shim.start) {
     ceremony->Finish(PasskeyErrorEnvelope(kPasskeyNotSupported, shim.error));
+    return;
+  }
+  if (origin && !shim.start_for_origin) {
+    ceremony->Finish(PasskeyErrorEnvelope(
+        kPasskeyNotSupported, std::string(LAUFEY_WEBAUTHN_LIBRARY) +
+                                  " predates the web view WebAuthn bridge"));
     return;
   }
   bool create = ceremony->is_create();
@@ -598,14 +671,31 @@ void PasskeyStartLinux(std::shared_ptr<PasskeyCeremony> ceremony,
     ceremony->Finish(PasskeyErrorEnvelope(kPasskeyNotSupported, why));
     return;
   }
-  uint32_t timeout = ceremony->has_timeout() ? ceremony->timeout_ms()
-                                             : kPasskeyDefaultTimeoutMs;
+  uint32_t timeout = origin
+                         ? ClampWebAuthnBridgeTimeout(ceremony->has_timeout(),
+                                                      ceremony->timeout_ms())
+                     : ceremony->has_timeout() ? ceremony->timeout_ms()
+                                               : kPasskeyDefaultTimeoutMs;
+  std::string bridge_client_data;
+  if (origin) {
+    bridge_client_data = BuildWebAuthnClientDataJson(
+        create ? "webauthn.create" : "webauthn.get",
+        create ? ceremony->creation().challenge_b64url
+               : ceremony->request().challenge_b64url,
+        *origin);
+    if (bridge_client_data.empty()) {
+      ceremony->Finish(PasskeyErrorEnvelope(
+          kPasskeyInvalidRp, "the caller's origin can't be used"));
+      return;
+    }
+  }
   std::string options =
       create ? PasskeyLinuxCreationJson(ceremony->creation(), timeout)
              : PasskeyLinuxRequestJson(ceremony->request(), timeout);
   auto lc = std::make_shared<LinuxCeremony>();
   lc->ceremony = ceremony;
   lc->rp_id = create ? ceremony->creation().rp_id : ceremony->request().rp_id;
+  lc->bridge_client_data = bridge_client_data;
   lc->parent = static_cast<GtkWidget*>(gtk_window);
   lc->self = lc;
   lc->callbacks.user_data = lc.get();
@@ -617,9 +707,13 @@ void PasskeyStartLinux(std::shared_ptr<PasskeyCeremony> ceremony,
   // laufey's own timeout delivers `timeout` on time; the library gets a
   // backstop past it, so its answer is never a race with ours.
   ceremony->StartTimeout(timeout);
-  laufey_webauthn_handle_t* handle = shim.start(
-      create ? LAUFEY_PASSKEY_CREATE : LAUFEY_PASSKEY_GET, options.c_str(),
-      lc->rp_id.c_str(), timeout + 5000, &lc->callbacks);
+  uint32_t kind = create ? LAUFEY_PASSKEY_CREATE : LAUFEY_PASSKEY_GET;
+  laufey_webauthn_handle_t* handle =
+      origin ? shim.start_for_origin(kind, options.c_str(), lc->rp_id.c_str(),
+                                     origin->c_str(), timeout + 5000,
+                                     &lc->callbacks)
+             : shim.start(kind, options.c_str(), lc->rp_id.c_str(),
+                          timeout + 5000, &lc->callbacks);
   if (!handle) {
     lc->self.reset();
     ceremony->Finish(PasskeyErrorEnvelope(
@@ -645,6 +739,23 @@ void PasskeyStartLinux(std::shared_ptr<PasskeyCeremony> ceremony,
     if (c->handle)
       LoadShim().cancel(c->handle);
   });
+}
+
+}  // namespace
+
+void PasskeyStartLinux(std::shared_ptr<PasskeyCeremony> ceremony,
+                       void* gtk_window, const void* window_key) {
+  StartLinux(std::move(ceremony), gtk_window, window_key, nullptr);
+}
+
+void PasskeyStartLinuxForWebAuthnBridge(
+    std::shared_ptr<PasskeyCeremony> ceremony, const std::string& origin,
+    void* gtk_window, const void* window_key) {
+  StartLinux(std::move(ceremony), gtk_window, window_key, &origin);
+}
+
+bool PasskeyLinuxBridgeAvailable() {
+  return LoadShim().start_for_origin != nullptr;
 }
 
 void SetPasskeyLinuxLibraryForTesting(const std::string& path) {

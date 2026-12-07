@@ -71,12 +71,14 @@ elseif(PLATFORM_MACOS)
   set(LAUFEY_SRCS_PLATFORM
     src/webview_macos.mm
     src/child_webview_mac.mm
+    src/webauthn_bridge_mac.mm
     src/main_mac.mm
   )
 elseif(PLATFORM_LINUX)
   set(LAUFEY_SRCS_PLATFORM
     src/webview_linux.cc
     src/child_webview_linux.cc
+    src/webauthn_bridge_linux.cc
     src/main_linux.cc
   )
 elseif(PLATFORM_WINDOWS)
@@ -84,6 +86,8 @@ elseif(PLATFORM_WINDOWS)
     src/webview_windows.cc
     src/child_webview_win.cc
     src/child_webview_win.h
+    src/webauthn_bridge_win.cc
+    src/webauthn_bridge_win.h
     src/main_windows.cc
     src/wv2_scheme_stream.cc
     src/wv2_scheme_stream.h
@@ -220,6 +224,28 @@ elseif(PLATFORM_LINUX)
     ${WEBKITGTK_CFLAGS_OTHER}
     ${GTK_CFLAGS_OTHER}
   )
+
+  # The WebAuthn bridge in a real web view (needs a display: run it under
+  # xvfb-run; it skips without one unless LAUFEY_TEST_REQUIRE_DISPLAY=1).
+  if(LAUFEY_BUILD_TESTS)
+    add_executable(laufey_webauthn_bridge_gtk_test
+      tests/webauthn_bridge_gtk_test.cc
+      src/webauthn_bridge_linux.cc
+    )
+    target_include_directories(laufey_webauthn_bridge_gtk_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${WEBKITGTK_INCLUDE_DIRS}
+      ${GTK_INCLUDE_DIRS}
+    )
+    target_link_libraries(laufey_webauthn_bridge_gtk_test PRIVATE
+      ${WEBKITGTK_LIBRARIES}
+      ${GTK_LIBRARIES}
+      laufey_backend_common
+    )
+    target_compile_features(laufey_webauthn_bridge_gtk_test PRIVATE cxx_std_17)
+    add_test(NAME laufey_webauthn_bridge_gtk_test
+             COMMAND laufey_webauthn_bridge_gtk_test)
+  endif()
 
 elseif(PLATFORM_WINDOWS)
   add_executable(${LAUFEY_TARGET} WIN32

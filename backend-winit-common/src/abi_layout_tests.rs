@@ -283,7 +283,9 @@ fn vtable_layout_matches_the_header() {
     get_window_z_order,
     get_pointer_state,
     set_dock_progress,
-    set_window_backdrop_ex
+    set_window_backdrop_ex,
+    set_webauthn_provider,
+    webauthn_provider_respond
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

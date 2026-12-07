@@ -6,7 +6,8 @@
 //! discoverable credentials, the PIN (a wrong one, then the right one; a
 //! cancelled entry), the exclude list, a refusal on the key, no key plugged
 //! in (cancel, timeout, plugged in later), unknown credentials, options
-//! libwebauthn can't parse, and the capability probe.
+//! libwebauthn can't parse, the capability probe, and the web view bridge's
+//! entry point (the caller's origin in `clientDataJSON`, refused origins).
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -141,6 +142,19 @@ fn ceremony(
   pins: Vec<Option<&str>>,
   during: impl FnOnce(*mut Handle),
 ) -> Run {
+  ceremony_at(kind, options, timeout_ms, pins, None, during)
+}
+
+/// `ceremony` through `laufey_webauthn_start_for_origin` when `origin` is
+/// given (the web view bridge).
+fn ceremony_at(
+  kind: u32,
+  options: &str,
+  timeout_ms: u32,
+  pins: Vec<Option<&str>>,
+  origin: Option<&str>,
+  during: impl FnOnce(*mut Handle),
+) -> Run {
   let rec = Box::new(Recorder::default());
   *rec.pins.lock().unwrap() =
     pins.into_iter().map(|p| p.map(str::to_string)).collect();
@@ -153,14 +167,25 @@ fn ceremony(
   let options = CString::new(options).unwrap();
   let rp = CString::new(RP).unwrap();
   let start = Instant::now();
+  let origin = origin.map(|o| CString::new(o).unwrap());
   let handle = unsafe {
-    laufey_webauthn_start(
-      kind,
-      options.as_ptr(),
-      rp.as_ptr(),
-      timeout_ms,
-      &callbacks,
-    )
+    match &origin {
+      None => laufey_webauthn_start(
+        kind,
+        options.as_ptr(),
+        rp.as_ptr(),
+        timeout_ms,
+        &callbacks,
+      ),
+      Some(o) => laufey_webauthn_start_for_origin(
+        kind,
+        options.as_ptr(),
+        rp.as_ptr(),
+        o.as_ptr(),
+        timeout_ms,
+        &callbacks,
+      ),
+    }
   };
   assert!(!handle.is_null());
   during(handle);
@@ -483,4 +508,119 @@ fn capabilities() {
   assert_eq!(caps, CAP_SECURITY_KEYS);
   assert_eq!(reason[0], 0);
   virtual_key::install(None, virtual_key::UNINSTALL);
+}
+
+#[test]
+fn bridge_origin_in_client_data() {
+  let _g = serial();
+  virtual_key::install(None, 0);
+  let origin = "https://accounts.example.com:8443";
+  let run = ceremony_at(
+    KIND_CREATE,
+    &create_options("discouraged", "discouraged", &[]),
+    30000,
+    vec![],
+    Some(origin),
+    |_| {},
+  );
+  assert_eq!(run.doc["ok"], true, "{}", run.doc);
+  let raw = String::from_utf8(b64(run.doc["clientDataJSON"].as_str().unwrap()))
+    .unwrap();
+  // Byte for byte: WebAuthn L3 5.8.1.2's order, the caller's origin, never
+  // cross-origin.
+  assert_eq!(
+    raw,
+    format!(
+      "{{\"type\":\"webauthn.create\",\"challenge\":\"{CHALLENGE}\",\"origin\":\"{origin}\",\"crossOrigin\":false}}"
+    )
+  );
+  let id = run.doc["credentialId"].as_str().unwrap().to_string();
+
+  let run = ceremony_at(
+    KIND_GET,
+    &get_options(std::slice::from_ref(&id), "discouraged"),
+    30000,
+    vec![],
+    Some(origin),
+    |_| {},
+  );
+  assert_eq!(run.doc["ok"], true, "{}", run.doc);
+  let raw = String::from_utf8(b64(run.doc["clientDataJSON"].as_str().unwrap()))
+    .unwrap();
+  assert_eq!(
+    raw,
+    format!(
+      "{{\"type\":\"webauthn.get\",\"challenge\":\"{CHALLENGE}\",\"origin\":\"{origin}\",\"crossOrigin\":false}}"
+    )
+  );
+
+  // The exclude list names the DOMException a browser raises.
+  let run = ceremony_at(
+    KIND_CREATE,
+    &create_options("discouraged", "discouraged", std::slice::from_ref(&id)),
+    30000,
+    vec![],
+    Some(origin),
+    |_| {},
+  );
+  assert_eq!(code(&run.doc), "unknown");
+  assert_eq!(run.doc["domException"], "InvalidStateError");
+  virtual_key::install(None, virtual_key::UNINSTALL);
+}
+
+#[test]
+fn bridge_origins_refused() {
+  for bad in [
+    "",
+    "example.com",
+    "ftp://example.com",
+    "https://",
+    "https://Example.com",
+    "https://example.com/",
+    "https://example.com/path",
+    "https://ex\"ample.com",
+    "https://ex\\ample.com",
+    "https://user@example.com",
+    "myapp://app",
+  ] {
+    assert!(!is_bridge_origin(bad), "{bad:?}");
+  }
+  for good in [
+    "https://example.com",
+    "https://a.b.example.com:8443",
+    "http://localhost:3000",
+    "https://[::1]:8443",
+    "https://xn--bcher-kva.de",
+  ] {
+    assert!(is_bridge_origin(good), "{good:?}");
+  }
+  let options = CString::new(get_options(&[], "discouraged")).unwrap();
+  let rp = CString::new(RP).unwrap();
+  let bad = CString::new("https://exa\"mple.com").unwrap();
+  let callbacks = LaufeyWebauthnCallbacks {
+    user_data: std::ptr::null_mut(),
+    status: None,
+    pin: None,
+    done: None,
+  };
+  unsafe {
+    assert!(laufey_webauthn_start_for_origin(
+      KIND_GET,
+      options.as_ptr(),
+      rp.as_ptr(),
+      bad.as_ptr(),
+      1000,
+      &callbacks,
+    )
+    .is_null());
+    assert!(laufey_webauthn_start_for_origin(
+      KIND_GET,
+      options.as_ptr(),
+      rp.as_ptr(),
+      std::ptr::null(),
+      1000,
+      &callbacks,
+    )
+    .is_null());
+  }
 }

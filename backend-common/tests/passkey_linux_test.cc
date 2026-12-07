@@ -28,7 +28,9 @@
 
 #include "../src/json_reader.h"
 #include "../src/laufey_webauthn_abi.h"
+#include "laufey_notifications.h"
 #include "laufey_passkey.h"
+#include "laufey_webauthn_bridge.h"
 
 using namespace laufey_common;
 using laufey_common::json::JsonReader;
@@ -173,6 +175,57 @@ void TestEnvelopes() {
                R"("code":"unknown")"));
 }
 
+// The web view bridge's envelope: the clientDataJSON must be the one built
+// from the engine's origin, byte for byte, and the credential must pass the
+// bridge's checks (its RP ID hash); an excluded credential carries
+// InvalidStateError.
+void TestBridgeEnvelopes() {
+  const std::string expected = BuildWebAuthnClientDataJson(
+      "webauthn.get", "AAEC", "https://accounts.example.com");
+  auto b64 = [](const std::string& s) {
+    return Base64UrlEncode(reinterpret_cast<const uint8_t*>(s.data()),
+                           s.size());
+  };
+  // Authenticator data for example.com: its RP ID hash, user present.
+  std::string auth = Sha256Digest("example.com") + std::string("\x01", 1) +
+                     std::string(4, '\0');
+  std::string doc = R"({"ok":true,"credentialId":"AQID","clientDataJSON":")" +
+                    b64(expected) + R"(","authenticatorData":")" + b64(auth) +
+                    R"(","signature":"AQ"})";
+  std::string env =
+      PasskeyLinuxBridgeEnvelope(false, doc, "example.com", expected);
+  EXPECT(Contains(env, R"("ok":true)"));
+  EXPECT(Contains(env, R"("clientExtensionResults":{})"));
+  // Signed for another RP ID than the request's.
+  EXPECT(Contains(
+      PasskeyLinuxBridgeEnvelope(false, doc, "other.example", expected),
+      R"("ok":false)"));
+  // Another origin (https://example.com, as the app's API builds it).
+  std::string other =
+      BuildPasskeyClientDataJson("webauthn.get", "AAEC", "example.com");
+  doc = R"({"ok":true,"credentialId":"AQID","clientDataJSON":")" + b64(other) +
+        R"(","authenticatorData":")" + b64(auth) + R"(","signature":"AQ"})";
+  env = PasskeyLinuxBridgeEnvelope(false, doc, "example.com", expected);
+  EXPECT(Contains(env, R"("ok":false)"));
+  EXPECT(!Contains(env, "AQID"));
+  // No expected bytes: never a credential.
+  EXPECT(Contains(PasskeyLinuxBridgeEnvelope(false, doc, "example.com", ""),
+                  R"("ok":false)"));
+  env = PasskeyLinuxBridgeEnvelope(
+      true,
+      R"({"ok":false,"code":"unknown","message":"m","domException":"InvalidStateError"})",
+      "example.com", expected);
+  EXPECT(Contains(env, R"("code":"unknown")"));
+  EXPECT(Contains(env, R"("domException":"InvalidStateError")"));
+  JsonValue parsed = Parse(env);
+  EXPECT(Member(*Member(parsed, "error"), "domException"));
+  // Only the name the bridge knows is carried.
+  env = PasskeyLinuxBridgeEnvelope(
+      true, R"({"ok":false,"code":"unknown","domException":"SyntaxError"})",
+      "example.com", expected);
+  EXPECT(!Contains(env, "domException"));
+}
+
 // --- Ceremonies
 // --------------------------------------------------------------------
 
@@ -218,6 +271,39 @@ std::string Run(uint32_t kind, const std::string& options,
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   EXPECT(r.calls == 1);
   return envelope;
+}
+
+// A ceremony through the web view bridge, for a document on `host` whose
+// serialized origin is `origin`.
+std::string RunBridge(uint32_t kind, const std::string& options,
+                      const std::string& host, const std::string& origin) {
+  Result r;
+  auto ceremony = PasskeyBeginForWebAuthnBridge(
+      kind, options.c_str(), OnResult, &r,
+      WebAuthnRpIdResolver(host, [](const std::string& d) {
+        return d == "com" || d.find('.') == std::string::npos;
+      }));
+  if (!ceremony)
+    return Wait(r);
+  PasskeyStartLinuxForWebAuthnBridge(ceremony, origin, nullptr, nullptr);
+  std::string envelope = Wait(r);
+  auto deadline = Clock::now() + std::chrono::seconds(10);
+  while (PasskeyBusyForTesting() && Clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT(!PasskeyBusyForTesting());
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT(r.calls == 1);
+  return envelope;
+}
+
+std::string ClientData(const std::string& envelope) {
+  JsonValue v = Parse(envelope);
+  const JsonValue* cred = Member(v, "credential");
+  EXPECT(cred);
+  std::vector<uint8_t> bytes;
+  EXPECT(Base64UrlDecode(Text(*Member(*cred, "response"), "clientDataJSON"),
+                         &bytes));
+  return std::string(bytes.begin(), bytes.end());
 }
 
 std::string CreateOptions(const char* resident, const char* uv,
@@ -393,6 +479,42 @@ void TestCeremonies() {
   EXPECT(Contains(env, R"("code":"timeout")"));
   EXPECT(took >= 0.9 && took < 5);
 
+  // The web view bridge: a document on accounts.example.com registers and
+  // signs in for example.com; clientDataJSON names the document's origin.
+  g_use_key(nullptr, 0);
+  EXPECT(PasskeyLinuxBridgeAvailable());
+  const std::string origin = "https://accounts.example.com";
+  env = RunBridge(LAUFEY_PASSKEY_CREATE,
+                  CreateOptions("discouraged", "discouraged"),
+                  "accounts.example.com", origin);
+  EXPECT(Contains(env, R"("ok":true)"));
+  EXPECT(ClientData(env) ==
+         BuildWebAuthnClientDataJson("webauthn.create",
+                                     "AAECAwQFBgcICQoLDA0ODw", origin));
+  std::string bridge_id = CredentialId(env);
+  env = RunBridge(LAUFEY_PASSKEY_GET, GetOptions(bridge_id, "discouraged"),
+                  "accounts.example.com", origin);
+  EXPECT(Contains(env, R"("ok":true)"));
+  EXPECT(ClientData(env) ==
+         BuildWebAuthnClientDataJson("webauthn.get", "CQgHBgUEAwIBAP7__T4_QA",
+                                     origin));
+  // Registering again with the credential excluded: InvalidStateError.
+  std::string excluded = CreateOptions("discouraged", "discouraged");
+  excluded.insert(excluded.size() - 1,
+                  R"(,"excludeCredentials":[{"type":"public-key","id":")" +
+                      bridge_id + "\"}]");
+  env = RunBridge(LAUFEY_PASSKEY_CREATE, excluded, "accounts.example.com",
+                  origin);
+  EXPECT(Contains(env, R"("domException":"InvalidStateError")"));
+  // An RP ID the document can't claim never reaches the key.
+  env = RunBridge(LAUFEY_PASSKEY_GET, GetOptions(bridge_id, "discouraged"),
+                  "evil.test", "https://evil.test");
+  EXPECT(Contains(env, R"("code":"invalid_rp")"));
+  // An origin the bridge can't put in clientDataJSON.
+  env = RunBridge(LAUFEY_PASSKEY_GET, GetOptions(bridge_id, "discouraged"),
+                  "accounts.example.com", "myapp://app");
+  EXPECT(Contains(env, R"("code":"invalid_rp")"));
+
   SetPasskeyLinuxUiForTesting(nullptr);
   g_use_key(nullptr, 0xffffffffu);
 }
@@ -403,6 +525,7 @@ int main() {
   TestCanonicalOptions();
   TestReachable();
   TestEnvelopes();
+  TestBridgeEnvelopes();
   TestWithoutLibrary();
   std::printf("pure parts and the missing library: ok\n");
 

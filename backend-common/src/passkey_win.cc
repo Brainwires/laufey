@@ -9,8 +9,9 @@
 // dialog is up, so each ceremony runs on its own worker thread; the HWND is
 // only the dialog's owner. The caller builds clientDataJSON on Windows: we
 // write {"type","challenge","origin":"https://<rpId>","crossOrigin":false}
-// (what @clerk/electron-passkeys does too) and the OS hashes it. Windows
-// accepts any RP ID without an entitlement.
+// (what @clerk/electron-passkeys does too) and the OS hashes it; the web view
+// WebAuthn bridge passes the page's own (PasskeyStartWinForWebAuthnBridge).
+// Windows accepts any RP ID without an entitlement.
 
 #include "laufey_passkey.h"
 
@@ -257,7 +258,10 @@ struct CredentialList {
   }
 };
 
+// `client_data_json`: the bytes the OS hashes (BuildPasskeyClientDataJson's
+// for the app's own API, the web view bridge's for a page).
 std::string MakeCredential(HWND hwnd, const PasskeyCreationOptions& o,
+                           const std::string& client_data_json,
                            DWORD timeout_ms, GUID* cancellation_id) {
   const WebAuthnApi& api = Api();
   std::wstring rp_id = Utf8ToWide(o.rp_id);
@@ -296,8 +300,6 @@ std::string MakeCredential(HWND hwnd, const PasskeyCreationOptions& o,
   cose.cCredentialParameters = static_cast<DWORD>(params.size());
   cose.pCredentialParameters = params.data();
 
-  std::string client_data_json = BuildPasskeyClientDataJson(
-      "webauthn.create", o.challenge_b64url, o.rp_id);
   WEBAUTHN_CLIENT_DATA client_data{};
   client_data.dwVersion = kStructVersion1;
   client_data.cbClientDataJSON = static_cast<DWORD>(client_data_json.size());
@@ -367,11 +369,10 @@ std::string MakeCredential(HWND hwnd, const PasskeyCreationOptions& o,
 }
 
 std::string GetAssertion(HWND hwnd, const PasskeyRequestOptions& o,
-                         DWORD timeout_ms, GUID* cancellation_id) {
+                         const std::string& client_data_json, DWORD timeout_ms,
+                         GUID* cancellation_id) {
   const WebAuthnApi& api = Api();
   std::wstring rp_id = Utf8ToWide(o.rp_id);
-  std::string client_data_json =
-      BuildPasskeyClientDataJson("webauthn.get", o.challenge_b64url, o.rp_id);
   WEBAUTHN_CLIENT_DATA client_data{};
   client_data.dwVersion = kStructVersion1;
   client_data.cbClientDataJSON = static_cast<DWORD>(client_data_json.size());
@@ -461,8 +462,13 @@ uint32_t PasskeyCapabilitiesWin() {
   return flags;
 }
 
-void PasskeyStartWin(std::shared_ptr<PasskeyCeremony> ceremony,
-                     void* hwnd_ptr) {
+namespace {
+
+// PasskeyStartWin, and the bridge's: `client_data_json` non-empty is the
+// clientDataJSON the OS hashes (else the app API's, from the RP ID), and
+// `timeout_ms` non-zero replaces the options' timeout.
+void StartWin(std::shared_ptr<PasskeyCeremony> ceremony, void* hwnd_ptr,
+              std::string client_data_json, uint32_t timeout_ms) {
   if (!ceremony)
     return;
   const WebAuthnApi& api = Api();
@@ -510,12 +516,23 @@ void PasskeyStartWin(std::shared_ptr<PasskeyCeremony> ceremony,
         kPasskeyCancelRepeatMs);
   }
 
-  DWORD timeout = ceremony->has_timeout() ? ceremony->timeout_ms()
-                                          : kPasskeyDefaultTimeoutMs;
+  DWORD timeout = timeout_ms                ? timeout_ms
+                  : ceremony->has_timeout() ? ceremony->timeout_ms()
+                                            : kPasskeyDefaultTimeoutMs;
   ceremony->StartTimeout(timeout);
+  if (client_data_json.empty()) {
+    client_data_json =
+        ceremony->is_create()
+            ? BuildPasskeyClientDataJson("webauthn.create",
+                                         ceremony->creation().challenge_b64url,
+                                         ceremony->creation().rp_id)
+            : BuildPasskeyClientDataJson("webauthn.get",
+                                         ceremony->request().challenge_b64url,
+                                         ceremony->request().rp_id);
+  }
 
   std::thread([ceremony, hwnd, timeout, cancellation_id, cancellable,
-               trace_start] {
+               trace_start, client_data_json] {
     if (ceremony->delivered()) {
       // Aborted before the OS call started.
       ceremony->Finish(
@@ -530,14 +547,35 @@ void PasskeyStartWin(std::shared_ptr<PasskeyCeremony> ceremony,
                      : "WebAuthNAuthenticatorGetAssertion starts",
                  S_OK);
     std::string envelope =
-        ceremony->is_create()
-            ? MakeCredential(hwnd, ceremony->creation(), os_timeout, id)
-            : GetAssertion(hwnd, ceremony->request(), os_timeout, id);
+        ceremony->is_create() ? MakeCredential(hwnd, ceremony->creation(),
+                                               client_data_json, os_timeout, id)
+                              : GetAssertion(hwnd, ceremony->request(),
+                                             client_data_json, os_timeout, id);
     TracePasskey(trace_start, id,
                  ("the OS call returned: " + envelope.substr(0, 160)).c_str(),
                  S_OK);
     ceremony->Finish(envelope);
   }).detach();
+}
+
+}  // namespace
+
+void PasskeyStartWin(std::shared_ptr<PasskeyCeremony> ceremony,
+                     void* hwnd_ptr) {
+  StartWin(std::move(ceremony), hwnd_ptr, std::string(), 0);
+}
+
+void PasskeyStartWinForWebAuthnBridge(std::shared_ptr<PasskeyCeremony> ceremony,
+                                      const std::string& client_data_json,
+                                      uint32_t timeout_ms, void* hwnd) {
+  if (!ceremony)
+    return;
+  if (client_data_json.empty()) {
+    ceremony->Finish(
+        PasskeyErrorEnvelope(kPasskeyUnknown, "no client data for the page"));
+    return;
+  }
+  StartWin(std::move(ceremony), hwnd, client_data_json, timeout_ms);
 }
 
 }  // namespace laufey_common

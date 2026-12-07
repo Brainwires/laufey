@@ -23,6 +23,8 @@
 #include "laufey_system.h"
 #include "laufey_single_instance.h"
 #include "laufey_bridge_origin.h"
+#include "laufey_committed_origin.h"
+#include "webauthn_bridge_linux.h"
 #include "laufey_downloads.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_json.h"
@@ -196,6 +198,10 @@ struct LinuxWindowState {
   // The secret the bridge script of this window's top frame sends with every
   // call (see BridgeToken). Fixed for the window's life.
   std::string bridge_token;
+  // The origin of the document the top frame committed, and the calls held
+  // while a navigation is pending (laufey_committed_origin.h): a call's
+  // origin is never read from the web view's moving URI.
+  laufey_common::CommittedOriginGate committed;
 };
 
 // Track the click_count from press events for use in the corresponding release.
@@ -830,13 +836,22 @@ static bool SaveSchemeResponseIfDownload(uint32_t wid,
                                          const char* uri);
 #endif
 
+// The origin of the document the window's top frame committed, or "" while
+// a navigation is pending (CommittedOriginGate::AttributableOrigin; defined
+// after the backend). GTK thread.
+static std::string TopFrameAttributableOrigin(uint32_t window_id);
+
 // getUserMedia (API 53, laufey_media_capture.h). WebKitGTK names neither
-// the asking frame nor its origin, so the top-level document's origin is the
-// one checked; a sub-frame only gets this far when that document delegates
+// the asking frame nor its origin (WebKitUserMediaPermissionRequest keeps
+// none, through 2.52), so the top-level document's origin is the one
+// checked; a sub-frame only gets this far when that document delegates
 // the device to it (Permissions Policy, allow="microphone"), as WebKit
-// enforces before asking. Screen capture is refused. Every other permission
-// keeps WebKit's default (refused). The request is answered exactly once, on
-// the GTK thread.
+// enforces before asking. That origin is the one the top frame committed,
+// never the web view's URI (which already names a pending navigation's
+// target while the old document still runs and can still ask): a request
+// made while a navigation is pending is refused. Screen capture is refused.
+// Every other permission keeps WebKit's default (refused). The request is
+// answered exactly once, on the GTK thread.
 static gboolean on_permission_request(WebKitWebView* webview,
                                       WebKitPermissionRequest* request,
                                       gpointer user_data) {
@@ -852,31 +867,36 @@ static gboolean on_permission_request(WebKitWebView* webview,
   if (webkit_user_media_permission_is_for_display_device(media))
     kinds |= laufey_common::kMediaCaptureOther;
 #endif
-  const char* uri = webkit_web_view_get_uri(webview);
-  std::string origin = uri ? laufey_common::OriginOfUrl(uri)
-                           : std::string(laufey_common::kOpaqueOrigin);
   uint32_t wid = static_cast<uint32_t>(GPOINTER_TO_UINT(user_data));
+  std::string origin = TopFrameAttributableOrigin(wid);
+  if (origin.empty()) {
+    webkit_permission_request_deny(request);
+    return TRUE;
+  }
   g_object_ref(request);
   g_object_ref(webview);
   laufey_common::MediaCaptureRequests::Instance().Request(
-      wid, origin, origin, kinds, [request, webview, origin](bool allow) {
+      wid, origin, origin, kinds, [request, webview, wid, origin](bool allow) {
         struct Answer {
           WebKitPermissionRequest* request;
           WebKitWebView* webview;
+          uint32_t wid;
           std::string origin;
           bool allow;
         };
         // Runs at once on the GTK thread, else is queued to it. A grant
-        // stands only while the web view's top-level document is still of
-        // the origin the request was made for.
+        // stands only while the window's committed top-level document is
+        // still of the origin the request was made for, with no navigation
+        // pending.
         g_main_context_invoke_full(
             nullptr, G_PRIORITY_DEFAULT,
             [](gpointer data) -> gboolean {
               auto* answer = static_cast<Answer*>(data);
               std::string current = laufey_common::kOpaqueOrigin;
               if (answer->allow) {
-                if (const char* now = webkit_web_view_get_uri(answer->webview))
-                  current = laufey_common::OriginOfUrl(now);
+                std::string now = TopFrameAttributableOrigin(answer->wid);
+                if (!now.empty())
+                  current = now;
               }
               if (laufey_common::MediaCaptureGrantStands(
                       answer->allow, answer->origin, current))
@@ -885,7 +905,7 @@ static gboolean on_permission_request(WebKitWebView* webview,
                 webkit_permission_request_deny(answer->request);
               return G_SOURCE_REMOVE;
             },
-            new Answer{request, webview, origin, allow},
+            new Answer{request, webview, wid, origin, allow},
             [](gpointer data) {
               auto* answer = static_cast<Answer*>(data);
               g_object_unref(answer->request);
@@ -1157,12 +1177,18 @@ static void GuardMainFrameLoad(WebKitWebView* webview, uint32_t wid) {
 }
 #endif
 
+// WebKitGTKBackend::OnMainFrameLoad (defined after the backend).
+static void NoteMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
+                              const char* uri);
+
 static void on_load_changed(WebKitWebView* webview, WebKitLoadEvent load_event,
                             gpointer user_data) {
   uint32_t wid = static_cast<uint32_t>(GPOINTER_TO_UINT(user_data));
   if (wid == 0) {
     return;
   }
+  // First: the bridge's committed origin follows the main frame's loads.
+  NoteMainFrameLoad(wid, load_event, webkit_web_view_get_uri(webview));
 #if !WEBKIT_CHECK_VERSION(2, 40, 0)
   if (load_event == WEBKIT_LOAD_STARTED ||
       load_event == WEBKIT_LOAD_REDIRECTED) {
@@ -1391,6 +1417,15 @@ class WebKitGTKBackend : public LaufeyBackend {
   // the base class's "false". The only backdrop is the compositor's blur.
   uint32_t WindowCapabilities() override;
   // Passkeys: security keys through libwebauthn (passkey_linux.cc).
+  // The page WebAuthn provider hook (API 63; webauthn_bridge_linux.h).
+  void SetWebAuthnProvider(laufey_webauthn_provider_fn handler, void* user_data,
+                           uint32_t flags) override {
+    laufey_webauthn_gtk::SetProvider(handler, user_data, flags);
+  }
+  int32_t WebAuthnProviderRespond(uint64_t id, const char* json) override {
+    return laufey_webauthn_gtk::Respond(id, json);
+  }
+
   uint32_t PasskeyCapabilities() override {
     return laufey_common::PasskeyCapabilitiesLinux();
   }
@@ -1613,6 +1648,13 @@ class WebKitGTKBackend : public LaufeyBackend {
                       const std::vector<uint32_t>& bottom_to_top) override;
 
   void HandleJsMessage(uint32_t window_id, const char* json);
+  // The window's committed top-level origin, "" while a navigation is
+  // pending or for an unknown window (TopFrameAttributableOrigin).
+  std::string AttributableOrigin(uint32_t window_id);
+  // The window's top frame started / committed / ended a load: the bridge's
+  // committed origin (CommittedOriginGate). `uri` is the web view's URI.
+  void OnMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
+                       const char* uri);
 
   // Drops the state of a window GTK destroyed on its own (the user closed it:
   // delete-event fell through to GTK's default handler). CloseWindow() drops
@@ -1633,6 +1675,17 @@ class WebKitGTKBackend : public LaufeyBackend {
 // Static instance pointer for GTK callbacks
 static WebKitGTKBackend* g_gtk_backend = nullptr;
 
+static void NoteMainFrameLoad(uint32_t window_id, WebKitLoadEvent event,
+                              const char* uri) {
+  if (g_gtk_backend)
+    g_gtk_backend->OnMainFrameLoad(window_id, event, uri);
+}
+
+static std::string TopFrameAttributableOrigin(uint32_t window_id) {
+  return g_gtk_backend ? g_gtk_backend->AttributableOrigin(window_id)
+                       : std::string();
+}
+
 // GtkWidget → window_id mapping for script message routing
 static std::map<WebKitUserContentManager*, uint32_t>
     g_content_manager_to_laufey_id;
@@ -1647,6 +1700,13 @@ static std::map<WebKitUserContentManager*, uint32_t>
 // per-window token in its closure, captured at document start before any page
 // script runs, and sends it with every call; a message without the window's
 // token is dropped. No other frame can read the closure.
+//
+// Nor does the signal name the sending document. Its origin is the one the
+// top frame committed (recorded at WEBKIT_LOAD_COMMITTED, never the web
+// view's URI, which already names a navigation's target while the old
+// document still runs), and the bridge script reports its own document's
+// origin, captured at document start: a call is accepted only when the two
+// are equal and no navigation is pending (laufey_committed_origin.h).
 static std::string NewBridgeToken() {
   unsigned char bytes[16];
   size_t got = 0;
@@ -2307,6 +2367,8 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", LaufeyWebContext(),
                      "user-content-manager", content_manager, nullptr));
     any_web_view_created_.store(true);
+    // WebAuthn for the window's top frame (webauthn_bridge_linux.h).
+    laufey_webauthn_gtk::Attach(webview, content_manager, window_id, 0);
 
     g_signal_connect(webview, "script-dialog", G_CALLBACK(on_script_dialog),
                      nullptr);
@@ -2369,6 +2431,7 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         RuntimeLoader::GetInstance()->GetJsNamespace(),
         "__laufeyPost(__laufeyStringify({\n"
         "            token: __laufeyToken,\n"
+        "            origin: __laufeyOrigin,\n"
         "            callId: callId,\n"
         "            method: path.join('.'),\n"
         "            args: processedArgs\n"
@@ -2378,7 +2441,11 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         "__laufeyHandler.postMessage.bind(__laufeyHandler);\n"
         "  const __laufeyStringify = JSON.stringify;\n"
         "  const __laufeyToken = '" +
-            bridge_token + "';\n",
+            bridge_token +
+            "';\n"
+            // The document's own origin, read before any page script runs
+            // (HandleJsMessage compares it with the committed one).
+            "  const __laufeyOrigin = String(self.origin);\n",
         RuntimeLoader::GetInstance()->BridgeGuardJs());
     // Inject the bridge into the top frame only. Cross-origin/sub frames must
     // not inherit it; otherwise embedded content could invoke bindings running
@@ -3787,23 +3854,36 @@ void WebKitGTKBackend::HandleJsMessage(uint32_t window_id,
 
   // Only the window's top-frame bridge script knows its token (see
   // NewBridgeToken); a sub-frame posting to the handler directly does not.
-  // The token proves the top frame; its origin is the web view's document's.
+  // The token proves the top frame; its origin is the one the top frame
+  // committed, and must be the one the script reports (CommittedOriginGate).
   std::string expected;
-  std::string origin = laufey_common::kOpaqueOrigin;
   {
     std::lock_guard<std::mutex> lock(windows_mutex_);
-    if (auto* state = GetWindow(window_id)) {
+    if (auto* state = GetWindow(window_id))
       expected = state->bridge_token;
-      const gchar* uri = webkit_web_view_get_uri(state->webview);
-      if (uri)
-        origin = laufey_common::OriginOfUrl(uri);
-    }
   }
   auto tokenIt = dict.find("token");
   if (expected.empty() || tokenIt == dict.end() ||
       !tokenIt->second->IsString() ||
       !TokensEqual(tokenIt->second->GetString(), expected)) {
     return;
+  }
+  auto originIt = dict.find("origin");
+  std::string reported = originIt != dict.end() && originIt->second->IsString()
+                             ? originIt->second->GetString()
+                             : std::string();
+  std::string origin;
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    auto* state = GetWindow(window_id);
+    if (!state)
+      return;
+    // Held while a navigation is pending (OnMainFrameLoad hands it back if
+    // the load ends without committing); dropped from any other document.
+    if (state->committed.Decide(reported, jsonStr, &origin) !=
+        laufey_common::CommittedOriginGate::Decision::kAccept) {
+      return;
+    }
   }
 
   auto callIdIt = dict.find("callId");
@@ -3836,6 +3916,42 @@ void WebKitGTKBackend::HandleJsMessage(uint32_t window_id,
 
   RuntimeLoader::GetInstance()->OnJsCall(window_id, call_id, method, args,
                                          origin);
+}
+
+std::string WebKitGTKBackend::AttributableOrigin(uint32_t window_id) {
+  std::lock_guard<std::mutex> lock(windows_mutex_);
+  auto* state = GetWindow(window_id);
+  return state ? state->committed.AttributableOrigin() : std::string();
+}
+
+void WebKitGTKBackend::OnMainFrameLoad(uint32_t window_id,
+                                       WebKitLoadEvent event, const char* uri) {
+  std::vector<std::string> released;
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    auto* state = GetWindow(window_id);
+    if (!state)
+      return;
+    switch (event) {
+      case WEBKIT_LOAD_STARTED:
+        state->committed.LoadStarted();
+        break;
+      case WEBKIT_LOAD_REDIRECTED:
+        break;
+      case WEBKIT_LOAD_COMMITTED:
+        // At commit the URI is the committed document's.
+        state->committed.Committed(uri ? laufey_common::OriginOfUrl(uri)
+                                       : laufey_common::kOpaqueOrigin);
+        break;
+      case WEBKIT_LOAD_FINISHED:
+        // Also after a failed load (WebKitGTK emits FINISHED after
+        // load-failed): calls held meanwhile are the shown document's.
+        released = state->committed.LoadSettled();
+        break;
+    }
+  }
+  for (const std::string& message : released)
+    HandleJsMessage(window_id, message.c_str());
 }
 
 // ============================================================================

@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 62
+#define LAUFEY_API_VERSION 63
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -991,6 +991,33 @@ typedef void (*laufey_second_instance_fn)(void* user_data,
 typedef void (*laufey_passkey_result_fn)(void* user_data,
                                          const char* result_json);
 
+// --- WebAuthn provider (API >= 63) -----------------------------------------
+//
+// The app as the authenticator behind its web views' navigator.credentials
+// (a page's own WebAuthn, for any relying party): set_webauthn_provider
+// registers a handler that receives each ceremony a page starts, after the
+// backend's browser checks, and answers it with webauthn_provider_respond.
+// See docs/webviews.md ("WebAuthn provider") for the contract and the JSON.
+//
+// Event kinds the handler receives.
+#define LAUFEY_WEBAUTHN_PROVIDER_REQUEST 0  // a ceremony: answer it
+#define LAUFEY_WEBAUTHN_PROVIDER_CANCEL 1   // a ceremony ended unanswered
+// Flags for set_webauthn_provider: what the provider is, which the page sees
+// through PublicKeyCredential's static methods.
+// A user-verifying platform authenticator
+// (isUserVerifyingPlatformAuthenticatorAvailable() resolves true).
+#define LAUFEY_WEBAUTHN_PROVIDER_PLATFORM (1u << 0)
+// Answers mediation: "conditional" requests (isConditionalMediationAvailable()
+// resolves true; without it a conditional get is NotSupportedError).
+#define LAUFEY_WEBAUTHN_PROVIDER_CONDITIONAL (1u << 1)
+
+// A provider event: `kind` LAUFEY_WEBAUTHN_PROVIDER_*, `event_json` a
+// NUL-terminated UTF-8 JSON object valid only for the call (copy it). Called
+// on the backend's UI thread; it must return promptly (answer later, from
+// any thread).
+typedef void (*laufey_webauthn_provider_fn)(void* user_data, uint32_t kind,
+                                            const char* event_json);
+
 // --- UI-thread tasks (API >= 42) -------------------------------------------
 //
 // A task for dispatch_ui_task. Called EXACTLY ONCE: with `ran` true on the
@@ -1343,6 +1370,11 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // docs/webviews.md).
 #define LAUFEY_WEBVIEW_CAP_WEBAUTHN_PLATFORM (1u << 21)
 #define LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY (1u << 22)
+// The WebAuthn provider hook (API >= 63): set_webauthn_provider's handler
+// receives the ceremonies pages start, in views and in windows' own pages
+// (WebKitGTK, WKWebView on macOS 11+, WebView2; NULL entry points and no bit
+// on CEF and Winit).
+#define LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER (1u << 23)
 // Bits 24..27: the engine (LAUFEY_WEBVIEW_ENGINE_*), 0 when unsupported.
 #define LAUFEY_WEBVIEW_ENGINE_SHIFT 24
 #define LAUFEY_WEBVIEW_ENGINE_MASK (0xfu << 24)
@@ -3552,6 +3584,28 @@ struct laufey_backend_api {
   bool (*set_window_backdrop_ex)(void* backend_data, uint32_t window_id,
                                  int backdrop, int material, int vibrancy_state,
                                  double corner_radius);
+
+  // --- WebAuthn provider (API >= 63) -----------------------------------------
+  //
+  // Registers the app's WebAuthn provider (`handler` NULL removes it; a
+  // ceremony it hasn't answered then fails with NotAllowedError). `flags`:
+  // LAUFEY_WEBAUTHN_PROVIDER_*. Pages loaded after the call see it. Without
+  // a provider, ceremonies go to the backend's own authenticators (WebKitGTK:
+  // security keys, LAUFEY_WEBVIEW_CAP_WEBAUTHN_SECURITY_KEY; WKWebView and
+  // WebView2: the engine's own WebAuthn until a provider is first
+  // registered, the OS passkey API after). Any thread.
+  // LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER says where it works; NULL elsewhere.
+  void (*set_webauthn_provider)(void* backend_data,
+                                laufey_webauthn_provider_fn handler,
+                                void* user_data, uint32_t flags);
+  // Answers REQUEST `id` once: {"type":"credential","credential":{...}},
+  // {"type":"error","name":"<DOMException>"} or {"type":"fallthrough"}
+  // (docs/webviews.md). LAUFEY_WEBVIEW_OK; LAUFEY_WEBVIEW_INVALID for an
+  // unknown (answered, cancelled) id or a document that isn't a JSON object.
+  // A credential that fails the backend's checks reaches the page as
+  // NotAllowedError. Any thread. NULL where set_webauthn_provider is.
+  int32_t (*webauthn_provider_respond)(void* backend_data, uint64_t id,
+                                       const char* response_json);
 };
 
 #ifdef __cplusplus

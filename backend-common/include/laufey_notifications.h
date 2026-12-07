@@ -190,6 +190,9 @@ bool DecodeToastArguments(const std::string& args, std::string* tag,
 
 // HMAC-SHA256 (RFC 2104), the raw 32-byte tag.
 std::string HmacSha256(const std::string& key, const std::string& message);
+// SHA-256 (FIPS 180-4), the raw 32-byte digest (also the web view WebAuthn
+// bridge's clientDataHash and RP ID hash checks).
+std::string Sha256Digest(const std::string& data);
 
 constexpr size_t kNotificationClickKeyBytes = 32;
 // The key's file in the app data directory: hex, owner-only (0600 on Unix;
