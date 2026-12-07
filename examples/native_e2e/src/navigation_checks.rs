@@ -190,7 +190,12 @@ pub async fn run() {
 
   let asked = clock().elapsed().as_millis();
   let win = Window::new(480, 320).load(&format!("{own}/"));
-  let first = wait_location(&win, &format!("{own}/"), 100).await;
+  // Up to 60 s: under the OS proxy configuration (the default "system"
+  // mode) a CEF window on Windows holds even a loopback request until its
+  // proxy resolver has initialized, and a GitHub windows-latest runner's
+  // WPAD detection has taken 15 s per window there (the page arrived at
+  // +27 s). This checks that the load happens, not how fast.
+  let first = wait_location(&win, &format!("{own}/"), 300).await;
   let first_ok = first.as_deref() == Some(format!("{own}/").as_str());
   if !first_ok {
     // Diagnostics only (the check below decides): when the server read the
