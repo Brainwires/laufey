@@ -424,6 +424,137 @@ The answer for a `get`:
 }
 ```
 
+### Being the authenticator: user verification and keys
+
+A provider that answers with its own credentials needs two things from the OS:
+to verify the user (the `UV` flag it sets in `authenticatorData`) and a key the
+private half of which never leaves the machine. API 64 adds both, on the WebView
+backend on macOS, Windows and Linux (the entry points are `NULL` on CEF, Winit
+and iOS; Rust: `laufey::authenticator_capabilities`, `verify_user`,
+`key_create`, `key_sign`, `key_get`, `key_delete`, `key_list`).
+
+`authenticator_capabilities(reason)` says what exists, as
+`LAUFEY_AUTHENTICATOR_CAP_*` bits, and why something is missing. It asks the OS,
+so it may block for a few seconds: call it off the UI thread, once at start-up,
+and set `LAUFEY_WEBAUTHN_PROVIDER_PLATFORM` from it.
+
+| Bit                            | macOS                                                                    | Windows                                       | Linux                                           |
+| ------------------------------ | ------------------------------------------------------------------------ | --------------------------------------------- | ----------------------------------------------- |
+| `USER_VERIFICATION`            | LocalAuthentication can evaluate device-owner authentication             | Windows Hello is available and set up         | polkit's authority is on (or starts on) the bus |
+| `KEYS`                         | always                                                                   | always                                        | `liblaufey_webauthn.so` has the P-256 calls     |
+| `KEYS_SECURE_ENCLAVE`          | a Secure Enclave, and the app signed with a keychain access group        | never                                         | never                                           |
+| `KEYS_TPM`                     | never                                                                    | the Platform Crypto Provider opens with P-256 | never                                           |
+| `KEYS_BOUND_USER_VERIFICATION` | the app signed with a keychain access group (the OS enforces it per key) | never (laufey verifies before each signature) | never (laufey verifies before each signature)   |
+
+#### User verification
+
+`verify_user(window_id, reason, polkit_action, timeout_ms, callback, user_data)`
+asks the OS to verify the user; `callback(user_data, result, reason)` runs
+exactly once, on any thread, with `LAUFEY_USER_VERIFICATION_VERIFIED`,
+`_CANCELLED` (dismissed, or `timeout_ms` passed: 0 is 120 s, at most 600 s),
+`_UNAVAILABLE` (nothing here can verify, with why) or `_FAILED` (not verified,
+or bad arguments).
+
+- **macOS**: `LAContext` with `LAPolicyDeviceOwnerAuthentication`: Touch ID, a
+  paired Apple Watch or the account password, `reason` in the system's panel.
+  The panel belongs to no window (LocalAuthentication takes none); the timeout
+  invalidates the context, which dismisses it.
+- **Windows**: Windows Hello's `UserConsentVerifier`, through
+  `IUserConsentVerifierInterop::RequestVerificationForWindowAsync`, owned by
+  `window_id`'s window (0: the app's foreground window, else its first visible
+  one). Its availability is checked first, so a machine without Hello answers
+  `UNAVAILABLE` ("Windows Hello isn't set up for this user ...") instead of an
+  error. The timeout cancels the operation.
+- **Linux**: polkit's `CheckAuthorization` on the system bus for
+  `polkit_action`, an action the app installs, with `AllowUserInteraction` and
+  the app's own process as the subject, so the session's authentication agent
+  asks for the user's password (or fingerprint, where PAM has one). Without
+  `polkit_action` the answer is `UNAVAILABLE`. polkit refuses message details
+  from an ordinary caller, so `reason` goes in the details as `laufey.reason`,
+  which the action's message shows with `$(laufey.reason)`. A dismissed dialog
+  is `CANCELLED`; no agent in the session, no polkit, no system bus or an action
+  that isn't installed are `UNAVAILABLE`, with why. The timeout calls
+  `CancelCheckAuthorization`, which closes the dialog. An action for this
+  (`/usr/share/polkit-1/actions/com.example.app.verify.policy`):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="com.example.app.verify">
+    <description>Verify it's you</description>
+    <message>$(laufey.reason)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
+```
+
+`auth_self` (not `auth_self_keep`) asks every time, which is what user
+verification means.
+
+#### Keys
+
+Non-exportable ECDSA P-256 keys, named by a `tag` the app picks (1 to 128 of
+`A-Z a-z 0-9 . _ -`; the app id keeps apps apart). Each call blocks and must not
+be made on the UI thread; strings out are freed with `string_free`. Statuses:
+`LAUFEY_KEY_OK`, `_NOT_FOUND`, `_UNAVAILABLE` (the OS facility can't answer,
+with why), `_FAILED`, `_CANCELLED` (the user didn't verify) and `_EXISTS`.
+
+- `key_create(tag, flags, key_json, reason)`:
+  `LAUFEY_KEY_REQUIRE_USER_VERIFICATION` (every signature needs the user
+  verified) and `LAUFEY_KEY_HARDWARE_ONLY` (`UNAVAILABLE` rather than a software
+  key). A tag that is taken is `EXISTS`; a key is never replaced.
+- `key_sign(window_id, tag, data_b64url, format, prompt, polkit_action,
+  timeout_ms, signature_b64url, reason)`:
+  ECDSA over SHA-256 of the data (1 to `LAUFEY_KEY_MAX_SIGN_BYTES` bytes,
+  base64url), as `LAUFEY_KEY_SIGNATURE_DER` (an X9.62 `Ecdsa-Sig-Value`: what a
+  WebAuthn ES256 `signature` is) or `_RAW` (`r || s`, 64 bytes: JOSE,
+  WebCrypto). For a WebAuthn assertion the data is
+  `authenticatorData || clientDataHash`, the hash being the event's
+  `clientDataHash`. A key that needs user verification asks for it first, with
+  `prompt`, owned by `window_id`, within `timeout_ms`.
+- `key_get(tag, key_json, reason)`, `key_delete(tag, reason)` (for good;
+  `NOT_FOUND` without one) and `key_list(tag_prefix, keys_json, reason)` (a JSON
+  array, sorted by tag).
+
+A key's document:
+
+```json
+{
+  "tag": "example.com.1",
+  "protection": "secure-enclave",
+  "userVerification": "os",
+  "algorithm": -7,
+  "publicKey": "BGd2...",
+  "cosePublicKey": "pQECAyYgASFYIG..."
+}
+```
+
+`protection` is `"secure-enclave"`, `"tpm"` or `"software"`; `userVerification`
+`"none"`, `"os"` (the OS refuses the key until the user is verified) or `"app"`
+(laufey calls `verify_user` before each signature); `publicKey` the SEC1
+uncompressed point (65 bytes) and `cosePublicKey` the same key as a COSE_Key
+(`{1: 2, 3: -7, -1: 1, -2: x, -3: y}`, CTAP2's canonical order), which goes in
+the attested credential data of a registration's `authenticatorData`.
+
+| OS      | Where keys live                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `REQUIRE_USER_VERIFICATION`                                                                                                                                                                                                                          |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS   | An app signed with a keychain access group: the Secure Enclave (`kSecAttrTokenIDSecureEnclave`), or a software key in the data-protection keychain on a Mac without one, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Any other build (unsigned, ad-hoc, no access group) can't use the data-protection keychain, so has no Secure Enclave keys (`HARDWARE_ONLY` is `UNAVAILABLE`, naming the entitlement): software keys in the login keychain, never extractable. | Data-protection keychain: `kSecAccessControlUserPresence` on the key (`"os"`); the signature's `LAContext` carries `prompt` and the timeout. Login keychain: `"app"`.                                                                                |
+| Windows | NCrypt, per user: the Microsoft Platform Crypto Provider (the TPM) when it takes P-256, else the Microsoft Software Key Storage Provider (the key file under the user's DPAPI key, export policy 0).                                                                                                                                                                                                                                                                   | `"app"`: Windows Hello before each signature. NCrypt's `NCRYPT_UI_POLICY` is not Windows Hello (a password dialog of its own, or the TPM's usage PIN), and Windows Hello's own key provider ties keys to the Hello container rather than to the app. |
+| Linux   | Software keys: the P-256 scalar sealed in the Secret Service through the [secure store](secure-store.md) (service `laufey.platform-keys`, the app's own items, never a plaintext fallback), the arithmetic in `liblaufey_webauthn.so` (RustCrypto's `p256`, RFC 6979 signatures). The scalar is in the app's memory only while a call uses it. `HARDWARE_ONLY` is `UNAVAILABLE`.                                                                                       | `"app"`: polkit before each signature, for the signature's `polkit_action`.                                                                                                                                                                          |
+
+On Windows and Linux (as with the secure store) a program running as the same
+user can use the app's keys; on macOS another program gets the Keychain's
+prompt, except where code runs inside the app. `"app"` user verification is
+laufey's promise, not the hardware's: code in the app's process can sign without
+it. A rebuilt unsigned or ad-hoc macOS app is another app to the login
+keychain's access list, so macOS asks before it uses an older build's key.
+
 ## Events
 
 Every event carries a JSON object; `CLOSED` is the last one and fires exactly
