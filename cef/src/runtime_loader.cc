@@ -2670,6 +2670,61 @@ static uint32_t Backend_CreateWindowImpl(void* data, uint32_t flags) {
   return window_id;
 }
 
+uint32_t LaufeyCefCreatePopupWindow(
+    const laufey_common::WebViewPopupGeometry& geometry,
+    CefRefPtr<CefWindow>* window_out, CefRefPtr<CefBrowserView>* page_out) {
+  CEF_REQUIRE_UI_THREAD();
+  auto* handler = LaufeyHandler::GetInstance();
+  if (!handler || laufey_common::NewWindowsRefused())
+    return 0;
+  auto* loader = RuntimeLoader::GetInstance();
+  uint32_t window_id = loader->AllocateWindowId();
+  // The popup's page titles the window (child_webview.cc), never the blank
+  // page under it.
+  loader->MarkExplicitTitle(window_id);
+  CefBrowserSettings browser_settings;
+  CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();
+  extra_info->SetString("laufey_js_namespace", loader->GetJsNamespace());
+  CefRefPtr<CefBrowserView> browser_view = CefBrowserView::CreateBrowserView(
+      handler, "about:blank", browser_settings, extra_info, nullptr, nullptr);
+  if (!browser_view) {
+    loader->AbandonWindowCreation(window_id);
+    return 0;
+  }
+  // As Backend_CreateWindowImpl's task: the browser is created with the
+  // window, and its OnAfterCreated pops the id.
+  g_pending_laufey_ids.push(window_id);
+  CefRefPtr<CefWindow> window = CefWindow::CreateTopLevelWindow(
+      new LaufeyWindowDelegate(browser_view, window_id, 0));
+  if (!window) {
+    loader->AbandonWindowCreation(window_id);
+    return 0;
+  }
+  CefSetPageSize(browser_view, geometry.width, geometry.height);
+  if (geometry.has_position)
+    window->SetPosition(CefPoint(geometry.x, geometry.y));
+  *window_out = window;
+  *page_out = browser_view;
+  return window_id;
+}
+
+static void Backend_CloseWindow(void* data, uint32_t window_id);
+
+void LaufeyCefClosePopupWindow(uint32_t window_id) {
+  CEF_REQUIRE_UI_THREAD();
+  auto* loader = RuntimeLoader::GetInstance();
+  if (loader->GetBrowserForWindow(window_id)) {
+    Backend_CloseWindow(loader, window_id);
+    return;
+  }
+  // Its Browser not registered yet: the window itself.
+  if (CefRefPtr<CefBrowserView> view = LaufeyBrowserViewForId(window_id)) {
+    loader->MarkCloseAllowed(window_id);
+    if (CefRefPtr<CefWindow> window = view->GetWindow())
+      window->Close();
+  }
+}
+
 static uint32_t Backend_CreateWindow(void* data) {
   return Backend_CreateWindowImpl(data, 0);
 }

@@ -13,7 +13,11 @@
 //! focused view hand the focus back with their FOCUS "reason"; "forwardKeys"
 //! entries marked '!' are accepted where reported. On macOS CEF a click
 //! into a view reaches its page and leaves the view's overlay window key,
-//! and a key typed then reaches the view's page (input_reaches_view).
+//! and a key typed then reaches the view's page (input_reaches_view). On
+//! macOS WKWebView a Cmd-click on a link raises NEW_WINDOW with a tab
+//! disposition and loads nothing (modifier_click_new_window). On macOS
+//! (WKWebView, CEF) a click that runs window.open() under "allowPopups":
+//! "window" opens a new window with the popup's view (popup_window_opens).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -41,6 +45,16 @@ const g={mousedown:0,mouseup:0};\
 const put=()=>document.documentElement.dataset.got=JSON.stringify(g);\
 addEventListener('mousedown',()=>{g.mousedown++;put()},true);\
 addEventListener('mouseup',()=>{g.mouseup++;put()},true);put();</script>";
+// A link to /b filling the view (modifier_click_new_window).
+const PAGE_LINK: &str = "<!doctype html><title>webview-link</title>\
+<body style=\"margin:0\"><a id=l href=\"/b\" style=\"display:block;\
+width:100%;height:100vh\">b</a>";
+// A link filling the view whose click opens /b with window.open() and
+// window features (popup_window_opens).
+const PAGE_OPENER: &str = "<!doctype html><title>webview-opener</title>\
+<body style=\"margin:0\"><a id=l href=\"/b\" style=\"display:block;\
+width:100%;height:100vh\" onclick=\"window.open('/b','p',\
+'width=420,height=300');return false\">open</a>";
 // Served with a CSP that refuses eval (and every script).
 const PAGE_CSP: &str = "<!doctype html><title>webview-csp</title><p>csp</p>";
 const CSP_HEADER: &str =
@@ -73,6 +87,10 @@ fn serve() -> Option<String> {
           (PAGE_B, "")
         } else if path.starts_with("/input") {
           (PAGE_INPUT, "")
+        } else if path.starts_with("/link") {
+          (PAGE_LINK, "")
+        } else if path.starts_with("/opener") {
+          (PAGE_OPENER, "")
         } else if path.starts_with("/csp") {
           (PAGE_CSP, CSP_HEADER)
         } else {
@@ -368,6 +386,8 @@ pub async fn run(w: &Window) {
   focus_reasons(view, &events, caps).await;
 
   input_reaches_view(w, &base, caps).await;
+  modifier_click_new_window(w, &base, caps).await;
+  popup_window_opens(w, &base, caps).await;
 
   if caps.capture() {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -912,6 +932,281 @@ async fn input_reaches_view(
   _caps: laufey::WebViewCapabilities,
 ) {
   na("input into a web view (a macOS CEF check)");
+}
+
+/// macOS WKWebView: a link clicked with Cmd held loads nothing in the view
+/// and raises NEW_WINDOW "background-tab" ("foreground-tab" with Shift too),
+/// under the default "allowPopups" ("same-view"). The click goes through
+/// -[NSApplication sendEvent:] with the modifier flags set, as in
+/// input_reaches_view.
+#[cfg(target_os = "macos")]
+async fn modifier_click_new_window(
+  w: &Window,
+  base: &str,
+  caps: laufey::WebViewCapabilities,
+) {
+  use crate::overlay_checks::mac;
+  const COMMAND: usize = 1 << 20;
+  const SHIFT: usize = 1 << 17;
+  if caps.engine() != Some(laufey::WebViewEngine::WkWebView) {
+    na("a modifier click on a link in a web view (macOS WKWebView only)");
+    return;
+  }
+  let (events, sink) = recorder();
+  let (bx, by, bw, bh) = (40.0, 50.0, 320.0, 120.0);
+  let Ok(view) = laufey::create_webview(
+    w.id(),
+    &WebViewOptions {
+      url: format!("{base}/link"),
+      bounds: bounds(bx, by, bw, bh),
+      partition: Some("ephemeral:e2e-link".into()),
+      ..Default::default()
+    },
+    sink,
+  ) else {
+    check("a modifier click on a link: create_webview", false);
+    return;
+  };
+  if !saw(&events, WebViewEventKind::Load, "\"complete\"", 20).await {
+    check("a modifier click on a link: its page loads", false);
+    view.close();
+    return;
+  }
+  w.focus();
+  for _ in 0..40 {
+    if mac::app_active() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  if !mac::app_active() {
+    na("a modifier click on a link (the app never became active here)");
+    view.close();
+    return;
+  }
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let (ix, iy) = w.get_inner_position();
+  let (sx, sy) = (ix as f64 + bx + bw / 2.0, iy as f64 + by + bh / 2.0);
+  for (flags, keys, disposition) in [
+    (COMMAND, "Cmd", "background-tab"),
+    (COMMAND | SHIFT, "Cmd+Shift", "foreground-tab"),
+  ] {
+    let clicked = laufey::spawn_on_ui_thread(move || {
+      mac::click_at_screen_with(sx, sy, flags)
+    })
+    .await
+    .ok()
+    .flatten();
+    if clicked.is_none() {
+      na("a modifier click on a link (another app's window covers it)");
+      view.close();
+      return;
+    }
+    let needle = format!("\"disposition\":\"{disposition}\"");
+    check(
+      &format!("a {keys}-click on a link raises NEW_WINDOW \"{disposition}\""),
+      saw(&events, WebViewEventKind::NewWindow, &needle, 5).await,
+    );
+  }
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let loaded_b = events.lock().unwrap().iter().any(|e| {
+    e.kind == WebViewEventKind::Load && e.detail_json.contains("/b\"")
+  });
+  check(
+    "a link clicked with Cmd held loads nothing in the view",
+    !loaded_b,
+  );
+  check(
+    "a modifier click's NEW_WINDOW carries the link's URL",
+    saw(&events, WebViewEventKind::NewWindow, "/b\"", 1).await,
+  );
+  view.close();
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn modifier_click_new_window(
+  _w: &Window,
+  _base: &str,
+  _caps: laufey::WebViewCapabilities,
+) {
+  na("a modifier click on a link in a web view (a macOS WKWebView check)");
+}
+
+/// The number after `"key":` in a JSON object, or 0.
+fn json_u32(detail: &str, key: &str) -> u32 {
+  detail
+    .split(&format!("\"{key}\":"))
+    .nth(1)
+    .and_then(|t| {
+      t.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse().ok())
+    })
+    .unwrap_or(0)
+}
+
+/// macOS (WKWebView, CEF): under "allowPopups": "window" a click that runs
+/// window.open('/b', 'p', 'width=420,height=300') opens a new window: the
+/// opener's NEW_WINDOW "popup-window" names it and the popup's view, whose
+/// events (its LOAD of /b) come through the opener's sink; the window has
+/// the features' size; the popup's page has window.opener; webview_close on
+/// the popup's view sends its CLOSED ({"openerId"}) through the same sink.
+#[cfg(target_os = "macos")]
+async fn popup_window_opens(
+  w: &Window,
+  base: &str,
+  caps: laufey::WebViewCapabilities,
+) {
+  use crate::overlay_checks::mac;
+  if !caps.popup_windows() {
+    na("a popup in a window of its own (no LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS)");
+    return;
+  }
+  let (events, sink) = recorder();
+  let (bx, by, bw, bh) = (40.0, 50.0, 320.0, 120.0);
+  let Ok(view) = laufey::create_webview(
+    w.id(),
+    &WebViewOptions {
+      url: format!("{base}/opener"),
+      bounds: bounds(bx, by, bw, bh),
+      partition: Some("ephemeral:e2e-popup".into()),
+      allow_popups: Some("window".into()),
+      ..Default::default()
+    },
+    sink,
+  ) else {
+    check("a popup window: create_webview", false);
+    return;
+  };
+  if !saw(&events, WebViewEventKind::Load, "\"complete\"", 20).await {
+    check("a popup window: the opener's page loads", false);
+    view.close();
+    return;
+  }
+  w.focus();
+  for _ in 0..40 {
+    if mac::app_active() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  if !mac::app_active() {
+    na("a popup window (the app never became active here)");
+    view.close();
+    return;
+  }
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let (ix, iy) = w.get_inner_position();
+  let (sx, sy) = (ix as f64 + bx + bw / 2.0, iy as f64 + by + bh / 2.0);
+  let clicked =
+    laufey::spawn_on_ui_thread(move || mac::click_at_screen(sx, sy))
+      .await
+      .ok()
+      .flatten();
+  if clicked.is_none() {
+    na("a popup window (another app's window covers the view)");
+    view.close();
+    return;
+  }
+  let opened = saw(
+    &events,
+    WebViewEventKind::NewWindow,
+    "\"disposition\":\"popup-window\"",
+    10,
+  )
+  .await;
+  check(
+    "window.open() under \"window\" raises NEW_WINDOW \"popup-window\"",
+    opened,
+  );
+  if !opened {
+    view.close();
+    return;
+  }
+  let detail = events
+    .lock()
+    .unwrap()
+    .iter()
+    .find(|e| {
+      e.kind == WebViewEventKind::NewWindow
+        && e.detail_json.contains("popup-window")
+    })
+    .map(|e| e.detail_json.clone())
+    .unwrap_or_default();
+  let (window_id, popup_id) = (
+    json_u32(&detail, "windowId"),
+    json_u32(&detail, "webviewId"),
+  );
+  check(
+    "NEW_WINDOW \"popup-window\" names the window and the popup's view",
+    window_id != 0 && popup_id != 0 && popup_id != view.id(),
+  );
+  // The popup's events come through the opener's sink, with its own id.
+  let mut loaded = false;
+  for _ in 0..200 {
+    if events.lock().unwrap().iter().any(|e| {
+      e.web_view_id == popup_id
+        && e.kind == WebViewEventKind::Load
+        && e.detail_json.contains("\"complete\"")
+        && e.detail_json.contains("/b\"")
+    }) {
+      loaded = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  check(
+    "the popup's view loads /b, reported through the opener",
+    loaded,
+  );
+  let popup_window = Window::from_id(window_id);
+  let (pw, ph) = popup_window.get_size();
+  check(
+    &format!("the popup's window has the features' size ({pw}x{ph})"),
+    (pw - 420).abs() <= 2 && (ph - 300).abs() <= 2,
+  );
+  let popup = laufey::WebView::from_id(popup_id);
+  if caps.evaluate() {
+    check(
+      "the popup's page keeps window.opener",
+      evaluate(popup, "window.opener !== null").await.as_deref() == Ok("true"),
+    );
+  }
+  // The opener loaded nothing itself.
+  let opener_loaded_b = events.lock().unwrap().iter().any(|e| {
+    e.web_view_id == view.id()
+      && e.kind == WebViewEventKind::Load
+      && e.detail_json.contains("/b\"")
+  });
+  check("the opener's own page stays where it was", !opener_loaded_b);
+  check("webview_close closes the popup's view", popup.close());
+  let mut closed = false;
+  for _ in 0..100 {
+    if events.lock().unwrap().iter().any(|e| {
+      e.web_view_id == popup_id
+        && e.kind == WebViewEventKind::Closed
+        && e.detail_json.contains("\"openerId\"")
+    }) {
+      closed = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  check("the popup's CLOSED names its opener", closed);
+  check(
+    "the opener is still open after its popup closed",
+    view.state().is_some(),
+  );
+  view.close();
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn popup_window_opens(
+  _w: &Window,
+  _base: &str,
+  _caps: laufey::WebViewCapabilities,
+) {
+  na("a popup in a window of its own (a macOS check)");
 }
 
 /// LAUFEY_E2E_ONLY=devtools-off: with the app's DevTools off a web view's

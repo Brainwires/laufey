@@ -2004,6 +2004,13 @@ static void on_download_started(WebKitWebContext* /*context*/,
 WebKitGTKBackend::WebKitGTKBackend() {
   g_gtk_backend = this;
   g_gtk_backend_for_downloads = this;
+  // "allowPopups": "window": a popup's view finds its new window's overlay.
+  laufey_child_webview_linux::SetOverlayLookup(
+      [this](uint32_t window_id) -> GtkWidget* {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        LinuxWindowState* state = GetWindow(window_id);
+        return state ? state->overlay : nullptr;
+      });
 }
 
 WebKitGTKBackend::~WebKitGTKBackend() {

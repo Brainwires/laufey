@@ -72,6 +72,15 @@ void CloseAllForWindow(uint32_t window_id);
 // browsers is still closing, in which case the window is closed again once
 // the last one has (CEF closes a window's browsers before the window).
 bool CloseBeforeWindow(uint32_t window_id, CefRefPtr<CefWindow> window);
+// The window resized (its layout changed): its views are placed again (a
+// popup's view keeps filling it). UI thread.
+void RelayoutForWindow(uint32_t window_id);
+// A mouse press at the screen point (`x`, `y` in pixels) with the primary
+// modifier (Ctrl) / Shift held and the middle button or not (the Windows
+// mouse hook, the Linux XI2 monitor): when it lands on a shown child web
+// view, the view keeps it, for the popup / new-tab request the click may
+// cause (Chromium's disposition is checked against it). UI thread.
+void NoteMousePress(int x, int y, bool middle, bool primary, bool shift);
 // Whether the screen point (`x`, `y` in pixels) is over a shown child web
 // view: the window's mouse monitors (main_windows.cc's hook, main_linux.cc's
 // XI2) leave such events to the view's page (API 58). UI thread.
@@ -84,6 +93,10 @@ bool MacKeyUp(void* ns_window, const std::string& code, bool alt, bool ctrl,
               bool meta, bool shift);
 // The app was deactivated: every held forwarded key is released.
 void MacAppDeactivated();
+// The macOS mouse monitor's NoteMousePress: a press in `ns_window` (an
+// NSWindow*, a child web view's overlay) with Command / Shift held. Main
+// (UI) thread.
+void MacNoteMousePress(void* ns_window, bool middle, bool command, bool shift);
 #endif
 
 }  // namespace laufey_cef_child_webview
@@ -94,7 +107,21 @@ uint32_t LaufeyShowMessageDialogForWindow(
     uint32_t window_id, const laufey_message_dialog_options_t* options,
     laufey_message_dialog_result_fn callback, void* user_data);
 
+// runtime_loader.cc ("allowPopups": "window"): opens a laufey window for a
+// popup, as create_window does but at once on the UI thread (a blank page,
+// `geometry`'s content size and position, shown, its title left to the
+// popup's page). Returns its id with the CefWindow and its page's
+// CefBrowserView, or 0 (the app is quitting). UI thread.
+uint32_t LaufeyCefCreatePopupWindow(
+    const laufey_common::WebViewPopupGeometry& geometry,
+    CefRefPtr<CefWindow>* window_out, CefRefPtr<CefBrowserView>* page_out);
+// runtime_loader.cc: close_window for a popup's window (its Browser closes;
+// before the Browser exists, the window itself). UI thread.
+void LaufeyCefClosePopupWindow(uint32_t window_id);
+
 #if defined(__APPLE__)
+// runtime_loader_mac.mm: the Command / Shift keys held now.
+void LaufeyCefHeldModifiersMac(bool* command, bool* shift);
 // runtime_loader_mac.mm: orders the overlay windows holding `browser_views`
 // (each a browser's NSView) above the window `window_id`, bottom to top.
 // runtime_loader_mac.mm: makes the overlay window holding `browser_view` (a

@@ -310,6 +310,19 @@ void LaufeyWindowDelegate::OnWindowBoundsChanged(CefRefPtr<CefWindow> window,
 #else
   CefRecheckWindowState(laufey_id_);
 #endif
+  // Its child web views follow the page's new place once the window has laid
+  // it out (OnLayoutChanged too, where CEF reports the window's layout).
+  CefPostTask(TID_UI, base::BindOnce(
+                          [](uint32_t id) {
+                            laufey_cef_child_webview::RelayoutForWindow(id);
+                          },
+                          laufey_id_));
+}
+
+void LaufeyWindowDelegate::OnLayoutChanged(CefRefPtr<CefView> view,
+                                           const CefRect& new_bounds) {
+  if (laufey_id_ > 0)
+    laufey_cef_child_webview::RelayoutForWindow(laufey_id_);
 }
 
 void LaufeyWindowDelegate::OnWindowFullscreenTransition(

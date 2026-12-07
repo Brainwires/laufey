@@ -48,6 +48,26 @@
 // forwarding it to the renderer. Hiding a focused view (and BLUR) gives the
 // focus to the page's browser view (on macOS the parent window is made key
 // again, without activating the app): FOCUS false with its "reason".
+//
+// Links opened elsewhere: Chromium names each popup / new-tab request's
+// disposition (OnBeforePopup, and OnOpenURLFromTab for a link without a
+// target), but says NEW_FOREGROUND_TAB for a plain target=_blank click as
+// well as for a Ctrl+Shift one, so laufey checks it against the input it saw
+// (WebViewChromiumLinkClickDisposition): the last mouse press on the view
+// (NoteMousePress from the Windows mouse hook and the Linux XI2 monitor,
+// MacNoteMousePress from the macOS mouse monitor) with the keys held then,
+// the modifiers of the view's last keydown (a keyboard activation), and the
+// keys held now (macOS, Windows). Such a link is NEW_WINDOW "background-tab"
+// / "foreground-tab" and nothing opens.
+//
+// Popup windows ("allowPopups": "window"): OnBeforePopup lets CEF create the
+// popup browser (so the page keeps window.opener, and the popup shares the
+// opener's request context: its partition) with a ChildClient of its own,
+// after LaufeyCefCreatePopupWindow opened a laufey window for it; the
+// opener's ChildViewDelegate gives the popup's BrowserView a delegate of its
+// own and, in OnPopupBrowserViewCreated, lays it over that window's page as
+// an overlay filling it (RelayoutForWindow keeps it so). Its events report
+// through the opener's sink (WebViewSinks::AddPopup).
 
 #include "child_webview.h"
 
@@ -81,6 +101,9 @@
 #include "runtime_loader.h"
 #if defined(_WIN32) || defined(__linux__)
 #include "views_menu.h"
+#endif
+#if defined(_WIN32)
+#include <windows.h>
 #endif
 
 namespace laufey_cef_child_webview {
@@ -173,6 +196,27 @@ struct ChildView {
   std::map<uint32_t, ChildDownload> downloads;
   std::map<uint32_t, uint32_t> download_ids;
   std::map<uint32_t, ChildPermission> permissions;
+  // The last mouse press on the view (NoteMousePress / MacNoteMousePress)
+  // and the keys held then, and the modifiers of the last keydown it had (a
+  // keyboard activation: Ctrl+Enter): what a popup / new-tab request is
+  // checked against (LinkClickDisposition). 0: none, or used.
+  int64_t press_ms = 0;
+  bool press_middle = false;
+  bool press_primary = false;
+  bool press_shift = false;
+  int64_t key_ms = 0;
+  bool key_primary = false;
+  bool key_shift = false;
+  // "allowPopups": "window": the popups this view asked CEF for, by CEF's
+  // popup_id, until their browser exists (OnBeforePopupAborted drops one).
+  std::map<int, uint32_t> pending_popups;
+  // A popup's (options.popup_window): the view that opened it and CEF's id
+  // for the request, and its window, closed with the view unless the window
+  // is what is closing (window_closing).
+  uint32_t opener_id = 0;
+  int popup_id = 0;
+  CefRefPtr<CefWindow> popup_window;
+  bool window_closing = false;
 };
 
 // UI thread only.
@@ -267,7 +311,64 @@ void OpenInBrowser(const std::string& url) {
     LaufeyOpenExternalURL(url);
 }
 
-// A refused popup / new-tab request under the view's popup policy.
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// How long after its press (or keydown) a click's popup request may come
+// and still be the press's.
+constexpr int64_t kLinkClickMs = 2000;
+
+// The modifiers held now (the primary one: Cmd on macOS, Ctrl elsewhere);
+// false where the OS can't say here (Linux).
+void HeldModifiers(bool* primary, bool* shift) {
+  *primary = false;
+  *shift = false;
+#if defined(_WIN32)
+  *primary = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+  *shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+#elif defined(__APPLE__)
+  LaufeyCefHeldModifiersMac(primary, shift);
+#endif
+}
+
+// A popup / new-tab request (Chromium's `disposition`) the user asked to
+// open elsewhere: its tab disposition, or nullptr. The view's last press or
+// keydown, whichever is newer and recent, is used up.
+const char* LinkClickDisposition(ChildView* v,
+                                 cef_window_open_disposition_t disposition,
+                                 bool user_gesture) {
+  int64_t now = SteadyMs();
+  bool press = v->press_ms != 0 && now - v->press_ms <= kLinkClickMs;
+  bool key = v->key_ms != 0 && now - v->key_ms <= kLinkClickMs;
+  if (press && key) {
+    if (v->key_ms > v->press_ms)
+      press = false;
+    else
+      key = false;
+  }
+  bool primary = false;
+  bool shift = false;
+  HeldModifiers(&primary, &shift);
+  primary = primary || (press && v->press_primary) || (key && v->key_primary);
+  shift = shift || (press && v->press_shift) || (key && v->key_shift);
+  bool middle = press && v->press_middle;
+  v->press_ms = 0;
+  v->key_ms = 0;
+  laufey_common::WebViewChromiumDisposition chromium =
+      disposition == CEF_WOD_NEW_BACKGROUND_TAB
+          ? laufey_common::WebViewChromiumDisposition::kBackgroundTab
+      : disposition == CEF_WOD_NEW_FOREGROUND_TAB
+          ? laufey_common::WebViewChromiumDisposition::kForegroundTab
+          : laufey_common::WebViewChromiumDisposition::kOther;
+  return laufey_common::WebViewChromiumLinkClickDisposition(
+      chromium, user_gesture, primary, shift, middle);
+}
+
+// A refused popup / new-tab request under the view's popup policy ("window"
+// lands here only when no window could open: it is refused as "deny").
 void HandlePopup(ChildView* v, const std::string& url, bool popup) {
   switch (v->options.popups) {
     case laufey_common::WebViewPopups::kSameView:
@@ -278,11 +379,21 @@ void HandlePopup(ChildView* v, const std::string& url, bool popup) {
       OpenInBrowser(url);
       break;
     case laufey_common::WebViewPopups::kDeny:
+    case laufey_common::WebViewPopups::kWindow:
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
            laufey_common::WebViewNewWindowJson(
                url.empty() ? "about:blank" : url, popup));
       break;
   }
+}
+
+// A popup view's window closes with it, unless the window is what is
+// closing (its views close then).
+void ClosePopupWindowOf(ChildView* v) {
+  if (!v->options.popup_window || v->window_closing || v->window_id == 0)
+    return;
+  v->window_closing = true;
+  LaufeyCefClosePopupWindow(v->window_id);
 }
 
 // net::Error to the engine-neutral codes; nullptr: not a failure (aborted).
@@ -929,6 +1040,16 @@ void FinishWindowCloseIfReady(uint32_t window_id) {
                           window));
 }
 
+// "allowPopups": "window": opens a laufey window for a popup `opener` asked
+// for (CEF's `popup_id`) and records the popup's view (its client and
+// extra_info go back to CEF). False when none could open (no user gesture, a
+// URL the view could not load, the popup limit, a window the app refused):
+// the popup is then refused.
+bool PreparePopupWindow(ChildView* opener, int popup_id, const std::string& url,
+                        const CefPopupFeatures& features,
+                        CefRefPtr<CefClient>* client,
+                        CefRefPtr<CefDictionaryValue>* extra_info);
+
 // Every browser of a child view shares this client type (one per view).
 class ChildClient : public CefClient,
                     public CefLifeSpanHandler,
@@ -994,6 +1115,11 @@ class ChildClient : public CefClient,
     }
     ChildView* v = it->second.get();
     v->browser = browser;
+    if (v->opener_id) {
+      // A popup's browser exists: no longer its opener's pending request.
+      if (ChildView* opener = Find(v->opener_id))
+        opener->pending_popups.erase(v->popup_id);
+    }
     if (v->closing) {
       browser->GetHost()->CloseBrowser(true);
       return;
@@ -1022,17 +1148,49 @@ class ChildClient : public CefClient,
     }
   }
 
-  bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, int,
+  bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int popup_id,
                      const CefString& target_url, const CefString&,
-                     cef_window_open_disposition_t target_disposition, bool,
-                     const CefPopupFeatures&, CefWindowInfo&,
-                     CefRefPtr<CefClient>&, CefBrowserSettings&,
-                     CefRefPtr<CefDictionaryValue>&, bool*) override {
-    // No second browser ever: the policy decides where the URL goes.
-    if (ChildView* v = Find(id_))
-      HandlePopup(v, target_url.ToString(),
-                  target_disposition == CEF_WOD_NEW_POPUP);
+                     cef_window_open_disposition_t target_disposition,
+                     bool user_gesture, const CefPopupFeatures& features,
+                     CefWindowInfo&, CefRefPtr<CefClient>& client,
+                     CefBrowserSettings&,
+                     CefRefPtr<CefDictionaryValue>& extra_info,
+                     bool*) override {
+    ChildView* v = Find(id_);
+    if (!v)
+      return true;
+    std::string url = target_url.ToString();
+    if (url.empty())
+      url = "about:blank";
+    // A link the user opened elsewhere (Ctrl / Cmd or the middle button):
+    // NEW_WINDOW with its tab disposition, whatever allowPopups says.
+    if (const char* tab =
+            LinkClickDisposition(v, target_disposition, user_gesture)) {
+      if (laufey_common::IsAllowedWebViewNavigation(url))
+        Emit(id_, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+             laufey_common::WebViewNewWindowJson(url, tab));
+      return true;
+    }
+    bool popup = target_disposition == CEF_WOD_NEW_POPUP;
+    if (v->options.popups == laufey_common::WebViewPopups::kWindow &&
+        user_gesture &&
+        PreparePopupWindow(v, popup_id, url, features, &client, &extra_info))
+      return false;  // CEF creates the popup browser (window.opener kept)
+    // No second browser: the policy decides where the URL goes.
+    HandlePopup(v, url, popup);
     return true;
+  }
+
+  void OnBeforePopupAborted(CefRefPtr<CefBrowser>, int popup_id) override {
+    ChildView* v = Find(id_);
+    if (!v)
+      return;
+    auto it = v->pending_popups.find(popup_id);
+    if (it == v->pending_popups.end())
+      return;
+    uint32_t popup = it->second;
+    v->pending_popups.erase(it);
+    laufey_cef_child_webview::Close(popup);  // its CLOSED, and its window
   }
 
   bool DoClose(CefRefPtr<CefBrowser>) override {
@@ -1058,6 +1216,9 @@ class ChildClient : public CefClient,
       v->overlay->Destroy();
     // Closed by the browser itself (not through Close): CLOSED now.
     WebViewSinks::Instance().Close(id_);
+    // A popup's window goes with it (the page's window.close(), or
+    // webview_close), unless the window is closing already.
+    ClosePopupWindowOf(v);
     uint32_t window_id = v->window_id;
     Views().erase(it);
     FinishWindowCloseIfReady(window_id);
@@ -1070,6 +1231,10 @@ class ChildClient : public CefClient,
     if (!v)
       return;
     v->title = title.ToString();
+    // A popup's window is titled after its page.
+    if (v->options.popup_window && v->popup_window &&
+        !v->popup_window->IsClosed())
+      v->popup_window->SetTitle(v->title);
     Emit(id_, LAUFEY_WEBVIEW_EVENT_TITLE,
          laufey_common::WebViewTitleJson(v->title));
   }
@@ -1194,13 +1359,26 @@ class ChildClient : public CefClient,
     return false;
   }
 
+  // A link without a target opened in a new tab or window (Ctrl / Cmd, the
+  // middle button, Shift): never in this view.
   bool OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                         const CefString& target_url,
                         cef_window_open_disposition_t target_disposition,
-                        bool) override {
-    if (ChildView* v = Find(id_))
-      HandlePopup(v, target_url.ToString(),
-                  target_disposition == CEF_WOD_NEW_POPUP);
+                        bool user_gesture) override {
+    ChildView* v = Find(id_);
+    if (!v)
+      return true;
+    std::string url = target_url.ToString();
+    if (const char* tab =
+            LinkClickDisposition(v, target_disposition, user_gesture)) {
+      if (laufey_common::IsAllowedWebViewNavigation(url))
+        Emit(id_, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+             laufey_common::WebViewNewWindowJson(url, tab));
+      return true;
+    }
+    // Not a popup the page opened (no window.opener to keep): under
+    // "window" it is refused as under "deny".
+    HandlePopup(v, url, target_disposition == CEF_WOD_NEW_POPUP);
     return true;
   }
 
@@ -1413,6 +1591,16 @@ class ChildClient : public CefClient,
     if (!v)
       return false;
     laufey_common::WebViewKeyFields f = KeyFields(event, true);
+    if (IsKeyDown(event)) {
+      // For a link this keydown may activate (Ctrl+Enter).
+      v->key_ms = SteadyMs();
+#if defined(__APPLE__)
+      v->key_primary = f.meta_key;
+#else
+      v->key_primary = f.ctrl_key;
+#endif
+      v->key_shift = f.shift_key;
+    }
     if (event.type == KEYEVENT_KEYUP)
       return SendKeyUp(v, f);
     if (!IsKeyDown(event))
@@ -1585,6 +1773,16 @@ class ChildViewDelegate : public CefBrowserViewDelegate {
   void OnBlur(CefRefPtr<CefView>) override {
     NoteFocus(id_, false);
   }
+  // A popup of this view ("allowPopups": "window") gets a delegate of its
+  // own; DevTools keep CEF's default.
+  CefRefPtr<CefBrowserViewDelegate> GetDelegateForPopupBrowserView(
+      CefRefPtr<CefBrowserView>, const CefBrowserSettings&,
+      CefRefPtr<CefClient> client, bool is_devtools) override;
+  // A popup's BrowserView: laid over its laufey window's page (true), never
+  // a window of CEF's.
+  bool OnPopupBrowserViewCreated(CefRefPtr<CefBrowserView>,
+                                 CefRefPtr<CefBrowserView> popup_browser_view,
+                                 bool is_devtools) override;
 
  private:
   uint32_t id_;
@@ -1593,11 +1791,116 @@ class ChildViewDelegate : public CefBrowserViewDelegate {
 
 CefRect OverlayRect(ChildView* v) {
   CefRect page = v->page_view ? v->page_view->GetBounds() : CefRect();
+  // A popup's view fills its window's page area.
+  if (v->options.popup_window)
+    return page;
   auto round = [](double d) {
     return static_cast<int>(d < 0 ? d - 0.5 : d + 0.5);
   };
   return CefRect(page.x + round(v->bounds.x), page.y + round(v->bounds.y),
                  round(v->bounds.width), round(v->bounds.height));
+}
+
+CefRefPtr<CefBrowserViewDelegate>
+ChildViewDelegate::GetDelegateForPopupBrowserView(CefRefPtr<CefBrowserView>,
+                                                  const CefBrowserSettings&,
+                                                  CefRefPtr<CefClient> client,
+                                                  bool is_devtools) {
+  if (!is_devtools && client) {
+    for (const auto& kv : Views()) {
+      if (kv.second->client && kv.second->client.get() == client.get() &&
+          kv.second->opener_id == id_)
+        return new ChildViewDelegate(kv.first);
+    }
+  }
+  return this;
+}
+
+bool ChildViewDelegate::OnPopupBrowserViewCreated(
+    CefRefPtr<CefBrowserView>, CefRefPtr<CefBrowserView> popup_browser_view,
+    bool is_devtools) {
+  if (is_devtools || !popup_browser_view)
+    return false;  // DevTools: CEF's own window
+  CefRefPtr<CefBrowser> browser = popup_browser_view->GetBrowser();
+  ChildView* v = nullptr;
+  for (const auto& kv : Views()) {
+    ChildView* c = kv.second.get();
+    if (c->opener_id == id_ && c->browser && browser &&
+        c->browser->IsSame(browser)) {
+      v = c;
+      break;
+    }
+  }
+  if (!v || v->closing || !v->popup_window || v->popup_window->IsClosed()) {
+    // Not ours (or closed since): never a window of CEF's.
+    if (browser)
+      browser->GetHost()->CloseBrowser(true);
+    return true;
+  }
+  v->view = popup_browser_view;
+  v->overlay = v->popup_window->AddOverlayView(popup_browser_view,
+                                               CEF_DOCKING_MODE_CUSTOM, true);
+  if (!v->overlay) {
+    v->view = nullptr;
+    laufey_cef_child_webview::Close(v->id);  // its CLOSED, and its window
+    return true;
+  }
+  v->overlay->SetBounds(OverlayRect(v));
+  v->overlay->SetVisible(true);
+  popup_browser_view->RequestFocus();
+  return true;
+}
+
+bool PreparePopupWindow(ChildView* opener, int popup_id, const std::string& url,
+                        const CefPopupFeatures& features,
+                        CefRefPtr<CefClient>* client,
+                        CefRefPtr<CefDictionaryValue>* extra_info) {
+  if (!laufey_common::IsAllowedWebViewNavigation(url) ||
+      !WebViewSinks::Instance().CanAddPopup(opener->id))
+    return false;
+  laufey_common::WebViewPopupFeatures f;
+  f.has_x = features.xSet != 0;
+  f.x = features.x;
+  f.has_y = features.ySet != 0;
+  f.y = features.y;
+  f.has_width = features.widthSet != 0;
+  f.width = features.width;
+  f.has_height = features.heightSet != 0;
+  f.height = features.height;
+  CefRefPtr<CefWindow> window;
+  CefRefPtr<CefBrowserView> page;
+  uint32_t window_id = LaufeyCefCreatePopupWindow(
+      laufey_common::WebViewPopupWindowGeometry(f), &window, &page);
+  if (!window_id)
+    return false;
+  uint32_t id = WebViewSinks::Instance().AddPopup(window_id, opener->id);
+  if (!id) {
+    LaufeyCefClosePopupWindow(window_id);
+    return false;
+  }
+  auto v = std::make_unique<ChildView>();
+  v->id = id;
+  v->window_id = window_id;
+  v->options = opener->options;
+  v->options.url = url;
+  v->options.popup_window = true;
+  v->options.visible = true;
+  v->bounds = {};
+  v->visible = true;
+  v->page_view = page;
+  v->popup_window = window;
+  v->opener_id = opener->id;
+  v->popup_id = popup_id;
+  v->client = new ChildClient(id);
+  *client = v->client;
+  Views()[id] = std::move(v);
+  opener->pending_popups[popup_id] = id;
+  // The renderer gives the popup no bridge either.
+  *extra_info = CefDictionaryValue::Create();
+  (*extra_info)->SetBool(kExtraInfoKey, true);
+  Emit(opener->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+       laufey_common::WebViewPopupWindowJson(url, window_id, id));
+  return true;
 }
 
 // Evaluate's steps: the main frame id, an isolated world in it, the script,
@@ -1677,6 +1980,8 @@ uint32_t Capabilities() {
          // "clipboardRead" is applied; "clipboardWrite": false is not (no
          // CEF switch: writes on a user gesture stay allowed).
          LAUFEY_WEBVIEW_CAP_CLIPBOARD |
+         // "allowPopups": "window" (OnBeforePopup + OnPopupBrowserViewCreated).
+         LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS |
          (RootCachePath().empty() ? 0u
                                   : LAUFEY_WEBVIEW_CAP_PERSISTENT_PARTITIONS) |
 #if defined(__APPLE__)
@@ -1768,7 +2073,7 @@ bool SetBounds(uint32_t id, double x, double y, double width, double height) {
   ChildView* v = Find(id);
   if (!v)
     return false;
-  v->bounds = {x, y, width, height};
+  v->bounds = {x, y, width, height};  // a popup's keeps filling its window
   if (v->overlay && v->overlay->IsValid())
     v->overlay->SetBounds(OverlayRect(v));
   return true;
@@ -2033,6 +2338,46 @@ void Capture(uint32_t id, int32_t format, int32_t quality, double scale,
       });
 }
 
+namespace {
+
+// The shown, live view whose overlay covers the screen point (DIPs), or
+// nullptr.
+ChildView* ViewAtDip(const CefPoint& dip) {
+  for (const auto& kv : Views()) {
+    ChildView* v = kv.second.get();
+    if (v->closing || !v->visible || !v->overlay || !v->overlay->IsValid())
+      continue;
+    CefRect b = v->overlay->GetBoundsInScreen();
+    if (dip.x >= b.x && dip.y >= b.y && dip.x < b.x + b.width &&
+        dip.y < b.y + b.height)
+      return v;
+  }
+  return nullptr;
+}
+
+CefPoint PixelToDip(int x, int y) {
+  CefPoint pixel(x, y);
+#if defined(_WIN32)
+  return CefDisplay::ConvertScreenPointFromPixels(pixel);
+#else
+  CefRefPtr<CefDisplay> display =
+      CefDisplay::GetDisplayNearestPoint(pixel, true);
+  float scale = display ? display->GetDeviceScaleFactor() : 1.0f;
+  if (!(scale > 0))
+    scale = 1.0f;
+  return CefPoint(static_cast<int>(x / scale), static_cast<int>(y / scale));
+#endif
+}
+
+void NotePress(ChildView* v, bool middle, bool primary, bool shift) {
+  v->press_ms = SteadyMs();
+  v->press_middle = middle;
+  v->press_primary = primary;
+  v->press_shift = shift;
+}
+
+}  // namespace
+
 #if defined(__APPLE__)
 bool MacKeyUp(void* ns_window, const std::string& code, bool alt, bool ctrl,
               bool meta, bool shift) {
@@ -2052,6 +2397,19 @@ bool MacKeyUp(void* ns_window, const std::string& code, bool alt, bool ctrl,
       return true;
   }
   return false;
+}
+
+void MacNoteMousePress(void* ns_window, bool middle, bool command, bool shift) {
+  for (const auto& kv : Views()) {
+    ChildView* v = kv.second.get();
+    if (v->closing || !v->browser)
+      continue;
+    if (LaufeyCefOverlayWindowMac(reinterpret_cast<void*>(
+            v->browser->GetHost()->GetWindowHandle())) == ns_window) {
+      NotePress(v, middle, command, shift);
+      return;
+    }
+  }
 }
 
 void MacAppDeactivated() {
@@ -2088,6 +2446,11 @@ bool Close(uint32_t id) {
   // Never created: no OnBeforeClose will come.
   if (v->overlay && v->overlay->IsValid())
     v->overlay->Destroy();
+  if (v->opener_id) {
+    if (ChildView* opener = Find(v->opener_id))
+      opener->pending_popups.erase(v->popup_id);
+  }
+  ClosePopupWindowOf(v);
   uint32_t window_id = v->window_id;
   Views().erase(id);
   FinishWindowCloseIfReady(window_id);
@@ -2111,11 +2474,32 @@ void CloseAllForWindow(uint32_t window_id) {
   CEF_REQUIRE_UI_THREAD();
   std::vector<uint32_t> ids;
   for (const auto& kv : Views()) {
-    if (kv.second->window_id == window_id && !kv.second->closing)
-      ids.push_back(kv.first);
+    if (kv.second->window_id == window_id) {
+      // The window is what closes: a popup's view does not close it again.
+      kv.second->window_closing = true;
+      if (!kv.second->closing)
+        ids.push_back(kv.first);
+    }
   }
   for (uint32_t id : ids)
     Close(id);
+}
+
+void RelayoutForWindow(uint32_t window_id) {
+  CEF_REQUIRE_UI_THREAD();
+  for (const auto& kv : Views()) {
+    ChildView* v = kv.second.get();
+    if (v->window_id == window_id && !v->closing && v->overlay &&
+        v->overlay->IsValid())
+      v->overlay->SetBounds(OverlayRect(v));
+  }
+}
+
+void NoteMousePress(int x, int y, bool middle, bool primary, bool shift) {
+  if (Views().empty())
+    return;
+  if (ChildView* v = ViewAtDip(PixelToDip(x, y)))
+    NotePress(v, middle, primary, shift);
 }
 
 bool SetZoom(uint32_t id, double factor) {
@@ -2304,27 +2688,7 @@ bool Print(uint32_t id) {
 bool CoversScreenPixel(int x, int y) {
   if (Views().empty())
     return false;
-  CefPoint pixel(x, y);
-#if defined(_WIN32)
-  CefPoint dip = CefDisplay::ConvertScreenPointFromPixels(pixel);
-#else
-  CefRefPtr<CefDisplay> display =
-      CefDisplay::GetDisplayNearestPoint(pixel, true);
-  float scale = display ? display->GetDeviceScaleFactor() : 1.0f;
-  if (!(scale > 0))
-    scale = 1.0f;
-  CefPoint dip(static_cast<int>(x / scale), static_cast<int>(y / scale));
-#endif
-  for (const auto& kv : Views()) {
-    const ChildView* v = kv.second.get();
-    if (v->closing || !v->visible || !v->overlay || !v->overlay->IsValid())
-      continue;
-    CefRect b = v->overlay->GetBoundsInScreen();
-    if (dip.x >= b.x && dip.y >= b.y && dip.x < b.x + b.width &&
-        dip.y < b.y + b.height)
-      return true;
-  }
-  return false;
+  return ViewAtDip(PixelToDip(x, y)) != nullptr;
 }
 
 }  // namespace laufey_cef_child_webview

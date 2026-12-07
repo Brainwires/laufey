@@ -405,8 +405,12 @@ int32_t ParseWebViewOptions(const std::string& text, WebViewOptions* out,
       o.popups = WebViewPopups::kBrowser;
     } else if (value == "deny") {
       o.popups = WebViewPopups::kDeny;
+    } else if (value == "window") {
+      o.popups = WebViewPopups::kWindow;
     } else {
-      *error = "\"allowPopups\" must be \"deny\", \"same-view\" or \"browser\"";
+      *error =
+          "\"allowPopups\" must be \"deny\", \"same-view\", \"browser\" or "
+          "\"window\"";
       return LAUFEY_WEBVIEW_INVALID;
     }
   }
@@ -569,9 +573,158 @@ std::string WebViewFocusJson(bool focused, const char* reason) {
   return out + "}";
 }
 
+const char* WebViewLinkClickDisposition(bool primary_modifier, bool shift,
+                                        bool middle_button) {
+  if (!primary_modifier && !middle_button)
+    return nullptr;
+  return shift ? kWebViewNewWindowForegroundTab
+               : kWebViewNewWindowBackgroundTab;
+}
+
+std::string WebViewNewWindowJson(const std::string& url,
+                                 const char* disposition) {
+  return "{\"url\":" + JsonQuote(url) + ",\"disposition\":" +
+         JsonQuote(disposition ? disposition : kWebViewNewWindowTab) + "}";
+}
+
 std::string WebViewNewWindowJson(const std::string& url, bool popup) {
+  return WebViewNewWindowJson(
+      url, popup ? kWebViewNewWindowPopup : kWebViewNewWindowTab);
+}
+
+const char* WebViewChromiumLinkClickDisposition(
+    WebViewChromiumDisposition chromium, bool user_gesture, bool primary,
+    bool shift, bool middle) {
+  if (!user_gesture)
+    return nullptr;
+  switch (chromium) {
+    case WebViewChromiumDisposition::kBackgroundTab:
+      // Chromium gives it only to a Ctrl / Cmd or middle click, so it is one
+      // even where laufey missed the input (Ctrl+Enter on a focused link).
+      return shift ? kWebViewNewWindowForegroundTab
+                   : kWebViewNewWindowBackgroundTab;
+    case WebViewChromiumDisposition::kForegroundTab:
+      // A plain target=_blank click too: only the input tells them apart.
+      return shift ? WebViewLinkClickDisposition(primary, shift, middle)
+                   : nullptr;
+    case WebViewChromiumDisposition::kOther:
+      return nullptr;
+  }
+  return nullptr;
+}
+
+namespace {
+
+int ClampPopupSize(bool given, double value, int fallback) {
+  if (!given || !std::isfinite(value))
+    return fallback;
+  double rounded = std::round(value);
+  if (rounded < kWebViewPopupMinSize)
+    return kWebViewPopupMinSize;
+  if (rounded > kWebViewPopupMaxSize)
+    return kWebViewPopupMaxSize;
+  return static_cast<int>(rounded);
+}
+
+int ClampPopupPosition(bool given, double value) {
+  if (!given || !std::isfinite(value))
+    return 0;
+  double rounded = std::round(value);
+  if (rounded < -kWebViewPopupMaxPosition)
+    return -kWebViewPopupMaxPosition;
+  if (rounded > kWebViewPopupMaxPosition)
+    return kWebViewPopupMaxPosition;
+  return static_cast<int>(rounded);
+}
+
+}  // namespace
+
+WebViewPopupGeometry WebViewPopupWindowGeometry(const WebViewPopupFeatures& f) {
+  WebViewPopupGeometry g;
+  g.width = ClampPopupSize(f.has_width, f.width, kWebViewPopupDefaultWidth);
+  g.height = ClampPopupSize(f.has_height, f.height, kWebViewPopupDefaultHeight);
+  bool has_x = f.has_x && std::isfinite(f.x);
+  bool has_y = f.has_y && std::isfinite(f.y);
+  g.has_position = has_x || has_y;
+  g.x = ClampPopupPosition(has_x, f.x);
+  g.y = ClampPopupPosition(has_y, f.y);
+  return g;
+}
+
+std::string WebViewPopupWindowJson(const std::string& url, uint32_t window_id,
+                                   uint32_t webview_id) {
   return "{\"url\":" + JsonQuote(url) +
-         ",\"disposition\":" + (popup ? "\"popup\"" : "\"tab\"") + "}";
+         ",\"disposition\":" + JsonQuote(kWebViewNewWindowPopupWindow) +
+         ",\"windowId\":" + std::to_string(window_id) +
+         ",\"webviewId\":" + std::to_string(webview_id) + "}";
+}
+
+std::string WebViewPopupClosedJson(uint32_t opener_id) {
+  return "{\"openerId\":" + std::to_string(opener_id) + "}";
+}
+
+namespace {
+
+std::mutex& PopupHostMutex() {
+  static auto* mu = new std::mutex();
+  return *mu;
+}
+
+WebViewPopupWindowHost& PopupHost() {
+  static auto* host = new WebViewPopupWindowHost();
+  return *host;
+}
+
+}  // namespace
+
+void SetWebViewPopupWindowHost(WebViewPopupWindowHost host) {
+  std::lock_guard<std::mutex> lock(PopupHostMutex());
+  PopupHost() = std::move(host);
+}
+
+bool HasWebViewPopupWindowHost() {
+  std::lock_guard<std::mutex> lock(PopupHostMutex());
+  return static_cast<bool>(PopupHost().create_window);
+}
+
+uint32_t CreateWebViewPopupWindow(const WebViewPopupGeometry& geometry) {
+  std::function<uint32_t(const WebViewPopupGeometry&)> create;
+  {
+    std::lock_guard<std::mutex> lock(PopupHostMutex());
+    create = PopupHost().create_window;
+  }
+  return create ? create(geometry) : 0;
+}
+
+void CloseWebViewPopupWindow(uint32_t window_id) {
+  std::function<void(uint32_t)> close;
+  {
+    std::lock_guard<std::mutex> lock(PopupHostMutex());
+    close = PopupHost().close_window;
+  }
+  if (close && window_id)
+    close(window_id);
+}
+
+void SetWebViewPopupWindowTitle(uint32_t window_id, const std::string& title) {
+  std::function<void(uint32_t, const std::string&)> set_title;
+  {
+    std::lock_guard<std::mutex> lock(PopupHostMutex());
+    set_title = PopupHost().set_title;
+  }
+  if (set_title && window_id)
+    set_title(window_id, title);
+}
+
+void PlaceWebViewPopupWindow(uint32_t window_id,
+                             const WebViewPopupGeometry& geometry) {
+  std::function<void(uint32_t, const WebViewPopupGeometry&)> place;
+  {
+    std::lock_guard<std::mutex> lock(PopupHostMutex());
+    place = PopupHost().place_window;
+  }
+  if (place && window_id)
+    place(window_id, geometry);
 }
 
 std::string WebViewFindResultJson(int matches, int active_match) {
@@ -607,6 +760,12 @@ int32_t CheckWebViewOptionsSupported(const WebViewOptions& options,
       !(capabilities & LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS)) {
     if (error)
       *error = "\"permissions\": \"app\" is not supported by this engine";
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  if (options.popups == WebViewPopups::kWindow &&
+      !(capabilities & LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS)) {
+    if (error)
+      *error = "\"allowPopups\": \"window\" is not supported by this engine";
     return LAUFEY_WEBVIEW_INVALID;
   }
   return LAUFEY_WEBVIEW_OK;
@@ -1155,6 +1314,11 @@ WebViewSinks& WebViewSinks::Instance() {
 uint32_t WebViewSinks::Add(uint32_t window_id, laufey_webview_event_fn fn,
                            void* user_data) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
+  return AddLocked(window_id, fn, user_data);
+}
+
+uint32_t WebViewSinks::AddLocked(uint32_t window_id, laufey_webview_event_fn fn,
+                                 void* user_data) {
   size_t count = 0;
   int32_t top = 0;
   for (const auto& kv : sinks_) {
@@ -1171,6 +1335,56 @@ uint32_t WebViewSinks::Add(uint32_t window_id, laufey_webview_event_fn fn,
     next_id_ = 1;
   sinks_[id] = Sink{window_id, fn, user_data, count == 0 ? 0 : top + 1};
   return id;
+}
+
+uint32_t WebViewSinks::PopupOwnerLocked(uint32_t opener_id) {
+  auto it = sinks_.find(opener_id);
+  if (it == sinks_.end())
+    return 0;
+  uint32_t owner = it->second.owner ? it->second.owner : opener_id;
+  if (!sinks_.count(owner))
+    return 0;  // the owner closed: nothing could report the popup
+  size_t popups = 0;
+  for (const auto& kv : sinks_) {
+    if (kv.second.owner == owner)
+      ++popups;
+  }
+  return popups < kMaxWebViewPopupWindows ? owner : 0;
+}
+
+bool WebViewSinks::CanAddPopup(uint32_t opener_id) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  return PopupOwnerLocked(opener_id) != 0;
+}
+
+uint32_t WebViewSinks::AddPopup(uint32_t window_id, uint32_t opener_id) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  uint32_t owner = PopupOwnerLocked(opener_id);
+  if (!owner)
+    return 0;
+  Sink o = sinks_[owner];
+  uint32_t id = AddLocked(window_id, o.fn, o.user_data);
+  if (!id)
+    return 0;
+  sinks_[id].owner = owner;
+  sinks_[id].opener = opener_id;
+  return id;
+}
+
+bool WebViewSinks::IsPopup(uint32_t webview_id) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  auto it = sinks_.find(webview_id);
+  return it != sinks_.end() && it->second.owner != 0;
+}
+
+size_t WebViewSinks::PopupCount(uint32_t owner_id) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  size_t n = 0;
+  for (const auto& kv : sinks_) {
+    if (owner_id != 0 && kv.second.owner == owner_id)
+      ++n;
+  }
+  return n;
 }
 
 bool WebViewSinks::Has(uint32_t webview_id) {
@@ -1208,6 +1422,10 @@ void WebViewSinks::Emit(uint32_t webview_id, int32_t kind,
   auto it = sinks_.find(webview_id);
   if (it == sinks_.end() || !it->second.fn)
     return;
+  // A popup's events go through its owner's sink only while the owner is
+  // open (its user_data may be gone after its CLOSED).
+  if (it->second.owner && !sinks_.count(it->second.owner))
+    return;
   it->second.fn(it->second.user_data, webview_id, kind, detail.c_str());
 }
 
@@ -1218,8 +1436,17 @@ bool WebViewSinks::Close(uint32_t webview_id) {
     return false;
   Sink sink = it->second;
   sinks_.erase(it);
-  if (sink.fn)
-    sink.fn(sink.user_data, webview_id, LAUFEY_WEBVIEW_EVENT_CLOSED, "{}");
+  if (!sink.fn)
+    return true;
+  if (sink.owner) {
+    // A popup's CLOSED, through its owner's sink while the owner is open; it
+    // names its opener, so the embedder keeps the sink's user_data.
+    if (sinks_.count(sink.owner))
+      sink.fn(sink.user_data, webview_id, LAUFEY_WEBVIEW_EVENT_CLOSED,
+              WebViewPopupClosedJson(sink.opener).c_str());
+    return true;
+  }
+  sink.fn(sink.user_data, webview_id, LAUFEY_WEBVIEW_EVENT_CLOSED, "{}");
   return true;
 }
 

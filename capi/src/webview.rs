@@ -149,6 +149,11 @@ impl WebViewCapabilities {
   pub fn webauthn_provider(&self) -> bool {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER != 0
   }
+  /// `allow_popups: "window"`: a popup opens in a new window with a view of
+  /// its own (laufey 0.14).
+  pub fn popup_windows(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS != 0
+  }
   pub fn engine(&self) -> Option<WebViewEngine> {
     let raw = (self.0 & ffi::LAUFEY_WEBVIEW_ENGINE_MASK)
       >> ffi::LAUFEY_WEBVIEW_ENGINE_SHIFT;
@@ -198,7 +203,11 @@ pub struct WebViewOptions {
   pub partition: Option<String>,
   /// Default `true`.
   pub visible: Option<bool>,
-  /// `"same-view"` (default), `"browser"` or `"deny"`.
+  /// `"same-view"` (default), `"browser"`, `"deny"` or `"window"` (a popup
+  /// opens in a new window with a view of its own, where
+  /// [`WebViewCapabilities::popup_windows`]: [`WebViewEventKind::NewWindow`]
+  /// `"popup-window"` names both, and the popup view's events come to the
+  /// opener's `on_event` with the popup's id).
   pub allow_popups: Option<String>,
   /// `"deny"` (default), `"ask"`, `"browser"` or `"app"` (API 59:
   /// [`WebViewEventKind::Download`] events the app decides, where
@@ -464,9 +473,11 @@ unsafe extern "C" fn event_trampoline(
     kind,
     detail_json,
   };
-  if kind == WebViewEventKind::Closed {
-    // SAFETY: the box made in create_webview_with; CLOSED is the last call
-    // for this id, so the backend never passes `user_data` again.
+  if kind == WebViewEventKind::Closed && !is_popup_closed(&event.detail_json) {
+    // SAFETY: the box made in create_webview_with; CLOSED (`{}`) is the last
+    // call for the view create_webview made, so the backend never passes
+    // `user_data` again. A popup view's CLOSED (`{"openerId":n}`, under
+    // allowPopups "window") comes through the same sink and leaves it alone.
     let sink = unsafe { Box::from_raw(user_data as *mut EventSink) };
     sink(event);
   } else {
@@ -474,6 +485,11 @@ unsafe extern "C" fn event_trampoline(
     let sink = unsafe { &*(user_data as *const EventSink) };
     sink(event);
   }
+}
+
+/// A popup view's CLOSED (`{"openerId":n}`): it does not end the sink.
+fn is_popup_closed(detail_json: &str) -> bool {
+  detail_json.starts_with("{\"openerId\":")
 }
 
 /// Create a web view in window `window_id`; `on_event` receives its events
@@ -1292,6 +1308,93 @@ mod tests {
     assert_eq!(events[0].detail_json, r#"{"title":"T"}"#);
     assert_eq!(events[1].kind.name(), "closed");
     // rx.iter() ended: the sink (and its sender) was dropped at CLOSED.
+  }
+
+  // A view whose popup (allowPopups "window") reports through its sink:
+  // NEW_WINDOW, the popup's TITLE and CLOSED ({"openerId":9}), then the
+  // view's own CLOSED.
+  unsafe extern "C" fn fake_create_with_popup(
+    _: *mut c_void,
+    _: u32,
+    _: *const c_char,
+    on_event: Option<
+      unsafe extern "C" fn(*mut c_void, u32, i32, *const c_char),
+    >,
+    user_data: *mut c_void,
+    status_out: *mut i32,
+  ) -> u32 {
+    unsafe { *status_out = ffi::LAUFEY_WEBVIEW_OK as i32 };
+    let on_event = on_event.unwrap();
+    let opened = CString::new(
+      r#"{"url":"https://p/","disposition":"popup-window","windowId":4,"webviewId":10}"#,
+    )
+    .unwrap();
+    let title = CString::new(r#"{"title":"P"}"#).unwrap();
+    let popup_closed = CString::new(r#"{"openerId":9}"#).unwrap();
+    let closed = CString::new("{}").unwrap();
+    let closed_kind = ffi::LAUFEY_WEBVIEW_EVENT_CLOSED as i32;
+    unsafe {
+      on_event(
+        user_data,
+        9,
+        ffi::LAUFEY_WEBVIEW_EVENT_NEW_WINDOW as i32,
+        opened.as_ptr(),
+      );
+      on_event(
+        user_data,
+        10,
+        ffi::LAUFEY_WEBVIEW_EVENT_TITLE as i32,
+        title.as_ptr(),
+      );
+      // The sink survives the popup's CLOSED (a use after free otherwise).
+      on_event(user_data, 10, closed_kind, popup_closed.as_ptr());
+      on_event(user_data, 9, closed_kind, closed.as_ptr());
+    }
+    9
+  }
+
+  #[test]
+  fn a_popup_closed_keeps_the_sink() {
+    assert!(is_popup_closed(r#"{"openerId":3}"#));
+    assert!(!is_popup_closed("{}"));
+    let mut api: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    api.create_webview = Some(fake_create_with_popup);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let view = create_webview_with(
+      &api,
+      3,
+      &WebViewOptions {
+        url: "https://a.example/".into(),
+        allow_popups: Some("window".into()),
+        ..Default::default()
+      },
+      move |e| {
+        let _ = tx.lock().unwrap().send(e);
+      },
+    )
+    .unwrap();
+    assert_eq!(view.id(), 9);
+    let events: Vec<WebViewEvent> = rx.iter().collect();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].kind, WebViewEventKind::NewWindow);
+    assert!(events[0].detail_json.contains("\"webviewId\":10"));
+    assert_eq!(
+      (events[1].web_view_id, events[1].kind),
+      (10, WebViewEventKind::Title)
+    );
+    assert_eq!(
+      (events[2].web_view_id, events[2].kind),
+      (10, WebViewEventKind::Closed)
+    );
+    assert_eq!(
+      (events[3].web_view_id, events[3].kind),
+      (9, WebViewEventKind::Closed)
+    );
+    // rx.iter() ended: the sink was dropped at the view's own CLOSED.
+    assert!(WebViewCapabilities(ffi::LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS)
+      .popup_windows());
+    assert!(!WebViewCapabilities(0).popup_windows());
   }
 
   #[test]

@@ -238,6 +238,25 @@ static void TestEventJson() {
          R"({"url":"https://a/","disposition":"popup"})");
   EXPECT(WebViewNewWindowJson("https://a/", false) ==
          R"({"url":"https://a/","disposition":"tab"})");
+  EXPECT(WebViewNewWindowJson("https://a/", kWebViewNewWindowBackgroundTab) ==
+         R"({"url":"https://a/","disposition":"background-tab"})");
+  EXPECT(
+      WebViewNewWindowJson("https://a/\"x", kWebViewNewWindowForegroundTab) ==
+      R"({"url":"https://a/\"x","disposition":"foreground-tab"})");
+  // A link activation: Cmd / Ctrl or the middle button asks for a tab,
+  // Shift brings it to the front; anything else navigates in place.
+  EXPECT(WebViewLinkClickDisposition(false, false, false) == nullptr);
+  EXPECT(WebViewLinkClickDisposition(false, true, false) == nullptr);
+  EXPECT(std::string(WebViewLinkClickDisposition(true, false, false)) ==
+         "background-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(true, true, false)) ==
+         "foreground-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(false, false, true)) ==
+         "background-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(false, true, true)) ==
+         "foreground-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(true, true, true)) ==
+         "foreground-tab");
   WebViewStateFields s;
   s.url = "https://a/";
   s.title = "T";
@@ -898,6 +917,141 @@ static void TestMenuSnapshotJson() {
   EXPECT(MenuSnapshotJson({deep}).size() < 4096);
 }
 
+static void TestPopupWindowOption() {
+  WebViewOptions o;
+  std::string error;
+  EXPECT(Parse(R"({"url":"https://a/","x":0,"y":0,"width":1,"height":1,)"
+               R"("allowPopups":"window"})",
+               &o, &error) == LAUFEY_WEBVIEW_OK);
+  EXPECT(o.popups == WebViewPopups::kWindow);
+  EXPECT(!o.popup_window);  // internal: never parsed
+  EXPECT(Parse(R"({"url":"https://a/","x":0,"y":0,"width":1,"height":1,)"
+               R"("allowPopups":"Window"})",
+               &o, &error) == LAUFEY_WEBVIEW_INVALID);
+  EXPECT(error.find("window") != std::string::npos);
+  EXPECT(Parse(R"({"url":"https://a/","x":0,"y":0,"width":1,"height":1,)"
+               R"("allowPopups":"window"})",
+               &o, &error) == LAUFEY_WEBVIEW_OK);
+  // An engine without popup windows refuses it: never another policy.
+  EXPECT(CheckWebViewOptionsSupported(o, LAUFEY_WEBVIEW_CAP_SUPPORTED,
+                                      &error) == LAUFEY_WEBVIEW_INVALID);
+  EXPECT(error.find("allowPopups") != std::string::npos);
+  EXPECT(CheckWebViewOptionsSupported(o, LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS,
+                                      &error) == LAUFEY_WEBVIEW_OK);
+  // The bit is outside the engine's.
+  EXPECT(LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS == (1u << 28));
+  EXPECT((LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS & LAUFEY_WEBVIEW_ENGINE_MASK) == 0);
+}
+
+static void TestPopupWindowGeometry() {
+  WebViewPopupFeatures f;
+  WebViewPopupGeometry g = WebViewPopupWindowGeometry(f);
+  EXPECT(g.width == kWebViewPopupDefaultWidth &&
+         g.height == kWebViewPopupDefaultHeight);
+  EXPECT(!g.has_position && g.x == 0 && g.y == 0);
+  f.has_width = true;
+  f.width = 420.4;
+  g = WebViewPopupWindowGeometry(f);
+  EXPECT(g.width == 420 && g.height == kWebViewPopupDefaultHeight);
+  f.has_height = true;
+  f.height = 10;  // too small
+  f.width = 1e9;  // too large
+  g = WebViewPopupWindowGeometry(f);
+  EXPECT(g.width == kWebViewPopupMaxSize && g.height == kWebViewPopupMinSize);
+  f.height = std::numeric_limits<double>::quiet_NaN();
+  EXPECT(WebViewPopupWindowGeometry(f).height == kWebViewPopupDefaultHeight);
+  // Left without top: a position, top 0.
+  f.has_x = true;
+  f.x = 120.6;
+  g = WebViewPopupWindowGeometry(f);
+  EXPECT(g.has_position && g.x == 121 && g.y == 0);
+  f.has_y = true;
+  f.y = -1e12;
+  g = WebViewPopupWindowGeometry(f);
+  EXPECT(g.has_position && g.y == -kWebViewPopupMaxPosition);
+  WebViewPopupFeatures nan_only;
+  nan_only.has_x = true;
+  nan_only.x = std::numeric_limits<double>::infinity();
+  EXPECT(!WebViewPopupWindowGeometry(nan_only).has_position);
+}
+
+static void TestPopupWindowJson() {
+  EXPECT(WebViewPopupWindowJson("https://a/\"p", 12, 34) ==
+         R"({"url":"https://a/\"p","disposition":"popup-window",)"
+         R"("windowId":12,"webviewId":34})");
+  EXPECT(WebViewPopupClosedJson(5) == R"({"openerId":5})");
+}
+
+static void TestChromiumLinkClicks() {
+  using D = WebViewChromiumDisposition;
+  // No user gesture: never a tab.
+  EXPECT(WebViewChromiumLinkClickDisposition(D::kBackgroundTab, false, true,
+                                             false, false) == nullptr);
+  // NEW_BACKGROUND_TAB is always a modifier / middle click.
+  EXPECT(std::string(WebViewChromiumLinkClickDisposition(
+             D::kBackgroundTab, true, false, false, false)) ==
+         "background-tab");
+  EXPECT(std::string(WebViewChromiumLinkClickDisposition(
+             D::kBackgroundTab, true, true, true, false)) == "foreground-tab");
+  // NEW_FOREGROUND_TAB: a plain target=_blank click is a popup...
+  EXPECT(WebViewChromiumLinkClickDisposition(D::kForegroundTab, true, false,
+                                             false, false) == nullptr);
+  // ...Ctrl / Cmd without Shift too (Chromium would have said background).
+  EXPECT(WebViewChromiumLinkClickDisposition(D::kForegroundTab, true, true,
+                                             false, false) == nullptr);
+  // ...Ctrl+Shift or middle+Shift is a foreground tab.
+  EXPECT(std::string(WebViewChromiumLinkClickDisposition(
+             D::kForegroundTab, true, true, true, false)) == "foreground-tab");
+  EXPECT(std::string(WebViewChromiumLinkClickDisposition(
+             D::kForegroundTab, true, false, true, true)) == "foreground-tab");
+  // Shift alone (Chromium's new window) is not a tab.
+  EXPECT(WebViewChromiumLinkClickDisposition(D::kForegroundTab, true, false,
+                                             true, false) == nullptr);
+  EXPECT(WebViewChromiumLinkClickDisposition(D::kOther, true, true, true,
+                                             true) == nullptr);
+}
+
+static void TestPopupRegistry() {
+  WebViewSinks& r = WebViewSinks::Instance();
+  r.ResetForTest();
+  g_events.clear();
+  uint32_t opener = r.Add(1, Record, &g_events);
+  EXPECT(r.AddPopup(2, 999) == 0);  // unknown opener
+  uint32_t popup = r.AddPopup(2, opener);
+  EXPECT(popup != 0 && r.IsPopup(popup) && !r.IsPopup(opener));
+  EXPECT(r.WindowOf(popup) == 2 && r.PopupCount(opener) == 1);
+  // A popup's popup reports through the same owner.
+  uint32_t nested = r.AddPopup(3, popup);
+  EXPECT(nested != 0 && r.PopupCount(opener) == 2);
+  EXPECT(r.PopupCount(popup) == 0);
+  // Its events come through the owner's sink with its own id.
+  r.Emit(nested, LAUFEY_WEBVIEW_EVENT_TITLE, R"({"title":"n"})");
+  EXPECT(g_events.size() == 1 && g_events[0].id == nested);
+  // Its CLOSED names its opener (the user_data stays).
+  EXPECT(r.Close(nested));
+  EXPECT(g_events.size() == 2 && g_events[1].id == nested);
+  EXPECT(g_events[1].kind == LAUFEY_WEBVIEW_EVENT_CLOSED);
+  EXPECT(g_events[1].detail == WebViewPopupClosedJson(popup));
+  EXPECT(r.PopupCount(opener) == 1);
+  // After the owner's CLOSED nothing of its popups is sent.
+  EXPECT(r.Close(opener));
+  EXPECT(g_events.size() == 3 && g_events[2].detail == "{}");
+  r.Emit(popup, LAUFEY_WEBVIEW_EVENT_TITLE, "{}");
+  EXPECT(r.AddPopup(4, popup) == 0);
+  EXPECT(r.Close(popup));  // forgotten, silently
+  EXPECT(g_events.size() == 3 && !r.Has(popup));
+  // The per-owner limit.
+  r.ResetForTest();
+  uint32_t owner = r.Add(1, Record, &g_events);
+  for (size_t i = 0; i < kMaxWebViewPopupWindows; ++i) {
+    EXPECT(r.CanAddPopup(owner));
+    EXPECT(r.AddPopup(static_cast<uint32_t>(100 + i), owner) != 0);
+  }
+  EXPECT(!r.CanAddPopup(owner) && !r.CanAddPopup(999));
+  EXPECT(r.AddPopup(200, owner) == 0);
+  r.ResetForTest();
+}
+
 int main() {
   TestAbiNumbers();
   TestMenuSnapshotJson();
@@ -921,6 +1075,11 @@ int main() {
   TestKeys();
   TestKeysBeforeMenu();
   TestHeldKeys();
+  TestPopupWindowOption();
+  TestPopupWindowGeometry();
+  TestPopupWindowJson();
+  TestChromiumLinkClicks();
+  TestPopupRegistry();
   std::printf("webview_test: ok\n");
   return 0;
 }

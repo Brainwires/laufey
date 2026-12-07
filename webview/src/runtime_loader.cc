@@ -2353,6 +2353,38 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.auth_session_start = Backend_AuthSessionStart;
   backend_api_.test_cancel_auth_session = Backend_TestCancelAuthSession;
   backend_api_.auth_session_cancel = Backend_AuthSessionCancel;
+
+  // "allowPopups": "window": a web view's popup opens in a window made as
+  // create_window makes one (the engines' child view code calls this on the
+  // UI thread).
+  laufey_common::WebViewPopupWindowHost popup_host;
+  popup_host.create_window =
+      [this](const laufey_common::WebViewPopupGeometry& g) -> uint32_t {
+    LaufeyBackend* backend = GetBackend();
+    if (!backend || laufey_common::NewWindowsRefused())
+      return 0;
+    uint32_t window_id = AllocateWindowId();
+    backend->CreateWindowEx(window_id, g.width, g.height, 0);
+    if (g.has_position)
+      backend->SetWindowPosition(window_id, g.x, g.y);
+    return window_id;
+  };
+  popup_host.close_window = [this](uint32_t window_id) {
+    Backend_CloseWindow(this, window_id);
+  };
+  popup_host.set_title = [this](uint32_t window_id, const std::string& title) {
+    Backend_SetTitle(this, window_id, title.c_str());
+  };
+  popup_host.place_window =
+      [this](uint32_t window_id, const laufey_common::WebViewPopupGeometry& g) {
+        LaufeyBackend* backend = GetBackend();
+        if (!backend)
+          return;
+        backend->SetWindowSize(window_id, g.width, g.height);
+        if (g.has_position)
+          backend->SetWindowPosition(window_id, g.x, g.y);
+      };
+  laufey_common::SetWebViewPopupWindowHost(std::move(popup_host));
 }
 
 RuntimeLoader::RuntimeLoader() {

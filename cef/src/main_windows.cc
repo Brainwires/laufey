@@ -139,8 +139,17 @@ static LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     // Over a child web view the input is its page's (API 58), never the
     // window's mouse events.
     if (window_id != 0 &&
-        laufey_cef_child_webview::CoversScreenPixel(mhs->pt.x, mhs->pt.y))
+        laufey_cef_child_webview::CoversScreenPixel(mhs->pt.x, mhs->pt.y)) {
+      // The view keeps the press and the keys held, for the popup / new-tab
+      // request a link click may cause.
+      if (wParam == WM_LBUTTONDOWN || wParam == WM_MBUTTONDOWN ||
+          wParam == WM_RBUTTONDOWN || wParam == WM_XBUTTONDOWN)
+        laufey_cef_child_webview::NoteMousePress(
+            mhs->pt.x, mhs->pt.y, wParam == WM_MBUTTONDOWN,
+            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
       return CallNextHookEx(g_mouse_hook, nCode, wParam, lParam);
+    }
 
     POINT pt = mhs->pt;
     if (mhs->hwnd) {
