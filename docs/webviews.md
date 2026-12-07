@@ -499,7 +499,7 @@ verification means.
 
 #### Keys
 
-Non-exportable ECDSA P-256 keys, named by a `tag` the app picks (1 to 128 of
+ECDSA P-256 keys the OS holds, named by a `tag` the app picks (1 to 128 of
 `A-Z a-z 0-9 . _ -`; the app id keeps apps apart). Each call blocks and must not
 be made on the UI thread; strings out are freed with `string_free`. Statuses:
 `LAUFEY_KEY_OK`, `_NOT_FOUND`, `_UNAVAILABLE` (the OS facility can't answer,
@@ -535,7 +535,10 @@ A key's document:
 }
 ```
 
-`protection` is `"secure-enclave"`, `"tpm"` or `"software"`; `userVerification`
+`protection` is `"secure-enclave"`, `"tpm"` or `"software"`: a Secure Enclave or
+TPM key never leaves the hardware, while a software key is kept from other apps
+but not from the app that made it (`LAUFEY_KEY_HARDWARE_ONLY` asks for hardware);
+`userVerification`
 `"none"`, `"os"` (the OS refuses the key until the user is verified) or `"app"`
 (laufey calls `verify_user` before each signature); `publicKey` the SEC1
 uncompressed point (65 bytes) and `cosePublicKey` the same key as a COSE_Key
@@ -544,7 +547,7 @@ the attested credential data of a registration's `authenticatorData`.
 
 | OS      | Where keys live                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `REQUIRE_USER_VERIFICATION`                                                                                                                                                                                                                          |
 | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS   | An app signed with a keychain access group: the Secure Enclave (`kSecAttrTokenIDSecureEnclave`), or a software key in the data-protection keychain on a Mac without one, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Any other build (unsigned, ad-hoc, no access group) can't use the data-protection keychain, so has no Secure Enclave keys (`HARDWARE_ONLY` is `UNAVAILABLE`, naming the entitlement): software keys in the login keychain, never extractable. | Data-protection keychain: `kSecAccessControlUserPresence` on the key (`"os"`); the signature's `LAContext` carries `prompt` and the timeout. Login keychain: `"app"`.                                                                                |
+| macOS   | An app signed with a keychain access group: the Secure Enclave (`kSecAttrTokenIDSecureEnclave`), or a software key in the data-protection keychain on a Mac without one, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Any other build (unsigned, ad-hoc, no access group) can't use the data-protection keychain, so has no Secure Enclave keys (`HARDWARE_ONLY` is `UNAVAILABLE`, naming the entitlement): software keys in the login keychain, kept from other apps but not from the app itself. | Data-protection keychain: `kSecAccessControlUserPresence` on the key (`"os"`); the signature's `LAContext` carries `prompt` and the timeout. Login keychain: `"app"`.                                                                                |
 | Windows | NCrypt, per user: the Microsoft Platform Crypto Provider (the TPM) when it takes P-256, else the Microsoft Software Key Storage Provider (the key file under the user's DPAPI key, export policy 0).                                                                                                                                                                                                                                                                   | `"app"`: Windows Hello before each signature. NCrypt's `NCRYPT_UI_POLICY` is not Windows Hello (a password dialog of its own, or the TPM's usage PIN), and Windows Hello's own key provider ties keys to the Hello container rather than to the app. |
 | Linux   | Software keys: the P-256 scalar sealed in the Secret Service through the [secure store](secure-store.md) (service `laufey.platform-keys`, the app's own items, never a plaintext fallback), the arithmetic in `liblaufey_webauthn.so` (RustCrypto's `p256`, RFC 6979 signatures). The scalar is in the app's memory only while a call uses it. `HARDWARE_ONLY` is `UNAVAILABLE`.                                                                                       | `"app"`: polkit before each signature, for the signature's `polkit_action`.                                                                                                                                                                          |
 

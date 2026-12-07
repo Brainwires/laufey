@@ -1021,8 +1021,8 @@ typedef void (*laufey_webauthn_provider_fn)(void* user_data, uint32_t kind,
 // --- Platform authenticator: user verification and keys (API >= 64) --------
 //
 // What an app needs to be a real authenticator behind its WebAuthn provider:
-// the OS verifying the user (verify_user) and non-exportable P-256 signing
-// keys (key_create / key_sign / key_get / key_delete / key_list). See
+// the OS verifying the user (verify_user) and P-256 signing keys the OS holds
+// (key_create / key_sign / key_get / key_delete / key_list). See
 // docs/webviews.md ("Being the authenticator").
 //
 // verify_user results (the callback's `result`).
@@ -3667,7 +3667,7 @@ struct laufey_backend_api {
 
   // --- Platform authenticator: user verification and keys (API >= 64) -------
   //
-  // The OS verifying the user and non-exportable P-256 signing keys, for an
+  // The OS verifying the user and P-256 signing keys the OS holds, for an
   // app that is the authenticator behind its WebAuthn provider (or any other
   // signer). See docs/webviews.md ("Being the authenticator"). The WebView
   // backend on macOS, Windows and Linux; NULL on CEF, Winit and iOS.
@@ -3704,11 +3704,13 @@ struct laufey_backend_api {
   //    "publicKey":<SEC1 uncompressed point>,"cosePublicKey":<COSE_Key>}
   // binary members unpadded base64url. "os": the OS refuses the key without
   // the user verified; "app": laufey verifies the user (verify_user) before
-  // each signature. The private key never leaves the OS facility (Secure
-  // Enclave, TPM, the Keychain's non-extractable item; software keys on
-  // Windows in the Software Key Storage Provider; on Linux the scalar sealed
-  // in the Secret Service, the secure store, and handled in this process
-  // only while it signs). Each call BLOCKS (Linux: on the Secret Service, at
+  // each signature. The private key stays in the OS facility: a Secure
+  // Enclave or TPM key never leaves it; a software key (the Keychain, the
+  // Windows Software Key Storage Provider, on Linux the scalar sealed in the
+  // Secret Service, the secure store, and handled in this process only while
+  // it signs) is kept from other apps, not from the app that made it (macOS's
+  // login keychain hands that app its bytes). Pass LAUFEY_KEY_HARDWARE_ONLY
+  // for a key that never leaves. Each call BLOCKS (Linux: on the Secret Service, at
   // most about 20 s; key_sign: also on the user) and must not be made on the
   // UI thread. Strings out are freed with string_free; out pointers may be
   // NULL. LAUFEY_KEY_* statuses; `*reason` says why for anything but OK.

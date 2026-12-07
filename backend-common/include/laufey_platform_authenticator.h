@@ -1,7 +1,7 @@
 // Copyright 2026 Brainwires. All rights reserved. MIT license.
 //
 // The platform authenticator (API 64): the OS verifying the user and
-// non-exportable P-256 signing keys, for an app that is the authenticator
+// P-256 signing keys the OS holds, for an app that is the authenticator
 // behind its WebAuthn provider (laufey_webauthn_provider.h). The C ABI's
 // authenticator_capabilities / verify_user / key_create / key_sign /
 // key_get / key_delete / key_list.
@@ -13,7 +13,8 @@
 //   - macOS (platform_authenticator_mac.mm): LocalAuthentication's
 //     device-owner authentication; Secure Enclave keys in the data-protection
 //     keychain (an app signed with a keychain access group), else software
-//     keys there or, unsigned, in the login keychain, never extractable;
+//     keys there or, unsigned, in the login keychain (kept from other apps,
+//     not from the app itself);
 //   - Windows (platform_authenticator_win.cc): Windows Hello's
 //     UserConsentVerifier owned by a window; NCrypt keys in the Microsoft
 //     Platform Crypto Provider (TPM), else the Software Key Storage Provider;

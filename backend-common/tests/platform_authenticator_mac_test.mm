@@ -151,7 +151,10 @@ int main() {
     EXPECT(KeyGetForAbi(tag.c_str(), &json, &reason) == LAUFEY_KEY_OK);
     EXPECT(Take(json) == doc && reason == nullptr);
 
-    // Never extractable: the keychain refuses the private key's bytes.
+    // The key is the keychain item named for its tag. (The login keychain
+    // doesn't hold kSecAttrIsExtractable against the app that made the key:
+    // SecKeyCopyExternalRepresentation answers its bytes, so nothing here
+    // claims otherwise; Secure Enclave keys are the ones that never leave.)
     NSDictionary* query = @{
       (id)kSecClass : (id)kSecClassKey,
       (id)kSecAttrKeyClass : (id)kSecAttrKeyClassPrivate,
@@ -164,9 +167,6 @@ int main() {
     CFTypeRef ref = nullptr;
     EXPECT(SecItemCopyMatching((__bridge CFDictionaryRef)query, &ref) ==
            errSecSuccess);
-    CFDataRef exported =
-        SecKeyCopyExternalRepresentation((SecKeyRef)ref, nullptr);
-    EXPECT(exported == nullptr);
     CFRelease(ref);
 
     // --- Signatures

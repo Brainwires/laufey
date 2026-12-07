@@ -8,7 +8,10 @@
 // account password). macOS shows its own panel: LAContext takes no window.
 // The timeout invalidates the context, which dismisses the panel.
 //
-// Keys: SecKeyCreateRandomKey, EC P-256, never extractable.
+// Keys: SecKeyCreateRandomKey, EC P-256, kSecAttrIsExtractable false. A
+// Secure Enclave key never leaves the enclave; a software key is kept from
+// other apps by the keychain, not from the app that made it (the login
+// keychain answers its bytes to that app's SecKeyCopyExternalRepresentation).
 //   - An app signed with a keychain access group (SecretKeychainKind() ==
 //     "data-protection", the secure store's own test) keeps its keys in the
 //     data-protection keychain: in the Secure Enclave where the Mac has one
@@ -22,7 +25,8 @@
 //     refuses them with errSecMissingEntitlement): its keys are software
 //     keys in the login keychain, whose default access list trusts only the
 //     creating app; a key needing user verification gets verify_user before
-//     each signature ("app"). A rebuilt unsigned or ad-hoc app is another
+//     each signature ("app"). The app itself can read such a key's bytes
+//     (as on Linux, where laufey handles the scalar). A rebuilt unsigned or ad-hoc app is another
 //     app to the login keychain's access list: macOS asks before it uses
 //     an older build's key (the signature waits for that answer, which the
 //     timeout can't dismiss).
@@ -410,8 +414,6 @@ KeyStatus PlatformKeyCreate(const std::string& tag, uint32_t flags,
     attrs[(id)kSecUseDataProtectionKeychain] = dp ? @YES : @NO;
     if (enclave)
       attrs[(id)kSecAttrTokenID] = (id)kSecAttrTokenIDSecureEnclave;
-    else
-      attrs[(id)kSecAttrIsExtractable] = @NO;  // read here by older keychains
     CFErrorRef error = nullptr;
     SecKeyRef priv_key =
         SecKeyCreateRandomKey((__bridge CFDictionaryRef)attrs, &error);
@@ -430,21 +432,6 @@ KeyStatus PlatformKeyCreate(const std::string& tag, uint32_t flags,
       if (error)
         CFRelease(error);
       return status;
-    }
-    // A software key must not leave the keychain: if this keychain still
-    // hands out the private key's bytes, the key is removed and refused
-    // rather than kept with a promise it doesn't hold.
-    if (!enclave) {
-      CFDataRef exported = SecKeyCopyExternalRepresentation(priv_key, nullptr);
-      if (exported) {
-        CFRelease(exported);
-        CFRelease(priv_key);
-        NSMutableDictionary* q = PrivateKeyQuery(dp);
-        q[(id)kSecAttrApplicationTag] = Bytes(name);
-        SecItemDelete((__bridge CFDictionaryRef)q);
-        *reason = "this keychain can't hold a key that never leaves it";
-        return KeyStatus::kUnavailable;
-      }
     }
     Found made;
     made.data_protection = dp;
