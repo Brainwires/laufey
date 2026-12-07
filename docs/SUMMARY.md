@@ -26,6 +26,7 @@
 - [Clipboard](clipboard.md)
 - [Global shortcuts](global-shortcuts.md)
 - [Launch at login](launch-at-login.md)
+- [Default browser](default-browser.md)
 - [DevTools](devtools.md)
 - [Permissions](permissions.md)
 - [Microphone and camera](media-capture.md)

@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 64;
+pub const LAUFEY_API_VERSION: u32 = 65;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1200,6 +1200,16 @@ pub struct LaufeyBackendApi {
       *mut *mut c_char,
     ) -> i32,
   >,
+  // Default browser (API 65).
+  pub default_browser_status:
+    Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> i32>,
+  pub set_default_browser: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      Option<unsafe extern "C" fn(*mut c_void, i32, *const c_char)>,
+      *mut c_void,
+    ) -> i32,
+  >,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2229,6 +2239,8 @@ pub fn create_api_base() -> LaufeyBackendApi {
     key_get: None,
     key_delete: None,
     key_list: None,
+    default_browser_status: None,
+    set_default_browser: None,
   }
 }
 

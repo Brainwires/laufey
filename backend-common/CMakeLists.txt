@@ -57,6 +57,7 @@ set(LAUFEY_COMMON_SRCS
   src/io.cc
   src/shortcuts.cc
   src/login_item.cc
+  src/default_browser.cc
   src/menu_common.cc
   src/notifications.cc
   src/share.cc
@@ -96,6 +97,7 @@ if(APPLE)
     src/io_mac.mm
     src/shortcuts_mac.mm
     src/login_item_mac.mm
+    src/default_browser_mac.mm
     src/auth_session_mac.mm
     src/title_bar_mac.mm
     src/secret_store_mac.mm
@@ -126,6 +128,7 @@ elseif(UNIX)
     src/io_linux.cc
     src/shortcuts_linux.cc
     src/login_item_linux.cc
+    src/default_browser_linux.cc
     src/scheme_body_stream_linux.cc
     src/platform_features_linux.cc
     src/cookie_db_linux.cc
@@ -155,6 +158,7 @@ elseif(WIN32)
     src/io_win.cc
     src/shortcuts_win.cc
     src/login_item_win.cc
+    src/default_browser_win.cc
     src/jump_list_win.cc
     src/dock_progress_win.cc
     src/dock_badge_win.cc
@@ -433,6 +437,15 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_dock_progress_test tests/dock_progress_test.cc)
   target_link_libraries(laufey_dock_progress_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_dock_progress_test COMMAND laufey_dock_progress_test)
+
+  # The default browser (API 65): the status document, the .desktop
+  # MimeType check, the Settings URI, the ABI wrappers' argument checks (no
+  # OS API).
+  add_executable(laufey_default_browser_test tests/default_browser_test.cc)
+  target_link_libraries(laufey_default_browser_test PRIVATE
+    laufey_backend_common)
+  add_test(NAME laufey_default_browser_test
+    COMMAND laufey_default_browser_test)
 
   # The dock badge as Windows' taskbar overlay: what is drawn for a badge,
   # the disc's pixels, the small-buttons rule (no OS API), and on Windows

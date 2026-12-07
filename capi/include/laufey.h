@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 64
+#define LAUFEY_API_VERSION 65
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1075,6 +1075,31 @@ typedef void (*laufey_user_verification_fn)(void* user_data, int32_t result,
 // Largest data key_sign signs (decoded bytes), and the longest tag.
 #define LAUFEY_KEY_MAX_SIGN_BYTES 65536
 #define LAUFEY_KEY_MAX_TAG_BYTES 128
+
+// --- Default browser (API >= 65) -------------------------------------------
+//
+// Whether the app is the OS's default web browser (the handler of http and
+// https), and asking to become it. See docs/default-browser.md.
+//
+// Results of default_browser_status, set_default_browser and its callback.
+#define LAUFEY_DEFAULT_BROWSER_OK 0  // read / the app is now the default
+#define LAUFEY_DEFAULT_BROWSER_DECLINED \
+  1  // set: the user kept another browser (the OS's confirmation), or the
+     // OS left the default as it was
+#define LAUFEY_DEFAULT_BROWSER_SETTINGS_OPENED \
+  2  // set: the OS lets only the user choose (Windows); its default-apps
+     // settings were opened at this app for the user to pick it
+#define LAUFEY_DEFAULT_BROWSER_NOT_SUPPORTED \
+  3  // set: the app can't be the default as installed (the status JSON's
+     // "reason" says why: no bundle, its Info.plist / .desktop entry /
+     // registry doesn't declare http and https)
+#define LAUFEY_DEFAULT_BROWSER_FAILED 4  // the OS call failed, bad arguments
+// The answer of set_default_browser, EXACTLY ONCE, on any thread: `result`
+// LAUFEY_DEFAULT_BROWSER_*, `status_json` default_browser_status's document
+// as it is afterwards (with "reason" when result isn't OK), NUL-terminated
+// UTF-8, valid only for the call.
+typedef void (*laufey_default_browser_fn)(void* user_data, int32_t result,
+                                          const char* status_json);
 
 // --- UI-thread tasks (API >= 42) -------------------------------------------
 //
@@ -3796,6 +3821,55 @@ struct laufey_backend_api {
   // a JSON array of key documents sorted by tag.
   int32_t (*key_list)(void* backend_data, const char* tag_prefix,
                       char** keys_json, char** reason);
+
+  // --- Default browser (API >= 65) -------------------------------------------
+  //
+  // Whether the app is the default web browser, as a JSON object in
+  // `*json_out` (freed with string_free; may be NULL):
+  //   {"isDefault": bool,          // the default for both http and https
+  //    "canSet": bool,             // set_default_browser can make it so
+  //    "reason": string,           // why canSet is false (absent otherwise)
+  //    "schemes": {"http": bool, "https": bool}}
+  // macOS: NSWorkspace's URLForApplicationToOpenURL (LaunchServices) for an
+  //   http and an https URL, compared with the running bundle; canSet needs
+  //   an app bundle whose Info.plist lists http and https in
+  //   CFBundleURLTypes and public.html in CFBundleDocumentTypes.
+  // Windows: IApplicationAssociationRegistration::QueryCurrentDefault
+  //   (AT_URLPROTOCOL) compared with the ProgID the app's registration
+  //   (RegisteredApplications\<app id> → Capabilities\URLAssociations)
+  //   names; canSet is always false (only the user chooses on Windows 10
+  //   and 11; set_default_browser opens Settings).
+  // Linux: `xdg-settings get default-web-browser` and `xdg-settings get
+  //   default-url-scheme-handler http|https` against <app id>.desktop;
+  //   canSet needs xdg-settings and that entry installed with
+  //   x-scheme-handler/http, x-scheme-handler/https and text/html in its
+  //   MimeType.
+  // LAUFEY_DEFAULT_BROWSER_OK when it was read (`*json_out` is written
+  // whatever the result: FAILED carries "reason"). May block briefly (it
+  // asks LaunchServices, COM, or runs xdg-settings, at most about 5 s), so
+  // not on the UI thread. The WebView and CEF backends on macOS, Windows and
+  // Linux; NULL on Winit and iOS.
+  int32_t (*default_browser_status)(void* backend_data, char** json_out);
+  // Asks to make the app the default web browser (http and https).
+  // macOS 12+: NSWorkspace setDefaultApplicationAtURL:toOpenURLsWithScheme:
+  //   for http, then https where it didn't follow; the system asks the user
+  //   to confirm (DECLINED when they keep the other browser). Earlier
+  //   macOS: LSSetDefaultHandlerForURLScheme.
+  // Windows: opens Settings > Default apps at the app
+  //   (ms-settings:defaultapps?registeredAppUser=<app id>, or
+  //   registeredAppMachine for a per-machine install), else
+  //   IApplicationAssociationRegistrationUI::LaunchAdvancedAssociationUI:
+  //   SETTINGS_OPENED; the user picks the browser there.
+  // Linux: `xdg-settings set default-web-browser <app id>.desktop` (no
+  //   confirmation).
+  // Already the default: OK at once. NOT_SUPPORTED when status's canSet is
+  // false (except on Windows, where Settings still opens for a registered
+  // app). `done` runs EXACTLY ONCE, on a worker thread, never before
+  // set_default_browser returns. Returns LAUFEY_DEFAULT_BROWSER_OK; FAILED
+  // (and nothing happens) for a NULL `done`. Any thread.
+  int32_t (*set_default_browser)(void* backend_data,
+                                 laufey_default_browser_fn done,
+                                 void* user_data);
 };
 
 #ifdef __cplusplus
