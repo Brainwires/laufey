@@ -1033,6 +1033,7 @@ async fn modifier_click_new_window(
 }
 
 /// The number after `"key":` in a JSON object, or 0.
+#[cfg(target_os = "macos")]
 fn json_u32(detail: &str, key: &str) -> u32 {
   detail
     .split(&format!("\"{key}\":"))
