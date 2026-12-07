@@ -625,6 +625,7 @@ jobs:
           make webauthn-linux
           lib=webauthn-linux/target/release/liblaufey_webauthn.so
           nm -D --defined-only "$lib" | grep -q ' laufey_webauthn_start$'
+          nm -D --defined-only "$lib" | grep -q ' laufey_webauthn_p256_sign$'
           if nm -D --defined-only "$lib" | grep -q laufey_webauthn_test_; then
             echo "the release library exports a test entry point" >&2
             exit 1
@@ -634,11 +635,18 @@ jobs:
           cargo build --manifest-path webauthn-linux/Cargo.toml --locked --features virt-test
           cmake -G Ninja -S backend-common -B build-passkeys \
             -DCMAKE_BUILD_TYPE=Debug -DLAUFEY_BUILD_TESTS=ON
-          ninja -C build-passkeys laufey_passkey_linux_test laufey_webauthn_bridge_test
+          ninja -C build-passkeys laufey_passkey_linux_test laufey_webauthn_bridge_test \
+            laufey_platform_authenticator_test laufey_platform_authenticator_linux_test
           build-passkeys/laufey_webauthn_bridge_test
+          build-passkeys/laufey_platform_authenticator_test
           LAUFEY_TEST_WEBAUTHN_LIBRARY="$PWD/webauthn-linux/target/debug/liblaufey_webauthn.so" \
           LAUFEY_TEST_REQUIRE_WEBAUTHN=1 \
             build-passkeys/laufey_passkey_linux_test
+          # The platform authenticator: polkit against a mock authority, and
+          # software keys through the library.
+          LAUFEY_TEST_WEBAUTHN_LIBRARY="$PWD/webauthn-linux/target/debug/liblaufey_webauthn.so" \
+          LAUFEY_TEST_REQUIRE_WEBAUTHN=1 \
+            build-passkeys/laufey_platform_authenticator_linux_test
 
   build-winit:
     name: winit / ${{ matrix.target }}
@@ -1433,6 +1441,9 @@ jobs:
         env:
           LAUFEY_SECRET_TEST_REQUIRE: ${{ runner.os == 'macOS' && '1' || '' }}
           LAUFEY_SECRET_TEST_SECURITY_CLI: ${{ runner.os == 'macOS' && '1' || '' }}
+          # laufey_platform_authenticator_mac_test's keys use the same
+          # login keychain.
+          LAUFEY_KEYS_TEST_REQUIRE: ${{ runner.os == 'macOS' && '1' || '' }}
         run: ctest --test-dir webview/build --output-on-failure
 
       - name: Package
