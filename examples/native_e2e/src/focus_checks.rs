@@ -261,8 +261,26 @@ mod imp {
       }
     };
 
-    // 1. Clicks in the page: the window becomes / stays the active one and
-    //    its focus moves into WebView2's child window. No blur.
+    // R-W1 is about a window that is already active: another window (a
+    // runner's terminal, the Start menu) may hold the foreground now, and
+    // the click that reactivates ours would report a blur and a focus.
+    // Make ours the foreground first, let its focus events settle, then
+    // record only the clicks'.
+    // Windows may refuse SetForegroundWindow to a process that isn't in
+    // the foreground: a click (real input) activates it then.
+    w.focus();
+    if !wait_for(|| is_foreground(hwnd), 20, 50).await {
+      click(hwnd, x, y).await;
+    }
+    if !wait_for(|| is_foreground(hwnd), 100, 50).await {
+      na("focus follows activation (another window keeps the foreground)");
+      w.close();
+      return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // 1. Clicks in the page: the window stays the active one and its focus
+    //    moves into WebView2's child window. No blur.
     events.lock().unwrap().clear();
     click(hwnd, x, y).await;
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
