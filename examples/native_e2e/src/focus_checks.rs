@@ -60,6 +60,7 @@ mod imp {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
     fn GetForegroundWindow() -> Hwnd;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
     fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
@@ -187,6 +188,23 @@ mod imp {
       }
     }
     Err(cover)
+  }
+
+  /// The foreground window's class when another process owns it (a CI
+  /// image's terminal, the Start menu), else `None`.
+  fn foreground_of_another_process() -> Option<String> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+      return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    if pid == 0 || pid == std::process::id() {
+      return None;
+    }
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32) };
+    Some(String::from_utf16_lossy(&buf[..n.max(0) as usize]))
   }
 
   fn is_foreground(hwnd: Hwnd) -> bool {
@@ -378,10 +396,23 @@ mod imp {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let seen = panel_events.lock().unwrap().clone();
         eprintln!("[e2e] INFO focus events of the panel click: {seen:?}");
-        check(
-          "a click in a non-activating panel is no blur",
-          !seen.contains(&false),
-        );
+        // Another program taking the foreground meanwhile (a GitHub runner's
+        // terminal or Start menu) blurs the panel too: that blur says
+        // nothing about the click.
+        let taken = (!is_foreground(panel_hwnd))
+          .then(foreground_of_another_process)
+          .flatten();
+        if let (true, Some(class)) = (seen.contains(&false), taken) {
+          na(&format!(
+            "a click in a non-activating panel is no blur (another \
+             program's {class:?} took the foreground during the click)"
+          ));
+        } else {
+          check(
+            "a click in a non-activating panel is no blur",
+            !seen.contains(&false),
+          );
+        }
         other.focus();
         check(
           "another window taking the foreground blurs the panel",
