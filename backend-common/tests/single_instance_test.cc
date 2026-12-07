@@ -91,6 +91,21 @@ static void TestRoundTrip() {
   EXPECT(out.cwd == in.cwd);
   EXPECT(out.args == in.args);
 
+  // A default web browser's launches (docs/default-browser.md) are forwarded
+  // as they came: an http(s) link after Windows' "--", an HTML file as a path
+  // and as a file: URL (Linux's %u). Nothing is filtered by scheme.
+  SecondInstanceMessage web;
+  web.cwd = "C:\\Users\\me";
+  web.args = {"--", "https://example.com/search?q=a%20b&x=\"y\"#frag"};
+  EXPECT(EncodeSecondInstanceMessage(web, &encoded));
+  EXPECT(DecodeSecondInstancePayload(Payload(encoded), &out, &error));
+  EXPECT(out.args == web.args && out.cwd == web.cwd);
+  web.args = {"http://example.com/", "/home/me/My Page.html",
+              "file:///home/me/My%20Page.html"};
+  EXPECT(EncodeSecondInstanceMessage(web, &encoded));
+  EXPECT(DecodeSecondInstancePayload(Payload(encoded), &out, &error));
+  EXPECT(out.args == web.args);
+
   // No arguments, empty working directory.
   SecondInstanceMessage empty;
   EXPECT(EncodeSecondInstanceMessage(empty, &encoded));

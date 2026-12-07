@@ -84,6 +84,21 @@ laufey::set_default_browser(|result, status_json| match result {
 });
 ```
 
+## What the app receives
+
+Being the default browser only routes links and files to the app; laufey
+delivers them as it delivers [deep links and opened files](deep-links.md), with
+no scheme filter:
+
+| OS      | App not running                                                                               | App already running                                         |
+| ------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| macOS   | `on_open_url("https://…")`, an HTML file as `on_open_url("file://…")` (held until registered) | the same, in the running app                                |
+| Windows | `argv`: `-- https://…` or `-- C:\…\page.html`                                                 | with single instance: `on_second_instance` with that `argv` |
+| Linux   | `argv`: the link, or the file as a path or `file://` URL (`%u`)                               | with single instance: `on_second_instance` with that `argv` |
+
+Tell a web link from one of the app's own deep-link schemes by its scheme before
+acting on it.
+
 ## Per platform
 
 **macOS.** The status asks LaunchServices which app opens an `http://` and an

@@ -1080,6 +1080,15 @@ if(LAUFEY_BUILD_TESTS)
     add_test(NAME laufey_menu_close_mac_test
              COMMAND laufey_menu_close_mac_test)
 
+    # Opened URLs (application:openURLs:): every scheme passes through,
+    # deep links, a default browser's http(s) links and file: URLs alike,
+    # and a cold start's are held for the handler.
+    add_executable(laufey_open_url_mac_test tests/open_url_mac_test.mm)
+    target_link_libraries(laufey_open_url_mac_test PRIVATE
+      laufey_backend_common)
+    target_compile_options(laufey_open_url_mac_test PRIVATE -fobjc-arc)
+    add_test(NAME laufey_open_url_mac_test COMMAND laufey_open_url_mac_test)
+
     # A window hidden by keeping it ordered in, invisible (an unthrottled
     # window on the WebView backend), and restored exactly.
     add_executable(laufey_hidden_window_mac_test

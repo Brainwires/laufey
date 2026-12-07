@@ -105,6 +105,22 @@ launching, so a file that starts the app is not missed: it is buffered like a
 launch URL. laufey registers no Apple Event handler of its own, so each event is
 delivered once.
 
+## Web links and HTML files (a default browser)
+
+An app registered as the [default web browser](default-browser.md) gets `http` /
+`https` links and HTML files through exactly the paths above: laufey filters no
+scheme. On macOS `on_open_url` gets `https://example.com/` the way it gets
+`acme://…`, and an opened `page.html` as a `file://` URL; on Windows the
+ProgID's `"<exe>" -- "%1"` puts the link or the file's path after `--` in
+`argv`; on Linux `Exec=app %u` puts the link, or the file as a path or a
+`file://` URL, in `argv`; a running app with single instance on gets them from
+`on_second_instance`. The URL carries its scheme, so telling a web link from a
+deep link is the embedder's call, made the same way it checks a deep link's
+scheme: an `http` / `https` URL must never be mistaken for one of the app's own
+schemes (an auth callback, say). A web link's launch drops Chromium switches as
+a deep link's does (`IsDeepLinkLaunch`); an HTML file is a path, not a URL
+argument.
+
 ## macOS: `on_open_url` needs LaunchServices
 
 `on_open_url` fires on macOS only. On Windows and Linux it is a no-op, and

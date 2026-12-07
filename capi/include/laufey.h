@@ -950,11 +950,13 @@ typedef struct laufey_test_input {
 typedef void (*laufey_dock_reopen_fn)(void* user_data,
                                       bool has_visible_windows);
 
-// Callback fired when the OS routes a custom URL scheme (deep link) to this
-// app — e.g. `acme://open/document/42` — either at launch or while the app is
-// already running (macOS only; see set_open_url_handler). `url` is the full
-// URL as the OS delivered it, valid only for the duration of the call, and
-// NOT validated: the embedder must check the scheme against the ones it
+// Callback fired when the OS routes a URL to this app — a custom URL scheme
+// (deep link) such as `acme://open/document/42`, an `http` / `https` link
+// when the app is the default web browser, or an opened file as a `file://`
+// URL — either at launch or while the app is already running (macOS only; see
+// set_open_url_handler). Every scheme is passed through. `url` is the full URL
+// as the OS delivered it, valid only for the duration of the call, and NOT
+// validated: the embedder must check the scheme against the ones it
 // registered before acting on it.
 typedef void (*laufey_open_url_fn)(void* user_data, const char* url);
 

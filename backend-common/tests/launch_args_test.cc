@@ -129,6 +129,32 @@ static void TestDeepLinkStrip() {
   EXPECT(!Contains(strip, "remote-debugging-port"));
 }
 
+// A default web browser (docs/default-browser.md) is started with http(s)
+// links and HTML files the way a deep-link app is started with its links:
+// the same registrations, so the same rules. A web link is a URL argument
+// like any custom-scheme link (its launch drops Chromium switches); an HTML
+// file is a path or a file: URL, never a URL argument.
+static void TestWebBrowserLaunches() {
+  EXPECT(IsUrlArgument("http://example.com/"));
+  EXPECT(IsUrlArgument("https://example.com/a?b=c&d=%20#frag"));
+  // Windows: the ProgID's `"<exe>" -- "%1"`.
+  EXPECT(IsDeepLinkLaunch({"--", "https://example.com/"}));
+  // Linux: the desktop entry's `Exec=app %u`.
+  EXPECT(IsDeepLinkLaunch({"http://example.com/"}));
+  // A launcher's switches next to a web link are dropped, as for a deep link.
+  Args strip =
+      DeepLinkSwitchesToStrip({"--no-sandbox", "https://example.com/"}, {});
+  EXPECT(strip.size() == 1);
+  EXPECT(Contains(strip, "no-sandbox"));
+  // An HTML file: Windows' `"<exe>" -- "%1"`, Linux's `%u` as a path or as a
+  // file: URL. Not URL launches, and the registered form has nothing to strip.
+  EXPECT(!IsDeepLinkLaunch({"--", "C:\\Users\\me\\page.html"}));
+  EXPECT(
+      DeepLinkSwitchesToStrip({"--", "C:\\Users\\me\\page.html"}, {}).empty());
+  EXPECT(!IsDeepLinkLaunch({"/home/me/My Page.html"}));
+  EXPECT(!IsDeepLinkLaunch({"file:///home/me/My%20Page.html"}));
+}
+
 static void TestCefWindowsBrowserSwitches() {
   // The browser process never relaunches itself de-elevated.
   EXPECT(Contains(CefWindowsBrowserSwitches(), "do-not-de-elevate"));
@@ -359,6 +385,7 @@ int main() {
   TestUrlArguments();
   TestSwitchNames();
   TestDeepLinkStrip();
+  TestWebBrowserLaunches();
   TestCefWindowsBrowserSwitches();
   TestDeElevationRelaunch();
   TestChooseRuntimePath();
