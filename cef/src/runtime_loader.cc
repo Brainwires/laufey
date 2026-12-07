@@ -3876,6 +3876,28 @@ static int32_t Backend_WebViewPermissionRespond(void* /*data*/,
   return status;
 }
 
+// webview_clear_data (API 65): the arguments are checked here; the clear
+// runs on the UI thread and answers `done` exactly once.
+static int32_t Backend_WebViewClearData(void* /*data*/, const char* partition,
+                                        uint32_t kinds, int64_t since_ms,
+                                        laufey_webview_clear_data_fn done,
+                                        void* user_data) {
+  laufey_common::WebViewClearRequest request;
+  std::string error;
+  if (!done ||
+      laufey_common::ParseWebViewClearData(partition, kinds, since_ms, &request,
+                                           &error) != LAUFEY_WEBVIEW_OK)
+    return LAUFEY_WEBVIEW_INVALID;
+  bool posted =
+      CefPostTask(TID_UI, base::BindOnce(
+                              [](laufey_common::WebViewClearRequest r,
+                                 laufey_webview_clear_data_fn cb, void* ud) {
+                                laufey_cef_child_webview::ClearData(r, cb, ud);
+                              },
+                              request, done, user_data));
+  return posted ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
 // menu_snapshot (API 59). macOS reads AppKit's menus (runtime_loader_mac.mm);
 // Windows and Linux read window `id`'s Views menu bar (its buttons and the
 // CefMenuModels they drop, views_menu.cc) on the UI thread.
@@ -4263,6 +4285,8 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_set_forward_keys = Backend_WebViewSetForwardKeys;
   backend_api_.webview_download_control = Backend_WebViewDownloadControl;
   backend_api_.webview_permission_respond = Backend_WebViewPermissionRespond;
+  // Clearing a partition's browsing data (API 65).
+  backend_api_.webview_clear_data = Backend_WebViewClearData;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

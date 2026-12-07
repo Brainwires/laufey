@@ -292,7 +292,8 @@ fn vtable_layout_matches_the_header() {
     key_sign,
     key_get,
     key_delete,
-    key_list
+    key_list,
+    webview_clear_data
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

@@ -46,7 +46,7 @@ const PAGE_CSP: &str = "<!doctype html><title>webview-csp</title><p>csp</p>";
 const CSP_HEADER: &str =
   "Content-Security-Policy: default-src 'none'; script-src 'none'\r\n";
 
-fn serve() -> Option<String> {
+pub(crate) fn serve() -> Option<String> {
   let listener = TcpListener::bind("127.0.0.1:0").ok()?;
   let port = listener.local_addr().ok()?.port();
   std::thread::spawn(move || {
@@ -90,9 +90,10 @@ fn serve() -> Option<String> {
   Some(format!("http://127.0.0.1:{port}"))
 }
 
-type Events = Arc<Mutex<Vec<WebViewEvent>>>;
+pub(crate) type Events = Arc<Mutex<Vec<WebViewEvent>>>;
 
-fn recorder() -> (Events, impl Fn(WebViewEvent) + Send + Sync + 'static) {
+pub(crate) fn recorder(
+) -> (Events, impl Fn(WebViewEvent) + Send + Sync + 'static) {
   let events: Events = Arc::new(Mutex::new(Vec::new()));
   let sink = events.clone();
   (events, move |e| sink.lock().unwrap().push(e))
@@ -100,7 +101,7 @@ fn recorder() -> (Events, impl Fn(WebViewEvent) + Send + Sync + 'static) {
 
 /// Waits (up to `secs`) for an event of `kind` whose detail contains
 /// `needle`.
-async fn saw(
+pub(crate) async fn saw(
   events: &Events,
   kind: WebViewEventKind,
   needle: &str,
@@ -140,7 +141,7 @@ async fn saw_find(events: &Events, pred: fn(u64) -> bool, secs: u64) -> bool {
   false
 }
 
-fn count(events: &Events, kind: WebViewEventKind) -> usize {
+pub(crate) fn count(events: &Events, kind: WebViewEventKind) -> usize {
   events
     .lock()
     .unwrap()
@@ -149,7 +150,7 @@ fn count(events: &Events, kind: WebViewEventKind) -> usize {
     .count()
 }
 
-async fn evaluate(
+pub(crate) async fn evaluate(
   view: laufey::WebView,
   script: &str,
 ) -> Result<String, laufey::WebViewFailure> {
@@ -166,7 +167,7 @@ async fn evaluate(
   }
 }
 
-fn bounds(x: f64, y: f64, w: f64, h: f64) -> WebViewBounds {
+pub(crate) fn bounds(x: f64, y: f64, w: f64, h: f64) -> WebViewBounds {
   WebViewBounds {
     x,
     y,

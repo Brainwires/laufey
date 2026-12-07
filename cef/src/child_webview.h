@@ -20,6 +20,7 @@
 #include "include/views/cef_window.h"
 #include "laufey.h"
 #include "laufey_webview.h"
+#include "laufey_webview_clear.h"
 
 namespace laufey_cef_child_webview {
 
@@ -65,6 +66,10 @@ bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys);
 int32_t DownloadControl(uint32_t id, uint32_t download_id, int32_t action,
                         const std::string& path);
 int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
+// API 65 (laufey.h webview_clear_data; the caller checked the request). UI
+// thread; `done` fires exactly once (on the UI thread).
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               laufey_webview_clear_data_fn done, void* user_data);
 // The window is closing: close its views (each fires CLOSED).
 void CloseAllForWindow(uint32_t window_id);
 // The window is about to close (its CanClose, after the close-requested

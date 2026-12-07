@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 64;
+pub const LAUFEY_API_VERSION: u32 = 65;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1200,6 +1200,18 @@ pub struct LaufeyBackendApi {
       *mut *mut c_char,
     ) -> i32,
   >,
+  // --- Clearing a partition's browsing data (API >= 65); NULL on Winit,
+  // which has no web views.
+  pub webview_clear_data: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      u32,
+      i64,
+      WebViewClearDataFn,
+      *mut c_void,
+    ) -> i32,
+  >,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -1222,6 +1234,9 @@ pub type WebViewEvalFn =
 pub type WebViewCaptureFn = Option<
   unsafe extern "C" fn(*mut c_void, i32, *const u8, usize, *const c_char),
 >;
+/// `laufey_webview_clear_data_fn` (API 65).
+pub type WebViewClearDataFn =
+  Option<unsafe extern "C" fn(*mut c_void, i32, u32, *const c_char)>;
 
 /// `laufey_rect_t` (API 50).
 #[repr(C)]
@@ -2229,6 +2244,7 @@ pub fn create_api_base() -> LaufeyBackendApi {
     key_get: None,
     key_delete: None,
     key_list: None,
+    webview_clear_data: None,
   }
 }
 

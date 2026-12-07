@@ -61,6 +61,7 @@
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_passkey.h"
+#include "laufey_webview_clear.h"
 #include "laufey_window.h"
 
 using laufey_common::WebViewOptions;
@@ -667,6 +668,38 @@ WKWebsiteDataStore* StoreFor(const std::string& partition) {
     store = [WKWebsiteDataStore nonPersistentDataStore];
   Stores()[key] = store;
   return store;
+}
+
+// --- Clearing a partition's browsing data (API 65) -------------------------
+
+// The WKWebsiteDataStore types of `kinds`. Storage is every type the store
+// knows (allWebsiteDataTypes, which grows with WebKit) but the cookie, cache
+// and service worker ones, so new kinds of site storage are cleared too.
+NSSet<NSString*>* ClearDataTypes(uint32_t kinds) {
+  NSSet<NSString*>* cookies = [NSSet setWithObject:WKWebsiteDataTypeCookies];
+  NSSet<NSString*>* cache =
+      [NSSet setWithObjects:WKWebsiteDataTypeDiskCache,
+                            WKWebsiteDataTypeMemoryCache, nil];
+  // The Cache API's storage is WebKit's "fetch cache".
+  NSSet<NSString*>* workers =
+      [NSSet setWithObjects:WKWebsiteDataTypeServiceWorkerRegistrations,
+                            WKWebsiteDataTypeFetchCache, nil];
+  NSMutableSet<NSString*>* types = [NSMutableSet set];
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_COOKIES)
+    [types unionSet:cookies];
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_CACHE)
+    [types unionSet:cache];
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS)
+    [types unionSet:workers];
+  if (kinds & LAUFEY_WEBVIEW_CLEAR_STORAGE) {
+    NSMutableSet<NSString*>* rest =
+        [[WKWebsiteDataStore allWebsiteDataTypes] mutableCopy];
+    [rest minusSet:cookies];
+    [rest minusSet:cache];
+    [rest minusSet:workers];
+    [types unionSet:rest];
+  }
+  return types;
 }
 
 // PNG / JPEG through ImageIO (no NSBitmapImageRep copy of the pixels).
@@ -1585,7 +1618,71 @@ uint32_t Capabilities() {
   }
   // The app's WebAuthn provider (API 63; webauthn_bridge_mac.h), macOS 11+.
   caps |= laufey_webauthn_mac::Capabilities();
+  // removeDataOfTypes:modifiedSince: on the partition's store (API 65).
+  caps |= LAUFEY_WEBVIEW_CAP_CLEAR_DATA;
   return caps;
+}
+
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               laufey_webview_clear_data_fn done, void* user_data) {
+  auto join =
+      laufey_common::WebViewClearJoin::Create(request.kinds, done, user_data);
+  join->Unsupported(LAUFEY_WEBVIEW_CLEAR_HISTORY,
+                    "WebKit keeps visited links outside the website data "
+                    "store, with no API to clear them");
+  // WKWebView saves no passwords or form autofill: nothing to clear.
+  NSSet<NSString*>* types =
+      ClearDataTypes(join->Remaining() & ~LAUFEY_WEBVIEW_CLEAR_PASSWORDS);
+  if (types.count == 0) {
+    join->Seal();
+    return;
+  }
+  NSDate* since =
+      request.since_ms > 0
+          ? [NSDate dateWithTimeIntervalSince1970:static_cast<double>(
+                                                      request.since_ms) /
+                                                  1000.0]
+          : [NSDate distantPast];
+  void (^clear)(WKWebsiteDataStore*) = ^(WKWebsiteDataStore* store) {
+    join->Begin();
+    [store removeDataOfTypes:types
+               modifiedSince:since
+           completionHandler:^{
+             join->End();
+           }];
+  };
+  std::string partition = request.partition;
+  WKWebsiteDataStore* store = Stores()[NS(partition)];
+  if (store) {
+    clear(store);
+    join->Seal();
+    return;
+  }
+  // No store made since launch: an in-memory partition holds nothing; a
+  // persistent one (macOS 14+) is opened only when it is on disk.
+  if (laufey_common::IsEphemeralPartition(partition) ||
+      !HasPersistentStores()) {
+    join->Seal();
+    return;
+  }
+  if (@available(macOS 14.0, *)) {
+    NSUUID* uuid = [[NSUUID alloc]
+        initWithUUIDString:NS(laufey_common::PartitionUuidString(partition))];
+    join->Begin();
+    [WKWebsiteDataStore
+        fetchAllDataStoreIdentifiers:^(NSArray<NSUUID*>* identifiers) {
+          void (^found)(void) = ^{
+            if (uuid && [identifiers containsObject:uuid])
+              clear(StoreFor(partition));
+            join->End();
+          };
+          if ([NSThread isMainThread])
+            found();
+          else
+            dispatch_async(dispatch_get_main_queue(), found);
+        }];
+  }
+  join->Seal();
 }
 
 uint32_t Create(uint32_t window_id, void* page_view_ptr,

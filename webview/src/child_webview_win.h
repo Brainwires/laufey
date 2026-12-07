@@ -27,6 +27,7 @@
 #include "WebView2.h"
 #include "laufey.h"
 #include "laufey_webview.h"
+#include "laufey_webview_clear.h"
 
 namespace laufey_child_webview_win {
 
@@ -99,6 +100,15 @@ int32_t DownloadControl(uint32_t id, uint32_t download_id, int32_t action,
 // webview_permission_respond for a view created with "permissions": "app"
 // (API 59): LAUFEY_WEBVIEW_OK, CLOSED or INVALID.
 int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
+
+// webview_clear_data (API 65; the caller checked the request): through the
+// profile of a live view of the partition, else (a persistent partition)
+// through a windowless controller of its own made from `env` (a window's
+// environment; null when none is ready). `done` fires exactly once, on the
+// UI thread.
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               ICoreWebView2Environment* env, laufey_webview_clear_data_fn done,
+               void* user_data);
 
 // The window resized or changed its scale: lays its views out again.
 void RelayoutForWindow(uint32_t window_id);

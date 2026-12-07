@@ -14,6 +14,7 @@
 
 #include "laufey.h"
 #include "laufey_webview.h"
+#include "laufey_webview_clear.h"
 
 // GTK's own type, declared here so this header needs no GTK include.
 typedef struct _GtkWidget GtkWidget;
@@ -51,6 +52,12 @@ bool SetForwardKeys(uint32_t id, const std::vector<std::string>& keys);
 int32_t DownloadControl(uint32_t id, uint32_t download_id, int32_t action,
                         const std::string& path);
 int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
+// API 65 (laufey.h webview_clear_data; the caller checked the request):
+// clears the partition's website data manager, opening a persistent one
+// only when its directory exists. `done` fires exactly once, on the GTK
+// thread.
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               laufey_webview_clear_data_fn done, void* user_data);
 // The window is closing: close its views (each fires CLOSED).
 void CloseAllForWindow(uint32_t window_id);
 // Whether `widget` is a child web view or inside one: its keys belong to that

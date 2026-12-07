@@ -67,6 +67,7 @@ set(LAUFEY_COMMON_SRCS
   src/platform_features.cc
   src/title_bar.cc
   src/webview.cc
+  src/webview_clear.cc
   src/overlay.cc
   src/quit_request.cc
   src/message_dialog.cc
@@ -452,6 +453,12 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_webview_test tests/webview_test.cc)
   target_link_libraries(laufey_webview_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_webview_test COMMAND laufey_webview_test)
+
+  # Clearing a partition's browsing data (API 65): the arguments, the
+  # exactly-once completion and the Chromium profile entries (no OS API).
+  add_executable(laufey_webview_clear_test tests/webview_clear_test.cc)
+  target_link_libraries(laufey_webview_clear_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_webview_clear_test COMMAND laufey_webview_clear_test)
 
   add_executable(laufey_quit_request_test tests/quit_request_test.cc)
   target_link_libraries(laufey_quit_request_test PRIVATE laufey_backend_common)

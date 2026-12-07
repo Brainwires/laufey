@@ -1563,6 +1563,26 @@ static int32_t Backend_WebViewPermissionRespond(void* data, uint32_t webview_id,
              : LAUFEY_WEBVIEW_UNSUPPORTED;
 }
 
+// webview_clear_data (API 65): the arguments are checked here; the backend
+// answers `done` exactly once.
+static int32_t Backend_WebViewClearData(void* data, const char* partition,
+                                        uint32_t kinds, int64_t since_ms,
+                                        laufey_webview_clear_data_fn done,
+                                        void* user_data) {
+  laufey_common::WebViewClearRequest request;
+  std::string error;
+  if (!done ||
+      laufey_common::ParseWebViewClearData(partition, kinds, since_ms, &request,
+                                           &error) != LAUFEY_WEBVIEW_OK)
+    return LAUFEY_WEBVIEW_INVALID;
+  LaufeyBackend* backend = static_cast<RuntimeLoader*>(data)->GetBackend();
+  if (!backend ||
+      !(backend->WebViewCapabilities() & LAUFEY_WEBVIEW_CAP_CLEAR_DATA))
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  backend->WebViewClearData(request, done, user_data);
+  return LAUFEY_WEBVIEW_OK;
+}
+
 static char* Backend_MenuSnapshot(void* data, int32_t kind, uint32_t id) {
   LaufeyBackend* backend = static_cast<RuntimeLoader*>(data)->GetBackend();
   if (!backend)
@@ -2285,6 +2305,8 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_set_forward_keys = Backend_WebViewSetForwardKeys;
   backend_api_.webview_download_control = Backend_WebViewDownloadControl;
   backend_api_.webview_permission_respond = Backend_WebViewPermissionRespond;
+  // Clearing a partition's browsing data (API 65).
+  backend_api_.webview_clear_data = Backend_WebViewClearData;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.clipboard_capabilities = Backend_ClipboardCapabilities;
   backend_api_.read_clipboard_html = Backend_ReadClipboardHtml;

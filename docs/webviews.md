@@ -622,6 +622,83 @@ capture takes what is on screen without waiting for a new frame
 `Page.captureScreenshot` to the visual viewport at the requested scale;
 WebKitGTK resamples the snapshot with cairo.
 
+## Clearing browsing data
+
+`webview_clear_data` (API >= 65, `LAUFEY_WEBVIEW_CAP_CLEAR_DATA`; Rust
+`laufey::webview_clear_data`) clears a partition's browsing data, as a browser's
+"Clear browsing data" does: the `LAUFEY_WEBVIEW_CLEAR_*` kinds (cookies, cache,
+storage, service workers, history, passwords, or `ALL`) of one partition (`NULL`
+or `""` is the default, `"webview:default"`), whether or not a view of it is
+open. `since_ms` > 0 clears only what was stored or changed from then on
+(milliseconds since the UNIX epoch); 0 clears everything.
+
+```rust
+laufey::webview_clear_data(
+  Some("github"),
+  laufey::ClearDataKinds::COOKIES | laufey::ClearDataKinds::STORAGE,
+  None, // everything, not just the last hour
+  |result| match result {
+    Ok(o) if o.unsupported.is_empty() => {} // all cleared
+    Ok(o) => eprintln!("not cleared: {:?} ({:?})", o.unsupported, o.reason),
+    Err(f) => eprintln!("{}: {}", f.code, f.message),
+  },
+);
+```
+
+The call returns `LAUFEY_WEBVIEW_OK` once the clear has started, and `done`
+fires exactly once on any thread (maybe before the call returns); `INVALID` (a
+bad partition name, no kinds or unknown bits, a negative `since_ms`) and
+`UNSUPPORTED` (no web views here) return at once and never call `done`. `done`
+answers:
+
+- `LAUFEY_WEBVIEW_OK`: every requested kind was cleared.
+- `LAUFEY_WEBVIEW_UNSUPPORTED`: the kinds in `unsupported_kinds` could not be
+  cleared here, for this partition now or for this `since_ms`, and were left as
+  they are; the other requested kinds were cleared. `reason` names each with
+  why. A kind the engine keeps but can't clear is never reported as cleared; a
+  kind the engine never stores (WebKit's passwords) has nothing to clear and
+  counts as cleared.
+- `LAUFEY_WEBVIEW_FAILED`: the engine failed (some kinds may have been cleared).
+
+The partition's open views keep their pages, their back / forward lists and what
+the page holds in memory: reload them to see the cleared state. A partition with
+no open view is cleared where its data is. An ephemeral one never opened since
+launch holds nothing; once opened, WKWebView, WebKitGTK and CEF keep its store
+until the app quits (and clear it there), while WebView2 drops an InPrivate
+profile's data with its last view. A persistent one not opened since launch is
+cleared on disk, opened only when it has data there (WebView2 opens it
+regardless).
+
+| Kind              | WKWebView (`WKWebsiteDataStore`)                                                                               | WebKitGTK (`WebKitWebsiteDataManager`)                                              | WebView2 (`ICoreWebView2Profile2::ClearBrowsingData`)                 | CEF                                                                                         |
+| ----------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `COOKIES`         | `Cookies`                                                                                                      | `COOKIES`                                                                           | `COOKIES`                                                             | open: `CefCookieManager::DeleteCookies`; unopened: `Network/Cookies`                        |
+| `CACHE`           | `DiskCache`, `MemoryCache`                                                                                     | `MEMORY_CACHE`, `DISK_CACHE`                                                        | `DISK_CACHE`                                                          | open: `CefRequestContext::ClearHttpCache`; unopened: `Cache`, `Code Cache`, `GPUCache`, ... |
+| `STORAGE`         | every other type of `allWebsiteDataTypes` (localStorage, sessionStorage, IndexedDB, Web SQL, file system, ...) | `LOCAL_STORAGE`, `SESSION_STORAGE`, `INDEXEDDB_DATABASES`, `DEVICE_ID_HASH_SALT`    | `LOCAL_STORAGE`, `INDEXED_DB`, `FILE_SYSTEMS`, `WEB_SQL`              | open: **unsupported**; unopened: `Local Storage`, `IndexedDB`, `WebStorage`, ...            |
+| `SERVICE_WORKERS` | `ServiceWorkerRegistrations`, `FetchCache` (Cache Storage)                                                     | `SERVICE_WORKER_REGISTRATIONS`, `DOM_CACHE` (WebKitGTK 2.34+, else **unsupported**) | `SERVICE_WORKERS`, `CACHE_STORAGE`                                    | open: **unsupported**; unopened: `Service Worker`                                           |
+| `HISTORY`         | **unsupported** (visited links live outside the data store)                                                    | **unsupported** (visited links live outside the data manager)                       | `BROWSING_HISTORY`, `DOWNLOAD_HISTORY`                                | open: **unsupported**; unopened: `History`, `Visited Links`, `Top Sites`, ...               |
+| `PASSWORDS`       | nothing stored                                                                                                 | nothing stored                                                                      | `PASSWORD_AUTOSAVE`, `GENERAL_AUTOFILL`                               | open: **unsupported**; unopened: `Login Data`, `Web Data`, ...                              |
+| `since_ms`        | `removeDataOfTypes:modifiedSince:`                                                                             | the span of `webkit_website_data_manager_clear`                                     | `ClearBrowsingDataInTimeRange`                                        | **unsupported**: every requested kind (CEF clears only in full)                             |
+| no open view      | the partition's store if made since launch; else a macOS 14+ persistent store only if it is on disk            | the partition's context if made since launch; else only if its directory exists     | a windowless controller (`HWND_MESSAGE`) opens the persistent profile | the profile's entries are moved out and deleted (below)                                     |
+
+- **WKWebView**: storage is every type the data store knows but the cookie,
+  cache and service worker ones, so a type a newer WebKit adds is cleared too.
+  `fetchAllDataStoreIdentifiers:` tells whether a persistent partition not
+  opened since launch is on disk.
+- **WebView2**: a runtime from before the `SERVICE_WORKERS` kind refuses it; the
+  clear is made again without it (Cache Storage is still cleared) and
+  `SERVICE_WORKERS` comes back unsupported. A persistent partition with no open
+  view is opened by a controller with no window, from any window's environment
+  (`FAILED` before a window's web view is ready); opening it creates its profile
+  folder if it had none.
+- **CEF**: a partition opened since launch (a `CefRequestContext` exists, with
+  or without views) can only have its cookies and HTTP cache cleared; CEF has no
+  API that clears a live profile's site storage, service workers, history or
+  autofill. A partition not opened since launch has no browser using its profile
+  (`<profile>/WebViews/<name>`): the entries of each kind are renamed into
+  `<profile>/WebViews/.laufey-trash-*` at once (so a view opened right after
+  starts without them) and deleted on a file thread. To clear storage on CEF,
+  clear before a view of the partition opens (for example at launch).
+
 ## Zoom, find, DevTools, context menu, print and clipboard
 
 Each is behind its `LAUFEY_WEBVIEW_CAP_*` bit; where it is not reported the call

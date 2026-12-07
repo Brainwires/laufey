@@ -468,6 +468,9 @@ class WKWebViewBackend : public LaufeyBackend {
                                  const std::string& path) override;
   int32_t WebViewPermissionRespond(uint32_t webview_id, uint32_t request_id,
                                    bool allow) override;
+  void WebViewClearData(const laufey_common::WebViewClearRequest& request,
+                        laufey_webview_clear_data_fn done,
+                        void* user_data) override;
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -2800,6 +2803,15 @@ int32_t WKWebViewBackend::WebViewPermissionRespond(uint32_t webview_id,
                                                          allow);
   });
   return status;
+}
+
+void WKWebViewBackend::WebViewClearData(
+    const laufey_common::WebViewClearRequest& request,
+    laufey_webview_clear_data_fn done, void* user_data) {
+  laufey_common::WebViewClearRequest copy = request;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    laufey_child_webview_mac::ClearData(copy, done, user_data);
+  });
 }
 
 void WKWebViewBackend::OpenExternalURL(const std::string& url) {

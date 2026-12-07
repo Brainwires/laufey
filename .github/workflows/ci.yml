@@ -276,6 +276,18 @@ jobs:
             backend-common/src/shortcuts.cc \
             -pthread -o "$RUNNER_TEMP/webview_test"
           "$RUNNER_TEMP/webview_test"
+      # Clearing a partition's browsing data (API 65): the arguments, the
+      # exactly-once completion and the Chromium profile entries CEF moves
+      # out of a partition no browser has open.
+      - name: backend-common webview_clear_test
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror \
+            -Ibackend-common/include -Icapi/include \
+            backend-common/tests/webview_clear_test.cc \
+            backend-common/src/webview_clear.cc backend-common/src/webview.cc \
+            backend-common/src/shortcuts.cc \
+            -pthread -o "$RUNNER_TEMP/webview_clear_test"
+          "$RUNNER_TEMP/webview_clear_test"
       # Page-triggered downloads: the file name the save dialog proposes, the
       # origins a window may download from, the prompt budget.
       - name: backend-common downloads_test

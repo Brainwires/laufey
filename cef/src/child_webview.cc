@@ -67,6 +67,7 @@
 #include "include/cef_find_handler.h"
 #include "include/cef_focus_handler.h"
 #include "include/cef_keyboard_handler.h"
+#include "include/cef_cookie.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_context.h"
 #include "include/views/cef_browser_view_delegate.h"
@@ -78,6 +79,7 @@
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
+#include "laufey_webview_clear.h"
 #include "runtime_loader.h"
 #if defined(_WIN32) || defined(__linux__)
 #include "views_menu.h"
@@ -201,6 +203,17 @@ std::string RootCachePath() {
   return global ? global->GetCachePath().ToString() : std::string();
 }
 
+#if defined(_WIN32)
+constexpr char kSep[] = "\\";
+#else
+constexpr char kSep[] = "/";
+#endif
+
+// <root cache path>/WebViews: the persistent partitions' profiles.
+std::string WebViewsDir(const std::string& root) {
+  return root + kSep + "WebViews";
+}
+
 CefRefPtr<CefRequestContext> ContextFor(const std::string& partition) {
   auto it = Contexts().find(partition);
   if (it != Contexts().end())
@@ -208,13 +221,8 @@ CefRefPtr<CefRequestContext> ContextFor(const std::string& partition) {
   CefRequestContextSettings settings;
   std::string root = RootCachePath();
   if (!laufey_common::IsEphemeralPartition(partition) && !root.empty()) {
-#if defined(_WIN32)
-    const char* sep = "\\";
-#else
-    const char* sep = "/";
-#endif
-    std::string path = root + sep + "WebViews" + sep +
-                       laufey_common::PartitionDirName(partition);
+    std::string path =
+        WebViewsDir(root) + kSep + laufey_common::PartitionDirName(partition);
     CefString(&settings.cache_path) = path;
     settings.persist_session_cookies = true;
   }
@@ -223,6 +231,73 @@ CefRefPtr<CefRequestContext> ContextFor(const std::string& partition) {
       CefRequestContext::CreateContext(settings, nullptr);
   Contexts()[partition] = context;
   return context;
+}
+
+// --- Clearing a partition's browsing data (API 65) ---------------------------
+
+using ClearJoin = std::shared_ptr<laufey_common::WebViewClearJoin>;
+
+// One step of a clear: ends the join's step exactly once, whichever of the
+// CEF callback or a refused call comes first.
+class ClearStep : public CefCompletionCallback,
+                  public CefDeleteCookiesCallback {
+ public:
+  explicit ClearStep(ClearJoin join) : join_(std::move(join)) {
+    join_->Begin();
+  }
+  void Finish(const std::string& error = std::string()) {
+    if (done_)
+      return;
+    done_ = true;
+    join_->End(error);
+  }
+  // CefCompletionCallback (ClearHttpCache).
+  void OnComplete() override {
+    Finish();
+  }
+  // CefDeleteCookiesCallback.
+  void OnComplete(int /*num_deleted*/) override {
+    Finish();
+  }
+
+ private:
+  ClearJoin join_;
+  bool done_ = false;  // UI thread only
+  IMPLEMENT_REFCOUNTING(ClearStep);
+};
+
+// A partition no browser has opened since launch: the entries of its
+// profile that hold the kinds are moved out (renames, at once, so a view
+// opened right after finds them gone) and deleted on a file thread.
+void ClearUnopened(const laufey_common::WebViewClearRequest& request,
+                   const ClearJoin& join) {
+  std::string root = RootCachePath();
+  // An in-memory partition (or every partition of an in-memory profile)
+  // holds nothing until it is opened.
+  if (laufey_common::IsEphemeralPartition(request.partition) || root.empty())
+    return;
+  static int counter = 0;
+  std::string dir = WebViewsDir(root);
+  std::string trash =
+      dir + kSep + ".laufey-trash-" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()) +
+      "-" + std::to_string(++counter);
+  bool moved = false;
+  std::string error;
+  bool ok = laufey_common::MoveChromiumProfileEntries(
+      dir + kSep + laufey_common::PartitionDirName(request.partition),
+      request.kinds, trash, &moved, &error);
+  if (moved) {
+    CefPostTask(
+        TID_FILE_BACKGROUND,
+        base::BindOnce(
+            [](std::string path) { laufey_common::RemoveTrash(path); }, trash));
+  }
+  if (!ok) {
+    join->Begin();
+    join->End(error);
+  }
 }
 
 void Emit(uint32_t id, int32_t kind, const std::string& detail) {
@@ -1674,6 +1749,9 @@ uint32_t Capabilities() {
          LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS |
          LAUFEY_WEBVIEW_CAP_DOWNLOAD_PAUSE |
          LAUFEY_WEBVIEW_CAP_PERMISSION_REQUESTS |
+         // Cookies and the HTTP cache of an open partition, the profile's
+         // entries of an unopened one (API 65).
+         LAUFEY_WEBVIEW_CAP_CLEAR_DATA |
          // "clipboardRead" is applied; "clipboardWrite": false is not (no
          // CEF switch: writes on a user gesture stay allowed).
          LAUFEY_WEBVIEW_CAP_CLIPBOARD |
@@ -1690,6 +1768,51 @@ uint32_t Capabilities() {
          // path needs the same web-browser entitlement; unverified on a
          // device, so not claimed (docs/webviews.md).
          (LAUFEY_WEBVIEW_ENGINE_CEF << LAUFEY_WEBVIEW_ENGINE_SHIFT);
+}
+
+void ClearData(const laufey_common::WebViewClearRequest& request,
+               laufey_webview_clear_data_fn done, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  ClearJoin join =
+      laufey_common::WebViewClearJoin::Create(request.kinds, done, user_data);
+  if (request.since_ms > 0) {
+    join->Unsupported(request.kinds,
+                      "CEF clears a partition's data only in full, with no "
+                      "time range");
+    join->Seal();
+    return;
+  }
+  auto it = Contexts().find(request.partition);
+  if (it == Contexts().end()) {
+    ClearUnopened(request, join);
+    join->Seal();
+    return;
+  }
+  // Opened since launch: CEF clears its cookies and HTTP cache; nothing in
+  // CEF's API clears the rest of a live profile.
+  CefRefPtr<CefRequestContext> context = it->second;
+  join->Unsupported(
+      LAUFEY_WEBVIEW_CLEAR_STORAGE | LAUFEY_WEBVIEW_CLEAR_SERVICE_WORKERS |
+          LAUFEY_WEBVIEW_CLEAR_HISTORY | LAUFEY_WEBVIEW_CLEAR_PASSWORDS,
+      "CEF has no API to clear them from a partition opened "
+      "since launch (clear them before a view of the partition "
+      "opens)");
+  if (request.kinds & LAUFEY_WEBVIEW_CLEAR_COOKIES) {
+    CefRefPtr<ClearStep> step = new ClearStep(join);
+    CefRefPtr<CefCookieManager> cookies = context->GetCookieManager(nullptr);
+    // An empty URL and name: every cookie of the partition.
+    if (!cookies || !cookies->DeleteCookies(CefString(), CefString(), step))
+      step->Finish("CEF could not reach the partition's cookies");
+  }
+  if (request.kinds & LAUFEY_WEBVIEW_CLEAR_CACHE) {
+#if CEF_API_ADDED(14400)
+    context->ClearHttpCache(new ClearStep(join));
+#else
+    join->Unsupported(LAUFEY_WEBVIEW_CLEAR_CACHE,
+                      "this CEF has no CefRequestContext::ClearHttpCache");
+#endif
+  }
+  join->Seal();
 }
 
 bool Restack(uint32_t window_id, const std::vector<uint32_t>& bottom_to_top) {
