@@ -569,9 +569,23 @@ std::string WebViewFocusJson(bool focused, const char* reason) {
   return out + "}";
 }
 
+const char* WebViewLinkClickDisposition(bool primary_modifier, bool shift,
+                                        bool middle_button) {
+  if (!primary_modifier && !middle_button)
+    return nullptr;
+  return shift ? kWebViewNewWindowForegroundTab
+               : kWebViewNewWindowBackgroundTab;
+}
+
+std::string WebViewNewWindowJson(const std::string& url,
+                                 const char* disposition) {
+  return "{\"url\":" + JsonQuote(url) + ",\"disposition\":" +
+         JsonQuote(disposition ? disposition : kWebViewNewWindowTab) + "}";
+}
+
 std::string WebViewNewWindowJson(const std::string& url, bool popup) {
-  return "{\"url\":" + JsonQuote(url) +
-         ",\"disposition\":" + (popup ? "\"popup\"" : "\"tab\"") + "}";
+  return WebViewNewWindowJson(
+      url, popup ? kWebViewNewWindowPopup : kWebViewNewWindowTab);
 }
 
 std::string WebViewFindResultJson(int matches, int active_match) {

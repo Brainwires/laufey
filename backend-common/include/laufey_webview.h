@@ -170,6 +170,25 @@ std::string WebViewConsoleJson(const char* level, const std::string& message,
 std::string WebViewFocusJson(bool focused, const char* reason = nullptr);
 constexpr const char* kWebViewFocusHidden = "hidden";
 constexpr const char* kWebViewFocusBlur = "blur";
+// NEW_WINDOW's disposition: kWebViewNewWindowPopup / kWebViewNewWindowTab
+// for a refused popup (only under allowPopups "deny"), or what
+// WebViewLinkClickDisposition gives for a link the user asked to open
+// elsewhere (whatever allowPopups says).
+constexpr const char* kWebViewNewWindowPopup = "popup";
+constexpr const char* kWebViewNewWindowTab = "tab";
+constexpr const char* kWebViewNewWindowBackgroundTab = "background-tab";
+constexpr const char* kWebViewNewWindowForegroundTab = "foreground-tab";
+// A link activation's disposition, browser style: with the platform's
+// primary modifier (`primary_modifier`: Cmd on macOS, Ctrl elsewhere) held
+// or by the middle button, kWebViewNewWindowBackgroundTab, or
+// kWebViewNewWindowForegroundTab with Shift also held. nullptr: an ordinary
+// activation, which navigates as usual.
+const char* WebViewLinkClickDisposition(bool primary_modifier, bool shift,
+                                        bool middle_button);
+std::string WebViewNewWindowJson(const std::string& url,
+                                 const char* disposition);
+// A refused popup: "popup" when the page asked for window features, "tab"
+// otherwise.
 std::string WebViewNewWindowJson(const std::string& url, bool popup);
 std::string WebViewFindResultJson(int matches, int active_match);
 

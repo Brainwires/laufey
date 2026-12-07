@@ -1002,6 +1002,17 @@ context:eventNumber:clickCount:pressure:"
   /// the page never sees it. None when another app's window is in front.
   /// Main thread.
   pub fn click_at_screen(x: f64, y: f64) -> Option<ScreenClick> {
+    click_at_screen_with(x, y, 0)
+  }
+
+  /// click_at_screen with the NSEventModifierFlags `modifier_flags` held
+  /// (NSEventModifierFlagCommand 1 << 20, NSEventModifierFlagShift 1 << 17).
+  /// Main thread.
+  pub fn click_at_screen_with(
+    x: f64,
+    y: f64,
+    modifier_flags: usize,
+  ) -> Option<ScreenClick> {
     let (window, local) = window_at_screen(x, y)?;
     unsafe {
       let app = send0(
@@ -1044,7 +1055,7 @@ context:eventNumber:clickCount:pressure:"
           sel,
           kind,
           local,
-          0,
+          modifier_flags,
           uptime + i as f64 * 0.05,
           number,
           std::ptr::null_mut(),

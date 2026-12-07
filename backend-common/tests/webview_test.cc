@@ -238,6 +238,25 @@ static void TestEventJson() {
          R"({"url":"https://a/","disposition":"popup"})");
   EXPECT(WebViewNewWindowJson("https://a/", false) ==
          R"({"url":"https://a/","disposition":"tab"})");
+  EXPECT(WebViewNewWindowJson("https://a/", kWebViewNewWindowBackgroundTab) ==
+         R"({"url":"https://a/","disposition":"background-tab"})");
+  EXPECT(
+      WebViewNewWindowJson("https://a/\"x", kWebViewNewWindowForegroundTab) ==
+      R"({"url":"https://a/\"x","disposition":"foreground-tab"})");
+  // A link activation: Cmd / Ctrl or the middle button asks for a tab,
+  // Shift brings it to the front; anything else navigates in place.
+  EXPECT(WebViewLinkClickDisposition(false, false, false) == nullptr);
+  EXPECT(WebViewLinkClickDisposition(false, true, false) == nullptr);
+  EXPECT(std::string(WebViewLinkClickDisposition(true, false, false)) ==
+         "background-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(true, true, false)) ==
+         "foreground-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(false, false, true)) ==
+         "background-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(false, true, true)) ==
+         "foreground-tab");
+  EXPECT(std::string(WebViewLinkClickDisposition(true, true, true)) ==
+         "foreground-tab");
   WebViewStateFields s;
   s.url = "https://a/";
   s.title = "T";

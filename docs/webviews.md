@@ -101,6 +101,25 @@ A web view is a browsing context of its own:
 No second view is ever created for a popup: the page's `window.open()` returns
 `null`.
 
+A link the user opens elsewhere is never a popup: activating a link with Cmd
+(macOS) or Ctrl (Windows, Linux) held, or with the middle button, loads nothing
+in the view, whatever `allowPopups` says, and a `NEW_WINDOW` event carries the
+URL with the disposition `"background-tab"`, or `"foreground-tab"` when Shift is
+held too, as a browser would open it. The app decides where it goes. A URL the
+view could not load (`javascript:`, `mailto:`, ...) raises no event. WKWebView
+and WebKitGTK report the click's own modifiers and button; WebView2 does not, so
+laufey takes the keys held at the view's last mouse press (2 seconds at most
+before the request) and that press's button, or the keys held at the request for
+a keyboard activation (Ctrl+Enter). CEF reports such a click as a popup
+(`"tab"`) for now.
+
+| `disposition`      | When                                                                   |
+| ------------------ | ---------------------------------------------------------------------- |
+| `"popup"`          | A refused popup (`allowPopups: "deny"`) that asked for window features |
+| `"tab"`            | Any other refused popup                                                |
+| `"background-tab"` | A link opened with Cmd / Ctrl or the middle button                     |
+| `"foreground-tab"` | The same with Shift held too                                           |
+
 ## Downloads the app decides (API 59)
 
 With `"downloads": "app"` (`LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS`) the view shows

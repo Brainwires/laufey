@@ -472,10 +472,34 @@ void ReturnFocusToPage(ChildView* v, const char* reason) {
 // --- Popups
 // -----------------------------------------------------------------------
 
+// A link the user asked to open elsewhere (Ctrl held, or the middle
+// button): reported as NEW_WINDOW with its tab disposition, whatever
+// allowPopups says; true when it was one (nothing loads then). WebKitGTK
+// asks about such a click as a NAVIGATION_ACTION for an ordinary link and
+// as a NEW_WINDOW_ACTION for a target=_blank one; both come here.
+bool EmitLinkClick(ChildView* v, WebKitNavigationAction* action,
+                   const std::string& url) {
+  if (!action || webkit_navigation_action_get_navigation_type(action) !=
+                     WEBKIT_NAVIGATION_TYPE_LINK_CLICKED)
+    return false;
+  guint modifiers = webkit_navigation_action_get_modifiers(action);
+  const char* disposition = laufey_common::WebViewLinkClickDisposition(
+      (modifiers & GDK_CONTROL_MASK) != 0, (modifiers & GDK_SHIFT_MASK) != 0,
+      webkit_navigation_action_get_mouse_button(action) == 2);
+  if (!disposition)
+    return false;
+  // A URL the view would not load (javascript:, mailto:, ...) opens nowhere.
+  if (laufey_common::IsAllowedWebViewNavigation(url))
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+         laufey_common::WebViewNewWindowJson(url, disposition));
+  return true;
+}
+
 // A popup the page asked for (window.open, a target=_blank link, the
 // context menu's "open in new window"): nothing new is created; the URL
 // loads here, opens in the browser, or is reported, as the view's
-// allowPopups says.
+// allowPopups says. A link opened with Ctrl / the middle button is
+// EmitLinkClick's.
 void HandlePopup(ChildView* v, WebKitNavigationAction* action) {
   WebKitURIRequest* request =
       action ? webkit_navigation_action_get_request(action) : nullptr;
@@ -483,6 +507,11 @@ void HandlePopup(ChildView* v, WebKitNavigationAction* action) {
       Str(request ? webkit_uri_request_get_uri(request) : nullptr);
   if (url.empty())
     url = "about:blank";
+  if (EmitLinkClick(v, action, url)) {
+    v->open_url.clear();
+    v->open_popup = false;
+    return;
+  }
   bool popup = !v->open_url.empty() && v->open_url == url && v->open_popup;
   v->open_url.clear();
   v->open_popup = false;
@@ -1170,7 +1199,8 @@ gboolean OnDecidePolicy(WebKitWebView* web_view, WebKitPolicyDecision* decision,
           action ? webkit_navigation_action_get_request(action) : nullptr;
       std::string url =
           Str(request ? webkit_uri_request_get_uri(request) : nullptr);
-      if (!v || !laufey_common::IsAllowedWebViewNavigation(url))
+      if (!v || !laufey_common::IsAllowedWebViewNavigation(url) ||
+          EmitLinkClick(v, action, url))
         webkit_policy_decision_ignore(decision);
       else
         webkit_policy_decision_use(decision);

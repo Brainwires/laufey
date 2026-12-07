@@ -1493,9 +1493,22 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 //               (webview_set_visible false) gives the focus back to the
 //               window's page, reported with "reason": "hidden"; BLUR with
 //               "reason": "blur". Any other change has no "reason".
-//   NEW_WINDOW  {"url": string, "disposition": "popup" | "tab"}: a popup was
-//               refused (only under "allowPopups": "deny"); "popup" when the
-//               page asked for window features
+//   NEW_WINDOW  {"url": string, "disposition": "popup" | "tab" |
+//                "background-tab" | "foreground-tab"}:
+//               - "popup" / "tab": a popup was refused (only under
+//                 "allowPopups": "deny"); "popup" when the page asked for
+//                 window features
+//               - "background-tab" / "foreground-tab": the user activated a
+//                 link with Cmd (macOS) / Ctrl (Windows, Linux) held or with
+//                 the middle button; "foreground-tab" when Shift was held
+//                 too. Nothing loads in the view, whatever "allowPopups"
+//                 says; the app opens the URL where it likes. Only for a URL
+//                 the view could load (http(s), about:blank). WebKit
+//                 (WKWebView, WebKitGTK) reports the click's modifiers and
+//                 button; on WebView2 they are the keys held at the
+//                 view's last mouse press (or at the request, for a keyboard
+//                 activation) and that press's button. Not on CEF yet: there
+//                 such a click is a popup ("tab") as before
 //   CLOSED      {}: the last event of the id
 #define LAUFEY_WEBVIEW_EVENT_TITLE 1
 #define LAUFEY_WEBVIEW_EVENT_URL 2
@@ -3414,7 +3427,9 @@ struct laufey_backend_api {
   //   "visible"      bool (default true)
   //   "allowPopups"  "same-view" (default: the popup's URL loads in this
   //                  view), "browser" (it opens in the OS browser), "deny"
-  //                  (nothing opens; a NEW_WINDOW event fires)
+  //                  (nothing opens; a NEW_WINDOW event fires). A link
+  //                  opened with Cmd / Ctrl / the middle button is never a
+  //                  popup: NEW_WINDOW "background-tab" / "foreground-tab"
   //   "downloads"    "deny" (default), "ask" (a save panel), "browser" (the
   //                  URL opens in the OS browser), "app" (API >= 59,
   //                  LAUFEY_WEBVIEW_CAP_DOWNLOAD_EVENTS: DOWNLOAD events, and

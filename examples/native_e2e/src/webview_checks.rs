@@ -13,7 +13,9 @@
 //! focused view hand the focus back with their FOCUS "reason"; "forwardKeys"
 //! entries marked '!' are accepted where reported. On macOS CEF a click
 //! into a view reaches its page and leaves the view's overlay window key,
-//! and a key typed then reaches the view's page (input_reaches_view).
+//! and a key typed then reaches the view's page (input_reaches_view). On
+//! macOS WKWebView a Cmd-click on a link raises NEW_WINDOW with a tab
+//! disposition and loads nothing (modifier_click_new_window).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -41,6 +43,10 @@ const g={mousedown:0,mouseup:0};\
 const put=()=>document.documentElement.dataset.got=JSON.stringify(g);\
 addEventListener('mousedown',()=>{g.mousedown++;put()},true);\
 addEventListener('mouseup',()=>{g.mouseup++;put()},true);put();</script>";
+// A link to /b filling the view (modifier_click_new_window).
+const PAGE_LINK: &str = "<!doctype html><title>webview-link</title>\
+<body style=\"margin:0\"><a id=l href=\"/b\" style=\"display:block;\
+width:100%;height:100vh\">b</a>";
 // Served with a CSP that refuses eval (and every script).
 const PAGE_CSP: &str = "<!doctype html><title>webview-csp</title><p>csp</p>";
 const CSP_HEADER: &str =
@@ -73,6 +79,8 @@ fn serve() -> Option<String> {
           (PAGE_B, "")
         } else if path.starts_with("/input") {
           (PAGE_INPUT, "")
+        } else if path.starts_with("/link") {
+          (PAGE_LINK, "")
         } else if path.starts_with("/csp") {
           (PAGE_CSP, CSP_HEADER)
         } else {
@@ -368,6 +376,7 @@ pub async fn run(w: &Window) {
   focus_reasons(view, &events, caps).await;
 
   input_reaches_view(w, &base, caps).await;
+  modifier_click_new_window(w, &base, caps).await;
 
   if caps.capture() {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -912,6 +921,104 @@ async fn input_reaches_view(
   _caps: laufey::WebViewCapabilities,
 ) {
   na("input into a web view (a macOS CEF check)");
+}
+
+/// macOS WKWebView: a link clicked with Cmd held loads nothing in the view
+/// and raises NEW_WINDOW "background-tab" ("foreground-tab" with Shift too),
+/// under the default "allowPopups" ("same-view"). The click goes through
+/// -[NSApplication sendEvent:] with the modifier flags set, as in
+/// input_reaches_view.
+#[cfg(target_os = "macos")]
+async fn modifier_click_new_window(
+  w: &Window,
+  base: &str,
+  caps: laufey::WebViewCapabilities,
+) {
+  use crate::overlay_checks::mac;
+  const COMMAND: usize = 1 << 20;
+  const SHIFT: usize = 1 << 17;
+  if caps.engine() != Some(laufey::WebViewEngine::WkWebView) {
+    na("a modifier click on a link in a web view (macOS WKWebView only)");
+    return;
+  }
+  let (events, sink) = recorder();
+  let (bx, by, bw, bh) = (40.0, 50.0, 320.0, 120.0);
+  let Ok(view) = laufey::create_webview(
+    w.id(),
+    &WebViewOptions {
+      url: format!("{base}/link"),
+      bounds: bounds(bx, by, bw, bh),
+      partition: Some("ephemeral:e2e-link".into()),
+      ..Default::default()
+    },
+    sink,
+  ) else {
+    check("a modifier click on a link: create_webview", false);
+    return;
+  };
+  if !saw(&events, WebViewEventKind::Load, "\"complete\"", 20).await {
+    check("a modifier click on a link: its page loads", false);
+    view.close();
+    return;
+  }
+  w.focus();
+  for _ in 0..40 {
+    if mac::app_active() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  if !mac::app_active() {
+    na("a modifier click on a link (the app never became active here)");
+    view.close();
+    return;
+  }
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let (ix, iy) = w.get_inner_position();
+  let (sx, sy) = (ix as f64 + bx + bw / 2.0, iy as f64 + by + bh / 2.0);
+  for (flags, keys, disposition) in [
+    (COMMAND, "Cmd", "background-tab"),
+    (COMMAND | SHIFT, "Cmd+Shift", "foreground-tab"),
+  ] {
+    let clicked = laufey::spawn_on_ui_thread(move || {
+      mac::click_at_screen_with(sx, sy, flags)
+    })
+    .await
+    .ok()
+    .flatten();
+    if clicked.is_none() {
+      na("a modifier click on a link (another app's window covers it)");
+      view.close();
+      return;
+    }
+    let needle = format!("\"disposition\":\"{disposition}\"");
+    check(
+      &format!("a {keys}-click on a link raises NEW_WINDOW \"{disposition}\""),
+      saw(&events, WebViewEventKind::NewWindow, &needle, 5).await,
+    );
+  }
+  tokio::time::sleep(Duration::from_millis(500)).await;
+  let loaded_b = events.lock().unwrap().iter().any(|e| {
+    e.kind == WebViewEventKind::Load && e.detail_json.contains("/b\"")
+  });
+  check(
+    "a link clicked with Cmd held loads nothing in the view",
+    !loaded_b,
+  );
+  check(
+    "a modifier click's NEW_WINDOW carries the link's URL",
+    saw(&events, WebViewEventKind::NewWindow, "/b\"", 1).await,
+  );
+  view.close();
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn modifier_click_new_window(
+  _w: &Window,
+  _base: &str,
+  _caps: laufey::WebViewCapabilities,
+) {
+  na("a modifier click on a link in a web view (a macOS WKWebView check)");
 }
 
 /// LAUFEY_E2E_ONLY=devtools-off: with the app's DevTools off a web view's

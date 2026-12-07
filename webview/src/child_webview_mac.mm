@@ -269,6 +269,11 @@ id InspectorOf(WKWebView* webview) {
   }
 }
 
+// WKNavigationAction.buttonNumber is a button mask on macOS (WebKit's
+// WebEventFactory::toNSButtonNumber: left 1, right 2, middle 4), not
+// NSEvent.buttonNumber's index.
+constexpr NSInteger kMiddleButtonMask = 1 << 2;
+
 void Emit(uint32_t id, int32_t kind, const std::string& detail) {
   WebViewSinks::Instance().Emit(id, kind, detail);
 }
@@ -1177,6 +1182,24 @@ API_AVAILABLE(macos(11.3))
   if (!laufey_common::IsAllowedWebViewNavigation(url)) {
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
+  }
+  // A link the user asked to open elsewhere (Cmd held, or the middle
+  // button): nothing loads here, whatever allowPopups says; NEW_WINDOW says
+  // where it should go. This comes before createWebView (a target=_blank
+  // link asks this first), so such a click never reaches the popup policy.
+  if (action.navigationType == WKNavigationTypeLinkActivated) {
+    NSEventModifierFlags flags = action.modifierFlags;
+    const char* disposition = laufey_common::WebViewLinkClickDisposition(
+        (flags & NSEventModifierFlagCommand) != 0,
+        (flags & NSEventModifierFlagShift) != 0,
+        action.buttonNumber == kMiddleButtonMask);
+    if (disposition) {
+      if (ChildView* v = Find(self.viewId))
+        Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+             laufey_common::WebViewNewWindowJson(url, disposition));
+      decisionHandler(WKNavigationActionPolicyCancel);
+      return;
+    }
   }
   if (@available(macOS 11.3, *)) {
     if (action.shouldPerformDownload) {

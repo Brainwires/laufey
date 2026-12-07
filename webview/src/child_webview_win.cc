@@ -202,6 +202,13 @@ struct ChildView {
   // Every subframe so far took the frame-level PermissionRequested handler,
   // so a request reaching the CoreWebView2 is the main frame's.
   bool frames_attributed = false;
+  // The last mouse press in the view's windows (WM_PARENTNOTIFY) and the
+  // modifiers held then: NewWindowRequested tells neither the button nor the
+  // modifiers of the click that asked. press_tick 0: none, or used.
+  ULONGLONG press_tick = 0;
+  bool press_middle = false;
+  bool press_ctrl = false;
+  bool press_shift = false;
 };
 
 // UI thread only.
@@ -374,6 +381,29 @@ void HandlePopup(ChildView* v, const std::string& url, bool popup) {
                url.empty() ? "about:blank" : url, popup));
       break;
   }
+}
+
+// How long after its press a click's NewWindowRequested may come and still
+// be the press's.
+constexpr ULONGLONG kLinkClickMs = 2000;
+
+// A user-initiated new-window request with no window features (a link's)
+// asked to open elsewhere: Ctrl held (at the press or now, for a keyboard
+// activation) or the middle button pressed just before. Chromium raises
+// NewWindowRequested for such a link whatever its target; nullptr: not one.
+// The last press is used up.
+const char* LinkClickDisposition(ChildView* v) {
+  ULONGLONG now = GetTickCount64();
+  bool recent = v->press_tick != 0 && now - v->press_tick <= kLinkClickMs;
+  v->press_tick = 0;
+  bool ctrl =
+      (recent && v->press_ctrl) ||
+      ((GetKeyState(VK_CONTROL) | GetAsyncKeyState(VK_CONTROL)) & 0x8000) != 0;
+  bool shift =
+      (recent && v->press_shift) ||
+      ((GetKeyState(VK_SHIFT) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
+  return laufey_common::WebViewLinkClickDisposition(ctrl, shift,
+                                                    recent && v->press_middle);
 }
 
 // COREWEBVIEW2_WEB_ERROR_STATUS to the engine-neutral codes; nullptr: not a
@@ -715,6 +745,14 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT msg, WPARAM wParam,
         event == WM_RBUTTONDOWN || event == WM_XBUTTONDOWN) {
       for (auto& kv : Views()) {
         if (kv.second->host == hwnd) {
+          // The keys held as the button goes down (the press is being
+          // dispatched in WebView2's process, so the async state is the
+          // click's), for a NewWindowRequested it may cause.
+          ChildView* v = kv.second.get();
+          v->press_tick = GetTickCount64();
+          v->press_middle = event == WM_MBUTTONDOWN;
+          v->press_ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+          v->press_shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
           NoteFocus(kv.first, true);
           break;
         }
@@ -1778,6 +1816,19 @@ void Configure(ChildView* view) {
               features->get_HasPosition(&has_position);
               features->get_HasSize(&has_size);
               popup = has_position || has_size;
+            }
+            // A link opened with Ctrl / the middle button: NEW_WINDOW with
+            // its tab disposition, whatever allowPopups says.
+            BOOL user = FALSE;
+            args->get_IsUserInitiated(&user);
+            const char* disposition =
+                user && !popup ? LinkClickDisposition(v) : nullptr;
+            v->press_tick = 0;
+            if (disposition) {
+              if (laufey_common::IsAllowedWebViewNavigation(url))
+                Emit(v->id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
+                     laufey_common::WebViewNewWindowJson(url, disposition));
+              return S_OK;
             }
             HandlePopup(v, url, popup);
             return S_OK;
