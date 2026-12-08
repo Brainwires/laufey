@@ -1891,38 +1891,67 @@ ChildViewDelegate::GetDelegateForPopupBrowserView(CefRefPtr<CefBrowserView>,
   return this;
 }
 
+// A popup view that can't be laid over its window (the window closed in
+// the meantime, or the overlay was refused): closed once CEF has finished
+// creating its browser (OnAfterCreated has run), never from inside the
+// creation itself.
+void ClosePopupLater(uint32_t id) {
+  CefPostTask(
+      TID_UI,
+      base::BindOnce(
+          [](uint32_t popup) { laufey_cef_child_webview::Close(popup); }, id));
+}
+
 bool ChildViewDelegate::OnPopupBrowserViewCreated(
     CefRefPtr<CefBrowserView>, CefRefPtr<CefBrowserView> popup_browser_view,
     bool is_devtools) {
   if (is_devtools || !popup_browser_view)
     return false;  // DevTools: CEF's own window
+  // CEF calls this before the popup's OnAfterCreated
+  // (AlloyBrowserHostImpl::CreateInternal: PopupBrowserCreated, then
+  // OnAfterCreated), so the record's `browser` is not set yet: the popup is
+  // found by the client OnBeforePopup gave it (PreparePopupWindow), which
+  // its browser already carries.
   CefRefPtr<CefBrowser> browser = popup_browser_view->GetBrowser();
+  CefRefPtr<CefClient> client =
+      browser ? browser->GetHost()->GetClient() : nullptr;
   ChildView* v = nullptr;
   for (const auto& kv : Views()) {
     ChildView* c = kv.second.get();
-    if (c->opener_id == id_ && c->browser && browser &&
-        c->browser->IsSame(browser)) {
+    if (c->opener_id == id_ && client && c->client &&
+        c->client.get() == client.get()) {
       v = c;
       break;
     }
   }
-  if (!v || v->closing || !v->popup_window || v->popup_window->IsClosed()) {
-    // Not ours (or closed since): never a window of CEF's.
-    if (browser)
-      browser->GetHost()->CloseBrowser(true);
-    return true;
+  // Not ours (its OnAfterCreated finds no record and closes it), or not
+  // hostable any more: CEF's own window holds it for the moment (false), as
+  // nothing may close the browser before its OnAfterCreated.
+  if (!v)
+    return false;
+  if (v->closing || !v->popup_window || v->popup_window->IsClosed()) {
+    ClosePopupLater(v->id);
+    return false;
+  }
+  CefRefPtr<CefOverlayController> overlay = v->popup_window->AddOverlayView(
+      popup_browser_view, CEF_DOCKING_MODE_CUSTOM, true);
+  if (!overlay) {
+    ClosePopupLater(v->id);  // its CLOSED, and its window
+    return false;
   }
   v->view = popup_browser_view;
-  v->overlay = v->popup_window->AddOverlayView(popup_browser_view,
-                                               CEF_DOCKING_MODE_CUSTOM, true);
-  if (!v->overlay) {
-    v->view = nullptr;
-    laufey_cef_child_webview::Close(v->id);  // its CLOSED, and its window
-    return true;
-  }
+  v->overlay = overlay;
   v->overlay->SetBounds(OverlayRect(v));
   v->overlay->SetVisible(true);
   popup_browser_view->RequestFocus();
+  // The window may not have laid its page out yet: placed again once it
+  // has (OnLayoutChanged / OnWindowBoundsChanged do too).
+  CefPostTask(TID_UI,
+              base::BindOnce(
+                  [](uint32_t window_id) {
+                    laufey_cef_child_webview::RelayoutForWindow(window_id);
+                  },
+                  v->window_id));
   return true;
 }
 
