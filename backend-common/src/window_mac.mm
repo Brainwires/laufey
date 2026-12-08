@@ -369,8 +369,19 @@ void ApplyTrafficLights(NSWindow* w, int x, int y) {
   }
   CGFloat window_height = NSHeight(w.frame);
   CGFloat button_height = NSHeight(close.frame);
-  // AppKit's spacing between the buttons' left edges, kept.
-  CGFloat space = NSMinX(buttons[1].frame) - NSMinX(close.frame);
+  // AppKit's spacing between the buttons' left edges, kept: taken from the
+  // layout recorded before the first override, never from the buttons now
+  // (a re-apply during AppKit's layout pass can find close moved and the
+  // others not yet, and would read a wrong gap).
+  CGFloat space;
+  {
+    std::lock_guard<std::mutex> lock(g_watch_mutex);
+    Watch& watch = g_watches[(__bridge void*)w];
+    space =
+        watch.traffic_default_origins[1].x - watch.traffic_default_origins[0].x;
+  }
+  if (space <= 0)
+    space = NSMinX(buttons[1].frame) - NSMinX(close.frame);
   g_placing_traffic_lights = true;
   NSRect frame = container.frame;
   frame.size.height = y + button_height + y;

@@ -76,6 +76,14 @@ static void ExpectPlaced(NSWindow* window, int x, int y, CGFloat spacing) {
   NSRect close = InWindow(window, NSWindowCloseButton);
   NSRect mini = InWindow(window, NSWindowMiniaturizeButton);
   NSRect zoom = InWindow(window, NSWindowZoomButton);
+  if (!Near(NSMinX(mini), x + spacing) ||
+      !Near(NSMinX(zoom), x + 2 * spacing)) {
+    std::fprintf(stderr,
+                 "buttons at x %.1f / %.1f / %.1f, wanted %d / %.1f / %.1f "
+                 "(spacing %.1f)\n",
+                 NSMinX(close), NSMinX(mini), NSMinX(zoom), x, x + spacing,
+                 x + 2 * spacing, spacing);
+  }
   if (!Near(NSMinX(close), x) || !Near(NSMaxY(close), top)) {
     std::fprintf(stderr,
                  "close button at (%.1f, %.1f) from the top-left, "

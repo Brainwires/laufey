@@ -205,7 +205,10 @@ void SetDefaultBrowserPlatform(Done done) {
                        Finish(*shared, nil);
                        return;
                      }
-                     [ws setDefaultApplicationAtURL:bundle_url
+                     // The shared workspace again (a singleton): capturing
+                     // `ws` here would hold it from its own handler.
+                     [[NSWorkspace sharedWorkspace]
+                         setDefaultApplicationAtURL:bundle_url
                                toOpenURLsWithScheme:@"https"
                                   completionHandler:^(NSError* error2) {
                                     Finish(*shared, error2);
