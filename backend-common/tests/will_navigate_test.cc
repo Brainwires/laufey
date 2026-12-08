@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,7 +70,13 @@ int main() {
 
   auto& r = WillNavigateRequests::Instance();
   std::vector<uint32_t> replies;
-  auto record = [&replies](uint32_t d) { replies.push_back(d); };
+  // The timer thread answers too: every access to `replies` that can race it
+  // holds this lock.
+  std::mutex replies_mutex;
+  auto record = [&replies, &replies_mutex](uint32_t d) {
+    std::lock_guard<std::mutex> lock(replies_mutex);
+    replies.push_back(d);
+  };
   const auto never = std::chrono::milliseconds(0);
 
   // No handler: nothing is reported, the reply never runs.
@@ -122,13 +129,25 @@ int main() {
   EXPECT(replies.size() == 1 && replies[0] == LAUFEY_NAVIGATION_DEFAULT);
   EXPECT(!r.Answer(slow, LAUFEY_NAVIGATION_ALLOW) && replies.size() == 1);
 
-  // The timer thread expires a short deadline by itself.
-  replies.clear();
+  // The timer thread expires a short deadline by itself. It drops the request
+  // and then replies (outside its lock), so wait for the reply itself, not
+  // only for the pending count to reach zero.
+  {
+    std::lock_guard<std::mutex> lock(replies_mutex);
+    replies.clear();
+  }
   r.Ask(6, "https://a/timer", "", 0, record, std::chrono::milliseconds(20));
-  for (int i = 0; i < 200 && r.PendingCount() > 0; ++i)
+  auto replied = [&] {
+    std::lock_guard<std::mutex> lock(replies_mutex);
+    return !replies.empty();
+  };
+  for (int i = 0; i < 200 && !replied(); ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT(r.PendingCount() == 0);
-  EXPECT(replies.size() == 1 && replies[0] == LAUFEY_NAVIGATION_DEFAULT);
+  {
+    std::lock_guard<std::mutex> lock(replies_mutex);
+    EXPECT(replies.size() == 1 && replies[0] == LAUFEY_NAVIGATION_DEFAULT);
+  }
 
   // Clearing the handler releases what waits to the guard.
   replies.clear();
