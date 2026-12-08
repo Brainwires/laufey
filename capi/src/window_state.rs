@@ -920,8 +920,15 @@ impl Window {
     set_toolbar_style_with(api(), self.id(), style)
   }
 
-  /// Move the macOS traffic lights to `(x, y)` from the window's top-left
-  /// (`None` puts them back). Returns `false` where unsupported.
+  /// Move the macOS traffic lights so the close button's top-left sits at
+  /// `(x, y)` points from the window's top-left corner (y measured down from
+  /// the frame's top edge; the title bar area becomes `y + button height +
+  /// y` tall, so `y = 12` centres the 14 pt buttons on a 38 pt top bar).
+  /// Applies while the content extends under the title bar
+  /// ([`TitlebarStyle::Hidden`] / [`TitlebarStyle::HiddenInset`]); a normal
+  /// title bar keeps the system layout until it is hidden, and fullscreen
+  /// keeps the system's. `None` puts them back. Returns `false` where
+  /// unsupported.
   pub fn set_traffic_light_position(
     &self,
     position: Option<(i32, i32)>,

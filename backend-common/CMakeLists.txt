@@ -1099,6 +1099,18 @@ if(LAUFEY_BUILD_TESTS)
     add_test(NAME laufey_hidden_window_mac_test
              COMMAND laufey_hidden_window_mac_test)
 
+    # The custom traffic-light position: the close button's top-left at
+    # (x, y) from the window's top-left under a hidden title bar, kept
+    # through resizes, title changes and AppKit's layout passes; reset and a
+    # normal title bar keep AppKit's layout.
+    add_executable(laufey_traffic_lights_mac_test
+                   tests/traffic_lights_mac_test.mm)
+    target_link_libraries(laufey_traffic_lights_mac_test PRIVATE
+      laufey_backend_common "-framework Cocoa")
+    target_compile_options(laufey_traffic_lights_mac_test PRIVATE -fobjc-arc)
+    add_test(NAME laufey_traffic_lights_mac_test
+             COMMAND laufey_traffic_lights_mac_test)
+
     # The drag pasteboard's files (the CEF backend's external drops).
     add_executable(laufey_io_mac_test tests/io_mac_test.mm)
     target_link_libraries(laufey_io_mac_test PRIVATE laufey_backend_common)

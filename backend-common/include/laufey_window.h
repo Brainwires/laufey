@@ -263,9 +263,18 @@ bool MacSetToolbarStyle(void* nswindow, int style);
 void MacNoteTitlebarStyle(void* nswindow, int style);
 // NSWindow.toolbarStyle exists (macOS 11+). Any thread.
 bool MacToolbarStyleAvailable();
+// Places the traffic lights so the close button's top-left is (x, y) points
+// from the window's top-left (the title bar container y + button height + y
+// tall, the buttons AppKit's spacing apart), and keeps them there through
+// AppKit's layout passes. Applied while the content extends under the title
+// bar (NSWindowStyleMaskFullSizeContentView) and the window is not in full
+// screen; a normal title bar keeps the system's layout (the position is
+// recorded and applies once the title bar is hidden). Negative values put
+// AppKit's layout back. False for an untitled window. Main thread.
 bool MacSetTrafficLightPosition(void* nswindow, int x, int y);
 // Re-applies a custom traffic-light position (after a resize / fullscreen /
-// title change re-laid out the title bar). No-op without one.
+// title change re-laid out the title bar). No-op without one, for a normal
+// title bar and in full screen.
 void MacReapplyTrafficLightPosition(void* nswindow);
 // Vibrancy behind `webview` (an NSView* that must be the window's content
 // view or its only subview). `backdrop` is LAUFEY_BACKDROP_VIBRANCY or

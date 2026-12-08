@@ -65,9 +65,23 @@ uint32_t StateOf(NSWindow* w) {
 struct Watch {
   uint32_t window_id = 0;
   NSMutableArray* observers = nil;
+  // The custom traffic-light position (set_window_traffic_light_position):
+  // the close button's top-left, in points from the window's top-left.
   bool has_traffic_light = false;
   int traffic_x = 0;
   int traffic_y = 0;
+  // While it is applied: the frame-change observers on the title bar's views
+  // (AppKit lays them out again on its own passes) and on the window, and
+  // the views they watch (AppKit may build new ones).
+  NSMutableArray* traffic_observers = nil;
+  __weak NSView* traffic_container = nil;
+  __weak NSView* traffic_close = nil;
+  // AppKit's own layout from before the first override (the container's
+  // height and each button's origin in its superview), put back on reset
+  // and before a title bar change.
+  bool has_traffic_defaults = false;
+  CGFloat traffic_default_height = 0;
+  NSPoint traffic_default_origins[3] = {};
   // Frame + style before a borderless "maximize" (no zoom button to undo
   // it), so unmaximize can put it back.
   bool has_borderless_restore = false;
@@ -164,30 +178,227 @@ void ReportAndTrack(NSWindow* w, uint32_t window_id) {
   ReportWindowState(window_id, state);
 }
 
-void ApplyTrafficLights(NSWindow* w, int x, int y) {
+// --- Custom traffic-light position ---
+//
+// Mirrors Electron's trafficLightPosition (WindowButtonsProxy -redraw): the
+// buttons live in the title bar view (NSTitlebarView) inside the title bar
+// container (NSTitlebarContainerView), pinned to the window's top. For a
+// position (x, y) the container is y + button height + y tall, so the
+// buttons sit y below the window's top with the same margin under them, and
+// each button's origin is set explicitly (x + i * AppKit's spacing). AppKit
+// lays the title bar out again on its own passes (a resize, a title, toolbar
+// or appearance change, key / main changes, leaving full screen), resetting
+// the container's height and the buttons' origins, so the views' frame
+// changes and the window's notifications apply the position again. Only for
+// a title bar the content extends under (NSWindowStyleMaskFullSizeContentView:
+// HIDDEN, HIDDEN_INSET, LAUFEY_WINDOW_FLAG_TRANSPARENT_TITLEBAR); a normal
+// title bar keeps the system's layout, and AppKit owns the buttons in full
+// screen.
+
+// Main thread only: set while the buttons are being placed, so the frame
+// changes that posts don't place them again.
+bool g_placing_traffic_lights = false;
+
+NSArray<NSButton*>* TrafficLightButtons(NSWindow* w) {
   NSButton* close = [w standardWindowButton:NSWindowCloseButton];
   NSButton* mini = [w standardWindowButton:NSWindowMiniaturizeButton];
   NSButton* zoom = [w standardWindowButton:NSWindowZoomButton];
-  if (!close || !mini || !zoom)
-    return;
-  // The buttons live in the title bar container view; growing it by `y`
-  // moves them down, and their x is set directly. Mirrors Electron's
-  // trafficLightPosition.
-  NSView* container = close.superview.superview;
-  if (!container)
-    return;
-  CGFloat button_height = close.frame.size.height;
-  NSRect container_frame = container.frame;
-  container_frame.size.height = button_height + y;
-  container_frame.origin.y = w.frame.size.height - container_frame.size.height;
-  [container setFrame:container_frame];
-  CGFloat space = mini.frame.origin.x - close.frame.origin.x;
-  NSArray<NSButton*>* buttons = @[ close, mini, zoom ];
-  for (NSUInteger i = 0; i < buttons.count; ++i) {
-    NSPoint origin = buttons[i].frame.origin;
-    origin.x = x + i * space;
-    [buttons[i] setFrameOrigin:origin];
+  if (!close || !mini || !zoom || !close.superview.superview)
+    return nil;
+  return @[ close, mini, zoom ];
+}
+
+// Whether a custom position applies to the window as it is now.
+bool TrafficLightsPlaceable(NSWindow* w) {
+  return (w.styleMask & NSWindowStyleMaskTitled) &&
+         (w.styleMask & NSWindowStyleMaskFullSizeContentView) &&
+         !IsFullscreen(w) && !InFullscreenTransition(w);
+}
+
+void SetFrameIfChanged(NSView* view, NSRect frame) {
+  if (!NSEqualRects(view.frame, frame))
+    [view setFrame:frame];
+}
+
+void SetOriginIfChanged(NSView* view, NSPoint origin) {
+  if (!NSEqualPoints(view.frame.origin, origin))
+    [view setFrameOrigin:origin];
+}
+
+// Stops following AppKit's layout passes: the observers go, and AppKit's own
+// layout is put back when it was recorded (`restore`). The window's watch
+// keeps the requested position.
+void UnplaceTrafficLights(NSWindow* w, bool restore) {
+  NSMutableArray* observers = nil;
+  bool has_defaults = false;
+  CGFloat default_height = 0;
+  NSPoint default_origins[3] = {};
+  {
+    std::lock_guard<std::mutex> lock(g_watch_mutex);
+    Watch* watch = FindWatch(w);
+    if (!watch)
+      return;
+    observers = watch->traffic_observers;
+    watch->traffic_observers = nil;
+    watch->traffic_container = nil;
+    watch->traffic_close = nil;
+    has_defaults = watch->has_traffic_defaults;
+    default_height = watch->traffic_default_height;
+    for (int i = 0; i < 3; ++i)
+      default_origins[i] = watch->traffic_default_origins[i];
+    watch->has_traffic_defaults = false;
   }
+  for (id obs in observers)
+    [[NSNotificationCenter defaultCenter] removeObserver:obs];
+  NSArray<NSButton*>* buttons = TrafficLightButtons(w);
+  if (!restore || !has_defaults || !buttons || IsFullscreen(w))
+    return;
+  NSView* container = buttons[0].superview.superview;
+  g_placing_traffic_lights = true;
+  NSRect frame = container.frame;
+  frame.size.height = default_height;
+  frame.origin.y = NSHeight(w.frame) - default_height;
+  SetFrameIfChanged(container, frame);
+  for (NSUInteger i = 0; i < buttons.count; ++i)
+    SetOriginIfChanged(buttons[i], default_origins[i]);
+  g_placing_traffic_lights = false;
+  [container setNeedsLayout:YES];
+  [buttons[0].superview setNeedsLayout:YES];
+}
+
+void ReapplyTrafficLightsSoon(NSWindow* w);
+
+// Watches the title bar's views and the window for AppKit's layout passes
+// (once per set of views: AppKit may build new ones, e.g. for a toolbar).
+void FollowTitlebarLayout(NSWindow* w, NSArray<NSButton*>* buttons) {
+  NSView* bar = buttons[0].superview;
+  NSView* container = bar.superview;
+  NSMutableArray* old_observers = nil;
+  {
+    std::lock_guard<std::mutex> lock(g_watch_mutex);
+    Watch* watch = FindWatch(w);
+    if (!watch)
+      return;
+    if (watch->traffic_observers && watch->traffic_container == container &&
+        watch->traffic_close == buttons[0])
+      return;
+    old_observers = watch->traffic_observers;
+    watch->traffic_observers = nil;
+  }
+  NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+  for (id obs in old_observers)
+    [nc removeObserver:obs];
+  NSMutableArray* observers = [NSMutableArray array];
+  __weak NSWindow* weak = w;
+  // A view moved or resized by AppKit's layout: place the buttons again at
+  // once, before it draws.
+  void (^relayout)(NSNotification*) = ^(NSNotification*) {
+    if (g_placing_traffic_lights)
+      return;
+    NSWindow* strong = weak;
+    if (strong)
+      MacReapplyTrafficLightPosition((__bridge void*)strong);
+  };
+  NSMutableArray<NSView*>* views =
+      [NSMutableArray arrayWithObjects:container, bar, nil];
+  [views addObjectsFromArray:buttons];
+  for (NSView* view in views) {
+    [observers addObject:[nc addObserverForName:NSViewFrameDidChangeNotification
+                                         object:view
+                                          queue:nil
+                                     usingBlock:relayout]];
+  }
+  // Window changes after which AppKit lays the title bar out (now or on its
+  // next pass): place them now and once that pass has run.
+  void (^window_changed)(NSNotification*) = ^(NSNotification*) {
+    NSWindow* strong = weak;
+    if (!strong)
+      return;
+    MacReapplyTrafficLightPosition((__bridge void*)strong);
+    ReapplyTrafficLightsSoon(strong);
+  };
+  for (NSNotificationName name in @[
+         NSWindowDidResizeNotification, NSWindowDidEndLiveResizeNotification,
+         NSWindowDidExitFullScreenNotification,
+         NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+         NSWindowDidBecomeMainNotification, NSWindowDidResignMainNotification,
+         NSWindowDidChangeBackingPropertiesNotification,
+         NSWindowDidChangeScreenNotification
+       ]) {
+    [observers addObject:[nc addObserverForName:name
+                                         object:w
+                                          queue:nil
+                                     usingBlock:window_changed]];
+  }
+  bool installed = false;
+  {
+    std::lock_guard<std::mutex> lock(g_watch_mutex);
+    if (Watch* watch = FindWatch(w)) {
+      if (!watch->traffic_observers) {
+        watch->traffic_observers = observers;
+        watch->traffic_container = container;
+        watch->traffic_close = buttons[0];
+        installed = true;
+      }
+    }
+  }
+  if (!installed) {
+    for (id obs in observers)
+      [nc removeObserver:obs];
+  }
+}
+
+// Places the buttons so the close button's top-left is (x, y) points from
+// the window's top-left (see above). Records AppKit's own layout first.
+void ApplyTrafficLights(NSWindow* w, int x, int y) {
+  NSArray<NSButton*>* buttons = TrafficLightButtons(w);
+  if (!buttons)
+    return;
+  NSButton* close = buttons[0];
+  NSView* bar = close.superview;
+  NSView* container = bar.superview;
+  {
+    std::lock_guard<std::mutex> lock(g_watch_mutex);
+    Watch& watch = g_watches[(__bridge void*)w];
+    if (!watch.has_traffic_defaults) {
+      watch.has_traffic_defaults = true;
+      watch.traffic_default_height = NSHeight(container.frame);
+      for (NSUInteger i = 0; i < buttons.count; ++i)
+        watch.traffic_default_origins[i] = buttons[i].frame.origin;
+    }
+  }
+  CGFloat window_height = NSHeight(w.frame);
+  CGFloat button_height = NSHeight(close.frame);
+  // AppKit's spacing between the buttons' left edges, kept.
+  CGFloat space = NSMinX(buttons[1].frame) - NSMinX(close.frame);
+  g_placing_traffic_lights = true;
+  NSRect frame = container.frame;
+  frame.size.height = y + button_height + y;
+  frame.origin.y = window_height - frame.size.height;
+  SetFrameIfChanged(container, frame);
+  for (NSUInteger i = 0; i < buttons.count; ++i) {
+    // The button's top-left in window coordinates (bottom-left origin), in
+    // the title bar view's: right whether or not it is flipped or has
+    // caught up with the container yet (its frame change places them again).
+    NSPoint top_left =
+        [bar convertPoint:NSMakePoint(x + i * space, window_height - y)
+                 fromView:nil];
+    NSPoint origin = top_left;
+    if (!bar.isFlipped)
+      origin.y -= button_height;
+    SetOriginIfChanged(buttons[i], origin);
+  }
+  g_placing_traffic_lights = false;
+  FollowTitlebarLayout(w, buttons);
+}
+
+void ReapplyTrafficLightsSoon(NSWindow* w) {
+  __weak NSWindow* weak = w;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSWindow* strong = weak;
+    if (strong)
+      MacReapplyTrafficLightPosition((__bridge void*)strong);
+  });
 }
 
 const char kEffectViewKey = 0;
@@ -543,15 +754,19 @@ void MacWatchWindowState(void* nswindow, uint32_t window_id) {
 
 void MacUnwatchWindowState(void* nswindow) {
   NSMutableArray* observers = nil;
+  NSMutableArray* traffic_observers = nil;
   {
     std::lock_guard<std::mutex> lock(g_watch_mutex);
     auto it = g_watches.find(nswindow);
     if (it == g_watches.end())
       return;
     observers = it->second.observers;
+    traffic_observers = it->second.traffic_observers;
     g_watches.erase(it);
   }
   for (id obs in observers)
+    [[NSNotificationCenter defaultCenter] removeObserver:obs];
+  for (id obs in traffic_observers)
     [[NSNotificationCenter defaultCenter] removeObserver:obs];
 }
 
@@ -670,6 +885,16 @@ TitleOptions TitleOptionsOf(NSWindow* w) {
 // Applies compatible title options to a titled window and records them.
 void ApplyTitleOptions(NSWindow* w, const TitleOptions& options) {
   MacTitleChrome chrome = MacTitleChromeFor(options);
+  // A custom traffic-light position: AppKit's layout back first, so the new
+  // chrome's own layout is the one recorded (and restored) next.
+  bool placed = false;
+  {
+    std::lock_guard<std::mutex> lock(g_watch_mutex);
+    Watch* watch = FindWatch(w);
+    placed = watch && watch->has_traffic_light;
+  }
+  if (placed)
+    UnplaceTrafficLights(w, true);
   if (chrome.full_size_content)
     w.styleMask |= NSWindowStyleMaskFullSizeContentView;
   else
@@ -698,7 +923,13 @@ void ApplyTitleOptions(NSWindow* w, const TitleOptions& options) {
     std::lock_guard<std::mutex> lock(g_watch_mutex);
     g_watches[(__bridge void*)w].title = options;
   }
-  MacReapplyTrafficLightPosition((__bridge void*)w);
+  if (placed) {
+    // Lay the new title bar out now, then place the buttons in it (and
+    // again after AppKit's next pass, should it lay it out once more).
+    [w.contentView.superview layoutSubtreeIfNeeded];
+    MacReapplyTrafficLightPosition((__bridge void*)w);
+    ReapplyTrafficLightsSoon(w);
+  }
 }
 
 }  // namespace
@@ -760,26 +991,27 @@ bool MacSetTrafficLightPosition(void* nswindow, int x, int y) {
     std::lock_guard<std::mutex> lock(g_watch_mutex);
     Watch& watch = g_watches[nswindow];
     watch.has_traffic_light = !reset;
-    watch.traffic_x = x;
-    watch.traffic_y = y;
+    watch.traffic_x = reset ? 0 : x;
+    watch.traffic_y = reset ? 0 : y;
   }
   if (reset) {
-    // Let AppKit lay the title bar out again from scratch.
+    // AppKit's own layout back, then let it lay the title bar out again.
+    UnplaceTrafficLights(w, true);
     NSString* title = w.title;
     w.title = @"";
     w.title = title ?: @"";
     [w.contentView setNeedsLayout:YES];
-    NSButton* close = [w standardWindowButton:NSWindowCloseButton];
-    [close.superview.superview setNeedsLayout:YES];
     return true;
   }
-  ApplyTrafficLights(w, x, y);
+  // Recorded either way: a normal title bar (or full screen) keeps the
+  // system's layout until the content extends under the title bar again.
+  MacReapplyTrafficLightPosition(nswindow);
   return true;
 }
 
 void MacReapplyTrafficLightPosition(void* nswindow) {
   NSWindow* w = (__bridge NSWindow*)nswindow;
-  if (!w || IsFullscreen(w))
+  if (!w || g_placing_traffic_lights || !TrafficLightsPlaceable(w))
     return;
   int x = 0, y = 0;
   {
