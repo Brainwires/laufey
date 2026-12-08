@@ -1007,6 +1007,18 @@ void TestClickAuth() {
 
 }  // namespace
 
+// A time past or under a second away is shown at once (Windows can't
+// schedule a toast in the past); later ones go to the OS's scheduler.
+static void TestShowsNow() {
+  const int64_t now = 1'800'000'000'000;
+  EXPECT(NotificationShowsNow(0, now));
+  EXPECT(NotificationShowsNow(now - 5, now));
+  EXPECT(NotificationShowsNow(now, now));
+  EXPECT(NotificationShowsNow(now + kNotificationScheduleLeadMs - 1, now));
+  EXPECT(!NotificationShowsNow(now + kNotificationScheduleLeadMs, now));
+  EXPECT(!NotificationShowsNow(now + 60'000, now));
+}
+
 int main() {
   laufey_register_value_api(&g_api);
   // First: it checks the state before the dispatcher is bound.
@@ -1025,6 +1037,7 @@ int main() {
   TestValidate();
   TestRouting();
   TestFormats();
+  TestShowsNow();
   TestClickAuth();
   TestPermissionCallbacksOnUiThread();
   TestLinuxActivationHelpers();

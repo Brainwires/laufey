@@ -890,7 +890,7 @@ class WinNotificationPlatform : public NotificationPlatform {
     // The same tag replaces: drop a pending or live one first.
     RemoveOnThread(opts.tag, false);
 
-    if (opts.schedule_at_ms > 0) {
+    if (!NotificationShowsNow(opts.schedule_at_ms, UnixTimeMs())) {
       ComPtr<winui::IScheduledToastNotificationFactory> factory;
       ComPtr<winui::IScheduledToastNotification> scheduled;
       if (FAILED(GetFactory(

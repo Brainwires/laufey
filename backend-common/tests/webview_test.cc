@@ -209,6 +209,13 @@ static void TestUrlsAndPartitions() {
 static const char kTitleJson[] = R"({"title":"a \"b\"\n"})";
 static const char kEvalOkEnvelope[] = R"({"ok":true,"json":"{\"a\":1}"})";
 static const char kQuoteKeyJson[] = R"("key":"\"")";
+// Out of EXPECT's arguments: the macro stringizes them, and MSVC rejects a
+// raw string holding \" there (C2017, illegal escape sequence).
+static const char kForegroundTabJson[] =
+    R"({"url":"https://a/\"x","disposition":"foreground-tab"})";
+static const char kPopupWindowJson[] =
+    R"({"url":"https://a/\"p","disposition":"popup-window",)"
+    R"("windowId":12,"webviewId":34})";
 
 static void TestEventJson() {
   EXPECT(WebViewTitleJson("a \"b\"\n") == kTitleJson);
@@ -242,7 +249,7 @@ static void TestEventJson() {
          R"({"url":"https://a/","disposition":"background-tab"})");
   EXPECT(
       WebViewNewWindowJson("https://a/\"x", kWebViewNewWindowForegroundTab) ==
-      R"({"url":"https://a/\"x","disposition":"foreground-tab"})");
+      kForegroundTabJson);
   // A link activation: Cmd / Ctrl or the middle button asks for a tab,
   // Shift brings it to the front; anything else navigates in place.
   EXPECT(WebViewLinkClickDisposition(false, false, false) == nullptr);
@@ -976,9 +983,7 @@ static void TestPopupWindowGeometry() {
 }
 
 static void TestPopupWindowJson() {
-  EXPECT(WebViewPopupWindowJson("https://a/\"p", 12, 34) ==
-         R"({"url":"https://a/\"p","disposition":"popup-window",)"
-         R"("windowId":12,"webviewId":34})");
+  EXPECT(WebViewPopupWindowJson("https://a/\"p", 12, 34) == kPopupWindowJson);
   EXPECT(WebViewPopupClosedJson(5) == R"({"openerId":5})");
 }
 
