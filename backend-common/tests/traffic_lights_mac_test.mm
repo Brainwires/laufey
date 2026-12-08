@@ -75,6 +75,13 @@ static CGFloat Spacing(NSWindow* window) {
 
 // The close button's top-left is (x, y) from the window's top-left, the
 // others keep AppKit's gaps from it, and all three share its top edge.
+static int g_line = 0;
+#define EXPECT_PLACED(...)     \
+  do {                         \
+    g_line = __LINE__;         \
+    ExpectPlaced(__VA_ARGS__); \
+  } while (0)
+
 static void ExpectPlaced(NSWindow* window, int x, int y, CGFloat spacing) {
   CGFloat top = NSHeight(window.frame) - y;
   NSRect close = InWindow(window, NSWindowCloseButton);
@@ -83,9 +90,9 @@ static void ExpectPlaced(NSWindow* window, int x, int y, CGFloat spacing) {
   if (!Near(NSMinX(mini), x + spacing) || !Near(NSMinX(zoom), x + g_zoom_gap)) {
     std::fprintf(stderr,
                  "buttons at x %.1f / %.1f / %.1f, wanted %d / %.1f / %.1f "
-                 "(spacing %.1f)\n",
+                 "(spacing %.1f; check at line %d)\n",
                  NSMinX(close), NSMinX(mini), NSMinX(zoom), x, x + spacing,
-                 x + g_zoom_gap, spacing);
+                 x + g_zoom_gap, spacing, g_line);
   }
   if (!Near(NSMinX(close), x) || !Near(NSMaxY(close), top)) {
     std::fprintf(stderr,
@@ -128,16 +135,16 @@ int main() {
     EXPECT(g_zoom_gap > spacing);
 
     EXPECT(MacSetTrafficLightPosition(handle, 12, 12));
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
     // Another position replaces it.
     EXPECT(MacSetTrafficLightPosition(handle, 20, 18));
     Spin();
-    ExpectPlaced(window, 20, 18, spacing);
+    EXPECT_PLACED(window, 20, 18, spacing);
     EXPECT(MacSetTrafficLightPosition(handle, 12, 12));
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
 
     // A resize: still (12, 12) from the new top-left.
     NSRect frame = window.frame;
@@ -145,44 +152,61 @@ int main() {
     frame.size.height += 90;
     [window setFrame:frame display:YES];
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
     frame.size.height -= 150;
     [window setFrame:frame display:YES];
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
 
     // A title change and AppKit's own title bar layout pass.
     window.title = @"another title";
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
     NSView* container =
         [window standardWindowButton:NSWindowCloseButton].superview.superview;
     [container setNeedsLayout:YES];
     [container.superview setNeedsLayout:YES];
     [container.superview layoutSubtreeIfNeeded];
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
 
     // Key and main changes.
     [window makeKeyAndOrderFront:nil];
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
     NSWindow* other = MakeWindow(false);
     [other makeKeyAndOrderFront:nil];
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
     [window makeKeyAndOrderFront:nil];
     [other close];
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
 
     // A title bar style change (HIDDEN_INSET's toolbar re-lays the bar out).
+    // HIDDEN_INSET has its own AppKit layout (gaps included): measured on a
+    // fresh window of that style, which laufey keeps for the buttons.
+    NSWindow* inset = MakeWindow(true);
+    void* inset_handle = (__bridge void*)inset;
+    MacWatchWindowState(inset_handle, 3);
+    EXPECT(MacSetTitlebarStyle(inset_handle, LAUFEY_TITLEBAR_HIDDEN_INSET));
+    [inset orderFront:nil];
+    Spin();
+    CGFloat inset_spacing = Spacing(inset);
+    CGFloat inset_zoom_gap = NSMinX(InWindow(inset, NSWindowZoomButton)) -
+                             NSMinX(InWindow(inset, NSWindowCloseButton));
+    MacUnwatchWindowState(inset_handle);
+    [inset close];
+    Spin();
+    CGFloat zoom_gap = g_zoom_gap;
     EXPECT(MacSetTitlebarStyle(handle, LAUFEY_TITLEBAR_HIDDEN_INSET));
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    g_zoom_gap = inset_zoom_gap;
+    EXPECT_PLACED(window, 12, 12, inset_spacing);
+    g_zoom_gap = zoom_gap;
     EXPECT(MacSetTitlebarStyle(handle, LAUFEY_TITLEBAR_HIDDEN));
     Spin();
-    ExpectPlaced(window, 12, 12, spacing);
+    EXPECT_PLACED(window, 12, 12, spacing);
 
     // Reset: AppKit's layout back, at the same inset from the top.
     EXPECT(MacSetTrafficLightPosition(handle, -1, -1));
