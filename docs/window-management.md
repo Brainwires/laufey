@@ -499,9 +499,17 @@ win.set_traffic_light_position(Some((16, 18)));      // None puts them back
 `Hidden` is the runtime form of `WindowOptions::transparent_titlebar` (the
 content extends under a transparent title bar with the system buttons overlaid);
 `HiddenInset` adds the taller title bar of Electron's `hiddenInset` (an empty
-unified toolbar). The traffic-light position is kept across resizes, fullscreen
-and title changes. Both work on WKWebView and on CEF's NSWindow; the other
-platforms have no title bar API of this kind and return `false`.
+unified toolbar). `set_traffic_light_position(Some((x, y)))` puts the close
+button's top-left `x` points from the window's left edge and `y` points down
+from its top edge (the frame's, not the content's); the title bar area becomes
+`y + button height + y` tall, so `(12, 12)` centres the 14 pt buttons on a 38 pt
+top bar, and the buttons keep the system's spacing. It applies while the content
+extends under the title bar (`Hidden`, `HiddenInset`, `transparent_titlebar`);
+with the default title bar the position is kept and applies once the title bar
+is hidden, and in fullscreen macOS places the buttons. The position is kept
+across resizes, leaving fullscreen, key / main, title, toolbar and appearance
+changes. Both work on WKWebView and on CEF's NSWindow; the other platforms have
+no title bar API of this kind and return `false`.
 
 ## Title visibility and toolbar style (API ≥ 57)
 

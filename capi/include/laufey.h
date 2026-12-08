@@ -2546,9 +2546,17 @@ struct laufey_backend_api {
                                     int style);
 
   // Move the macOS traffic lights so the close button's top-left sits at
-  // (x, y) from the window's top-left corner, in points. Negative values put
-  // them back where the system draws them. Kept across resizes, fullscreen
-  // and title changes. Returns false when unsupported.
+  // (x, y) points from the window's top-left corner (the frame's, not the
+  // content's): x from its left edge, y down from its top edge. The title
+  // bar area becomes y + button height + y tall, so with a 14 pt button
+  // y = 12 centres the buttons on a 38 pt top bar; the buttons keep the
+  // system's spacing. Applies while the content extends under the title bar
+  // (LAUFEY_TITLEBAR_HIDDEN / HIDDEN_INSET or
+  // LAUFEY_WINDOW_FLAG_TRANSPARENT_TITLEBAR); with a normal title bar the
+  // position is kept and the system layout stays until the title bar is
+  // hidden. In fullscreen the system places them. Negative values put them back
+  // where the system draws them. Kept across resizes, fullscreen, key / main
+  // and title / toolbar / appearance changes. Returns false when unsupported.
   bool (*set_window_traffic_light_position)(void* backend_data,
                                             uint32_t window_id, int x, int y);
 
