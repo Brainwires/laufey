@@ -11,6 +11,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <set>
 
 #include "laufey_backdrop_options.h"
 #include "laufey_hidden_window_mac.h"
@@ -291,13 +292,17 @@ void FollowTitlebarLayout(NSWindow* w, NSArray<NSButton*>* buttons) {
   NSMutableArray* observers = [NSMutableArray array];
   __weak NSWindow* weak = w;
   // A view moved or resized by AppKit's layout: place the buttons again at
-  // once, before it draws.
+  // once, before it draws, and once more after the pass: this notification
+  // arrives inside AppKit's layout (a title change), which can move a button
+  // again after it (the zoom button, on macOS 15 x64).
   void (^relayout)(NSNotification*) = ^(NSNotification*) {
     if (g_placing_traffic_lights)
       return;
     NSWindow* strong = weak;
-    if (strong)
-      MacReapplyTrafficLightPosition((__bridge void*)strong);
+    if (!strong)
+      return;
+    MacReapplyTrafficLightPosition((__bridge void*)strong);
+    ReapplyTrafficLightsSoon(strong);
   };
   NSMutableArray<NSView*>* views =
       [NSMutableArray arrayWithObjects:container, bar, nil];
@@ -407,9 +412,21 @@ void ApplyTrafficLights(NSWindow* w, int x, int y) {
   FollowTitlebarLayout(w, buttons);
 }
 
+// Windows with a deferred re-apply queued (main thread only): at most one per
+// window, so AppKit moving a button again after each one can't spin the
+// main queue.
+std::set<void*>& PendingTrafficReapply() {
+  static std::set<void*> pending;
+  return pending;
+}
+
 void ReapplyTrafficLightsSoon(NSWindow* w) {
+  void* key = (__bridge void*)w;
+  if (!PendingTrafficReapply().insert(key).second)
+    return;
   __weak NSWindow* weak = w;
   dispatch_async(dispatch_get_main_queue(), ^{
+    PendingTrafficReapply().erase(key);
     NSWindow* strong = weak;
     if (strong)
       MacReapplyTrafficLightPosition((__bridge void*)strong);
