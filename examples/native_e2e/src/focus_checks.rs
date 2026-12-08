@@ -216,7 +216,9 @@ mod imp {
   /// window that came over the point since (a CI image's sign-in prompt) is
   /// passed over by raising ours, without activating it (the click must
   /// still be what activates and focuses it).
-  async fn click(hwnd: Hwnd, x: i32, y: i32) {
+  /// Returns whether another window was over the point and ours had to be
+  /// raised for the click to land.
+  async fn click(hwnd: Hwnd, x: i32, y: i32) -> bool {
     ole_input::move_to(x, y);
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     let mut raised = false;
@@ -227,6 +229,7 @@ mod imp {
     if raised {
       crate::menu_notification_checks::win::set_topmost(hwnd, false);
     }
+    raised
   }
 
   fn focus_window(title: &str, events: &Arc<Mutex<Vec<bool>>>) -> Window {
@@ -288,7 +291,7 @@ mod imp {
     // the foreground: a click (real input) activates it then.
     w.focus();
     if !wait_for(|| is_foreground(hwnd), 20, 50).await {
-      click(hwnd, x, y).await;
+      let _ = click(hwnd, x, y).await;
     }
     if !wait_for(|| is_foreground(hwnd), 100, 50).await {
       na("focus follows activation (another window keeps the foreground)");
@@ -300,9 +303,9 @@ mod imp {
     // 1. Clicks in the page: the window stays the active one and its focus
     //    moves into WebView2's child window. No blur.
     events.lock().unwrap().clear();
-    click(hwnd, x, y).await;
+    let mut covered = click(hwnd, x, y).await;
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    click(hwnd, x, y).await;
+    covered |= click(hwnd, x, y).await;
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     if !is_foreground(hwnd) {
       na("focus follows activation (the click left another window active)");
@@ -328,10 +331,20 @@ mod imp {
     }
     let seen = events.lock().unwrap().clone();
     eprintln!("[e2e] INFO focus events during the page clicks: {seen:?}");
-    check(
-      "a click in the page is no blur while the window stays active (R-W1)",
-      !seen.contains(&false),
-    );
+    if covered && seen.contains(&false) {
+      // Another program's window (a runner's terminal) came over the page
+      // between the activation and the click: the window wasn't the active
+      // one when it was clicked, so the blur isn't the click's.
+      na(
+        "a click in the page is no blur while the window stays active (R-W1) \
+         (another window covered the page before the click)",
+      );
+    } else {
+      check(
+        "a click in the page is no blur while the window stays active (R-W1)",
+        !seen.contains(&false),
+      );
+    }
 
     // 2. Another window taking the foreground blurs it.
     events.lock().unwrap().clear();
@@ -392,7 +405,7 @@ mod imp {
         if is_foreground(panel_hwnd) && ole_input::ours_at(px, py) =>
       {
         panel_events.lock().unwrap().clear();
-        click(panel_hwnd, px, py).await;
+        let _ = click(panel_hwnd, px, py).await;
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let seen = panel_events.lock().unwrap().clone();
         eprintln!("[e2e] INFO focus events of the panel click: {seen:?}");
