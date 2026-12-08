@@ -149,6 +149,16 @@ std::string GenerateNotificationTag(uint32_t notification_id);
 // Unix time now, in milliseconds.
 int64_t UnixTimeMs();
 
+// Whether a notification for `at_ms` (Unix ms; 0: now) is shown at once
+// instead of handed to the OS's scheduler: a time already past, or less than
+// kNotificationScheduleLeadMs away. Windows refuses a
+// ScheduledToastNotification whose delivery time has passed, and a "now"
+// passes on its way to the toast thread.
+constexpr int64_t kNotificationScheduleLeadMs = 1000;
+inline bool NotificationShowsNow(int64_t at_ms, int64_t now_ms) {
+  return at_ms <= 0 || at_ms - now_ms < kNotificationScheduleLeadMs;
+}
+
 // JSON string literal for `s` (quotes included), escaping per RFC 8259.
 std::string JsonQuote(const std::string& s);
 
