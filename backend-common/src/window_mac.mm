@@ -369,19 +369,23 @@ void ApplyTrafficLights(NSWindow* w, int x, int y) {
   }
   CGFloat window_height = NSHeight(w.frame);
   CGFloat button_height = NSHeight(close.frame);
-  // AppKit's spacing between the buttons' left edges, kept: taken from the
-  // layout recorded before the first override, never from the buttons now
-  // (a re-apply during AppKit's layout pass can find close moved and the
-  // others not yet, and would read a wrong gap).
-  CGFloat space;
+  // Each button keeps its own offset from the close button in AppKit's
+  // layout, recorded before the first override: the gaps are not uniform on
+  // every macOS (the zoom button's differs), and a re-apply during AppKit's
+  // layout pass can find the buttons half-moved, so the current frames are
+  // never read for it.
+  CGFloat offset[3] = {0, 0, 0};
   {
     std::lock_guard<std::mutex> lock(g_watch_mutex);
     Watch& watch = g_watches[(__bridge void*)w];
-    space =
-        watch.traffic_default_origins[1].x - watch.traffic_default_origins[0].x;
+    for (NSUInteger i = 1; i < 3; ++i)
+      offset[i] = watch.traffic_default_origins[i].x -
+                  watch.traffic_default_origins[0].x;
   }
-  if (space <= 0)
-    space = NSMinX(buttons[1].frame) - NSMinX(close.frame);
+  if (offset[1] <= 0 || offset[2] <= offset[1]) {
+    for (NSUInteger i = 1; i < 3; ++i)
+      offset[i] = NSMinX(buttons[i].frame) - NSMinX(close.frame);
+  }
   g_placing_traffic_lights = true;
   NSRect frame = container.frame;
   frame.size.height = y + button_height + y;
@@ -392,7 +396,7 @@ void ApplyTrafficLights(NSWindow* w, int x, int y) {
     // the title bar view's: right whether or not it is flipped or has
     // caught up with the container yet (its frame change places them again).
     NSPoint top_left =
-        [bar convertPoint:NSMakePoint(x + i * space, window_height - y)
+        [bar convertPoint:NSMakePoint(x + offset[i], window_height - y)
                  fromView:nil];
     NSPoint origin = top_left;
     if (!bar.isFlipped)

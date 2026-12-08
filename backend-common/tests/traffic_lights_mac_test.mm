@@ -64,25 +64,28 @@ static NSRect InWindow(NSWindow* window, NSWindowButton which) {
   return [button convertRect:button.bounds toView:nil];
 }
 
+// The zoom button's left edge from the close button's in AppKit's own layout
+// (not always twice the first gap), measured before the first override.
+static CGFloat g_zoom_gap = 0;
+
 static CGFloat Spacing(NSWindow* window) {
   return NSMinX(InWindow(window, NSWindowMiniaturizeButton)) -
          NSMinX(InWindow(window, NSWindowCloseButton));
 }
 
 // The close button's top-left is (x, y) from the window's top-left, the
-// others follow at `spacing`, and all three share its top edge.
+// others keep AppKit's gaps from it, and all three share its top edge.
 static void ExpectPlaced(NSWindow* window, int x, int y, CGFloat spacing) {
   CGFloat top = NSHeight(window.frame) - y;
   NSRect close = InWindow(window, NSWindowCloseButton);
   NSRect mini = InWindow(window, NSWindowMiniaturizeButton);
   NSRect zoom = InWindow(window, NSWindowZoomButton);
-  if (!Near(NSMinX(mini), x + spacing) ||
-      !Near(NSMinX(zoom), x + 2 * spacing)) {
+  if (!Near(NSMinX(mini), x + spacing) || !Near(NSMinX(zoom), x + g_zoom_gap)) {
     std::fprintf(stderr,
                  "buttons at x %.1f / %.1f / %.1f, wanted %d / %.1f / %.1f "
                  "(spacing %.1f)\n",
                  NSMinX(close), NSMinX(mini), NSMinX(zoom), x, x + spacing,
-                 x + 2 * spacing, spacing);
+                 x + g_zoom_gap, spacing);
   }
   if (!Near(NSMinX(close), x) || !Near(NSMaxY(close), top)) {
     std::fprintf(stderr,
@@ -94,7 +97,7 @@ static void ExpectPlaced(NSWindow* window, int x, int y, CGFloat spacing) {
   EXPECT(Near(NSMinX(close), x));
   EXPECT(Near(NSMaxY(close), top));
   EXPECT(Near(NSMinX(mini), x + spacing));
-  EXPECT(Near(NSMinX(zoom), x + 2 * spacing));
+  EXPECT(Near(NSMinX(zoom), x + g_zoom_gap));
   EXPECT(Near(NSMaxY(mini), top));
   EXPECT(Near(NSMaxY(zoom), top));
   // The title bar container is y + button height + y tall, pinned to the
@@ -120,6 +123,9 @@ int main() {
     CGFloat system_top = NSHeight(window.frame) - NSMaxY(system_close);
     CGFloat spacing = Spacing(window);
     EXPECT(spacing > 0);
+    g_zoom_gap = NSMinX(InWindow(window, NSWindowZoomButton)) -
+                 NSMinX(InWindow(window, NSWindowCloseButton));
+    EXPECT(g_zoom_gap > spacing);
 
     EXPECT(MacSetTrafficLightPosition(handle, 12, 12));
     ExpectPlaced(window, 12, 12, spacing);
