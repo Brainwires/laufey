@@ -796,8 +796,26 @@ async fn focus_reasons(
     )
     .await,
   );
+  // The view takes the focus back before it is hidden, or there is no focus
+  // for hiding to take (on a CI runner another program can hold the
+  // foreground by then).
+  let mark = events.lock().unwrap().len();
   view.focus();
-  tokio::time::sleep(Duration::from_millis(300)).await;
+  let mut refocused = false;
+  for _ in 0..100 {
+    refocused = events.lock().unwrap()[mark..].iter().any(|e| {
+      e.kind == WebViewEventKind::FocusChange
+        && e.detail_json.contains("\"focused\":true")
+    });
+    if refocused {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+  if !refocused {
+    na("hiding a focused view (the view didn't take the focus back here)");
+    return;
+  }
   check(
     "set_visible(false) on a focused view",
     view.set_visible(false),
