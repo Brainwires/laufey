@@ -13,6 +13,7 @@
 #include "laufey_autofill.h"
 #include "laufey_bridge_origin.h"
 #include "laufey_io.h"  // GtkRunAsync
+#include "script_world_linux.h"
 
 namespace laufey_autofill_gtk {
 
@@ -46,33 +47,8 @@ std::vector<std::weak_ptr<Bridge>>& Bridges() {
 
 constexpr char kHolderKey[] = "laufey-autofill-bridge";
 
-// A message's reply, answered exactly once on the GTK thread.
-struct Reply {
-  WebKitScriptMessageReply* reply = nullptr;  // ref'd
-  JSCContext* context = nullptr;              // ref'd
-  bool done = false;
-  ~Reply() {
-    if (!done && reply && context)
-      Send("null");
-    if (reply)
-      webkit_script_message_reply_unref(reply);
-    if (context)
-      g_object_unref(context);
-  }
-  void Send(const std::string& text) {
-    if (done)
-      return;
-    done = true;
-    JSCValue* value = jsc_value_new_string(context, text.c_str());
-    webkit_script_message_reply_return_value(reply, value);
-    g_object_unref(value);
-  }
-};
-
 void ReplyNull(WebKitScriptMessageReply* reply, JSCContext* context) {
-  JSCValue* value = jsc_value_new_string(context, "null");
-  webkit_script_message_reply_return_value(reply, value);
-  g_object_unref(value);
+  laufey_world_gtk::ReplyNow(reply, context, "null");
 }
 
 gboolean OnMessage(WebKitUserContentManager*, JSCValue* value,
@@ -111,9 +87,9 @@ gboolean OnMessage(WebKitUserContentManager*, JSCValue* value,
   source.origin = b->committed;
   source.top_origin = b->committed;
   source.same_origin_with_ancestors = true;
-  auto pending = std::make_shared<Reply>();
-  pending->reply = webkit_script_message_reply_ref(reply);
-  pending->context = JSC_CONTEXT(g_object_ref(context));
+  // Answered exactly once on the GTK thread ("null" if dropped).
+  auto pending =
+      std::make_shared<laufey_world_gtk::ScriptReply>(reply, context, "null");
   uint64_t id = laufey_common::DeliverAutofillEvent(
       b->owner, source, msg, [pending](const std::string* page) {
         std::string text = page ? *page : std::string("null");
@@ -132,9 +108,7 @@ void OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event, gpointer data) {
   Bridge* b = holder->get();
   // Another document: the old one's events are dropped.
   laufey_common::WithdrawAutofillEvents(b->owner);
-  const char* uri = webkit_web_view_get_uri(view);
-  b->committed =
-      uri ? laufey_common::OriginOfUrl(uri) : laufey_common::kOpaqueOrigin;
+  b->committed = laufey_world_gtk::CommittedOrigin(view);
 }
 
 void OnWebProcessTerminated(WebKitWebView*, WebKitWebProcessTerminationReason,
@@ -150,11 +124,9 @@ void Teardown(gpointer data) {
   Bridge* b = holder->get();
   b->alive = false;
   laufey_common::WithdrawAutofillEvents(b->owner);
-  if (b->message_handler)
-    g_signal_handler_disconnect(b->content_manager, b->message_handler);
   if (b->injected) {
-    webkit_user_content_manager_unregister_script_message_handler_in_world(
-        b->content_manager, kAutofillHandler, kAutofillWorld);
+    laufey_world_gtk::RemoveWorld(b->content_manager, kAutofillHandler,
+                                  kAutofillWorld, b->message_handler);
   }
   g_object_unref(b->content_manager);
   delete holder;
@@ -164,21 +136,13 @@ void Inject(const std::shared_ptr<Bridge>& b, std::shared_ptr<Bridge>* holder) {
   if (b->injected || !b->alive)
     return;
   b->injected = true;
-  std::string signal =
-      std::string("script-message-with-reply-received::") + kAutofillHandler;
-  b->message_handler = g_signal_connect(b->content_manager, signal.c_str(),
-                                        G_CALLBACK(OnMessage), holder);
-  webkit_user_content_manager_register_script_message_handler_with_reply(
-      b->content_manager, kAutofillHandler, kAutofillWorld);
   // The hook's own world, every frame; messages name no frame here, so the
   // script skips frames with a cross-origin ancestor.
   std::string source = std::string(kAutofillJs) + "(false);";
-  WebKitUserScript* script = webkit_user_script_new_for_world(
-      source.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-      WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kAutofillWorld, nullptr,
-      nullptr);
-  webkit_user_content_manager_add_script(b->content_manager, script);
-  webkit_user_script_unref(script);
+  b->message_handler = laufey_world_gtk::InstallWorld(
+      b->content_manager, kAutofillHandler, kAutofillWorld, source.c_str(),
+      WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, nullptr, G_CALLBACK(OnMessage),
+      holder);
 }
 
 }  // namespace

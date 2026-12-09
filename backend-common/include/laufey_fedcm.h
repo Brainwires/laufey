@@ -259,6 +259,52 @@ std::string FedcmIdentityCredentialErrorJson(const std::string& code,
 std::string FedcmPageCredentialJson(const std::string& token,
                                     const std::string& config_url);
 
+// --- Cookies -----------------------------------------------------------------
+//
+// The engines read the requesting view's partition cookie store and build
+// the Cookie header of a credentialed request here, the same way on each.
+
+// One cookie from the store, as the engine reports it.
+struct FedcmCookie {
+  std::string name;
+  std::string value;
+  // The Domain attribute's domain (a leading '.' allowed), or the host that
+  // set a host-only cookie.
+  std::string domain;
+  bool host_only = false;
+  std::string path = "/";
+  bool secure = false;
+  // Milliseconds since the UNIX epoch; 0 for a session cookie.
+  int64_t expires_ms = 0;
+  // The engine would send it on a cross-site request (SameSite=None; on
+  // WKWebView also an unspecified SameSite, which WebKit treats as None).
+  bool cross_site = false;
+};
+
+// The Cookie header value for `url` at `now_ms` (RFC 6265 5.4): the cookies
+// whose domain and path match, that aren't expired, Secure ones only for
+// https (or a loopback host), and only cross-site ones (an IdP request is
+// cross-site from the RP's page, as FedCM's fetches are). Longer paths
+// first. "" when none.
+std::string FedcmCookieHeader(const std::vector<FedcmCookie>& cookies,
+                              const FedcmUrl& url, int64_t now_ms);
+
+// --- The page's messages ----------------------------------------------------
+
+// What laufey's isolated-world glue posts (fedcm_bridge_js.h), rebuilt
+// there from the page shim's request: {"op":"get"|"abort","id":<n>,
+// "origin":<the glue's self.origin>,"userActivation":<read in the glue's
+// world>,"request":"<ParseFedcmRequest's document as JSON text>"}.
+struct FedcmPageMessage {
+  std::string op;
+  uint64_t id = 0;
+  std::string origin;
+  bool user_activation = false;
+  std::string request_json;
+};
+constexpr size_t kFedcmMaxPageMessageBytes = 32768;
+bool ParseFedcmPageMessage(const std::string& text, FedcmPageMessage* out);
+
 // --- One request -------------------------------------------------------------
 
 class FedcmSession;
@@ -278,6 +324,18 @@ class FedcmView {
   void Request(const FedcmCaller& caller, const std::string& request_json,
                FedcmDone done);
 
+  // A message from the glue in the view's TOP frame, whose origin the ENGINE
+  // reports as `engine_origin` (WKFrameInfo's, or the origin WebKitGTK
+  // committed). `frame` names the view (window_id, webview_id, partition);
+  // its origin, top origin and activation are set here. The glue's own
+  // origin must be the engine's, and not opaque, or `reply` gets
+  // NotAllowedError. "get" starts a request (Request); "abort" ends the
+  // pending one if it is that id (AbortError) and replies "{}". `reply` runs
+  // exactly once.
+  void HandlePageMessage(const std::string& text,
+                         const std::string& engine_origin, FedcmCaller frame,
+                         FedcmDone reply);
+
   // The pending request ends now with `error` (the page's AbortSignal:
   // kAbort; a navigation: kAbort): the host gets a CANCEL event if it was
   // asked. No-op without one.
@@ -292,6 +350,7 @@ class FedcmView {
   struct Slot;
   FedcmEnv env_;
   std::shared_ptr<Slot> slot_;
+  uint64_t page_id_ = 0;  // the glue's id of the pending request
 };
 
 // --- The host's handler (set_fedcm_handler / fedcm_respond) ------------------

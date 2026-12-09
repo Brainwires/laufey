@@ -9,6 +9,7 @@
 
 #include "laufey_fedcm.h"
 
+#include <algorithm>
 #include <set>
 #include <utility>
 
@@ -1334,6 +1335,97 @@ class FedcmSession : public std::enable_shared_from_this<FedcmSession> {
   bool finished_ = false;
 };
 
+// --- Cookies and page messages -----------------------------------------------
+
+std::string FedcmCookieHeader(const std::vector<FedcmCookie>& cookies,
+                              const FedcmUrl& url, int64_t now_ms) {
+  bool secure_ok = url.scheme == "https" || IsLoopbackHost(url.host);
+  std::vector<const FedcmCookie*> sent;
+  for (const auto& c : cookies) {
+    if (c.name.empty() && c.value.empty())
+      continue;
+    if (!c.cross_site)
+      continue;
+    if (c.expires_ms != 0 && c.expires_ms <= now_ms)
+      continue;
+    if (c.secure && !secure_ok)
+      continue;
+    // Domain (RFC 6265 5.1.3): host-only exactly; else the domain or a
+    // subdomain of it, never on an IP address.
+    std::string domain = Lower(c.domain);
+    if (!domain.empty() && domain[0] == '.')
+      domain.erase(0, 1);
+    if (domain.empty())
+      continue;
+    if (c.host_only || IsFedcmIpHost(url.host)) {
+      if (url.host != domain)
+        continue;
+    } else if (url.host != domain &&
+               !(url.host.size() > domain.size() &&
+                 url.host.compare(url.host.size() - domain.size(),
+                                  domain.size(), domain) == 0 &&
+                 url.host[url.host.size() - domain.size() - 1] == '.')) {
+      continue;
+    }
+    // Path (5.1.4).
+    const std::string p = c.path.empty() ? std::string("/") : c.path;
+    if (url.path != p &&
+        !(url.path.compare(0, p.size(), p) == 0 &&
+          (p.back() == '/' || url.path[p.size()] == '/')))
+      continue;
+    // Never anything that would split the header.
+    bool clean = true;
+    for (char ch : c.name + c.value) {
+      if (ch == ';' || ch == '\r' || ch == '\n' || ch == '\0')
+        clean = false;
+    }
+    if (clean)
+      sent.push_back(&c);
+  }
+  std::stable_sort(sent.begin(), sent.end(),
+                   [](const FedcmCookie* a, const FedcmCookie* b) {
+                     return a->path.size() > b->path.size();
+                   });
+  std::string header;
+  for (const FedcmCookie* c : sent) {
+    if (!header.empty())
+      header += "; ";
+    header += c->name.empty() ? c->value : c->name + "=" + c->value;
+  }
+  return header;
+}
+
+bool ParseFedcmPageMessage(const std::string& text, FedcmPageMessage* out) {
+  if (text.size() > kFedcmMaxPageMessageBytes)
+    return false;
+  JsonValue root;
+  if (!ParseJson(text, &root) || root.type != JsonValue::Type::kObject)
+    return false;
+  FedcmPageMessage m;
+  bool bad = false;
+  if (!StringMember(root, "op", 16, &m.op, &bad) ||
+      (m.op != "get" && m.op != "abort"))
+    return false;
+  const JsonValue* id = Member(root, "id");
+  if (!id || id->type != JsonValue::Type::kNumber || !id->is_integer ||
+      id->integer < 0)
+    return false;
+  m.id = static_cast<uint64_t>(id->integer);
+  if (!StringMember(root, "origin", kFedcmMaxUrlBytes, &m.origin, &bad))
+    return false;
+  const JsonValue* activation = Member(root, "userActivation");
+  if (activation) {
+    if (activation->type != JsonValue::Type::kBool)
+      return false;
+    m.user_activation = activation->boolean;
+  }
+  if (m.op == "get" && !StringMember(root, "request", kFedcmMaxRequestBytes,
+                                     &m.request_json, &bad))
+    return false;
+  *out = m;
+  return true;
+}
+
 // --- The view ----------------------------------------------------------------
 
 struct FedcmView::Slot {
@@ -1386,6 +1478,38 @@ void FedcmView::Request(const FedcmCaller& caller,
       });
   slot_->session = session;
   session->Start();
+}
+
+void FedcmView::HandlePageMessage(const std::string& text,
+                                  const std::string& engine_origin,
+                                  FedcmCaller frame, FedcmDone reply) {
+  if (!reply)
+    return;
+  FedcmPageMessage msg;
+  if (!ParseFedcmPageMessage(text, &msg)) {
+    reply(FedcmPageErrorJson(FedcmError::kNotAllowed, "the request failed"));
+    return;
+  }
+  // The engine says which document asks; the glue's own reading must agree.
+  if (engine_origin.empty() || engine_origin == "null" ||
+      msg.origin != engine_origin) {
+    reply(FedcmPageErrorJson(FedcmError::kNotAllowed,
+                             "the requesting document is not the one shown"));
+    return;
+  }
+  if (msg.op == "abort") {
+    if (HasPendingRequest() && page_id_ == msg.id)
+      AbortPending(FedcmError::kAbort, "The operation was aborted.");
+    reply("{}");
+    return;
+  }
+  frame.origin = engine_origin;
+  frame.top_origin = engine_origin;  // the top frame
+  frame.top_frame = true;
+  frame.user_activation = msg.user_activation;
+  if (!HasPendingRequest())
+    page_id_ = msg.id;
+  Request(frame, msg.request_json, std::move(reply));
 }
 
 void FedcmView::AbortPending(FedcmError error, const std::string& message) {

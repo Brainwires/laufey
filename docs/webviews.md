@@ -1088,20 +1088,56 @@ answers it. The app as an IdP is out of scope.
 **Where it runs.** `fedcm_capabilities()` (Rust `laufey::fedcm_capabilities`)
 answers `LAUFEY_FEDCM_UNSUPPORTED`, `_ISOLATED` (a page-world shim forwarding to
 laufey's isolated world: WKWebView, WebKitGTK) or `_MAIN_WORLD` (the same shim
-in the page's world: WebView2). There is no `LAUFEY_WEBVIEW_CAP_*` bit. This
-release has the engine-independent core and the ABI only: every backend still
-reports `UNSUPPORTED` (the entry points are NULL), and the engines are wired in
-a later change. CEF stays unsupported.
+in the page's world: WebView2). There is no `LAUFEY_WEBVIEW_CAP_*` bit.
+
+| Backend                     | `fedcm_capabilities`                            |
+| --------------------------- | ----------------------------------------------- |
+| WebView, macOS (WKWebView)  | `ISOLATED` on macOS 11+                         |
+| WebView, Linux (WebKitGTK)  | `ISOLATED` on WebKitGTK 2.40+                   |
+| WebView, Windows (WebView2) | `UNSUPPORTED` (the main-world shim comes later) |
+| CEF, Winit                  | `UNSUPPORTED` (the entry points are NULL)       |
+
+On WKWebView and WebKitGTK the page gets `IdentityCredential` and
+`IdentityCredentialError`, and `navigator.credentials.get` with `identity`
+becomes laufey's request; every other `get` goes to the one that was there
+before, untouched: the engine's own on WKWebView, or the WebAuthn bridge's when
+it is installed (the two shims hand `identity` requests over at document start,
+whichever runs first). The shim runs in the top frame only (a sub-frame's
+`get({ identity })` is the engine's, which has no FedCM). It talks to glue in
+laufey's own script world, which adds what the page must not be able to say: its
+origin and `navigator.userActivation.isActive`, both read in that world. The
+RP's origin is still the engine's: WKWebView's
+`WKScriptMessage.frameInfo.securityOrigin` of a main-frame message, the origin
+WebKitGTK's top frame committed; the glue's must equal it. A navigation of the
+top frame ends a pending request.
+
+**The IdP's requests per engine.** Neither stores what the IdP sets (no cookie
+jar, `Set-Cookie` is never written back), caches, or follows a redirect. A
+credentialed request's `Cookie` header is built from the requesting view's own
+partition: the cookies whose domain and path match the URL, not expired,
+`Secure` ones only over https or to a loopback host, and only those the engine
+would send cross-site (FedCM's requests are cross-site from the RP's page).
+
+- WKWebView: an ephemeral `NSURLSession` per request (no cookie, cache or
+  credential storage; the delegate refuses redirects and stops the body past 1
+  MiB); the cookies are the view's `WKWebsiteDataStore.httpCookieStore`'s (the
+  partition's data store, the default one for a window's page), where
+  "cross-site" means no `SameSite=Lax` / `Strict` (WebKit sends an unspecified
+  `SameSite` cross-site).
+- WebKitGTK: a libsoup 3 `SoupSession` of the view's own (no cookie jar or
+  cache; `SOUP_MESSAGE_NO_REDIRECT`; the body read in chunks up to 1 MiB); the
+  cookies come from `webkit_cookie_manager_get_cookies` on the view's
+  `WebKitWebContext` (the partition's), `SameSite=None` only.
 
 ### The contract
 
 1. **Engine facts only.** The relying party (RP) is the requesting frame's
    origin as the engine reports it, never page data: a secure, non-opaque
-   origin, the view's top-level document or a same-origin frame (a cross-origin
-   iframe rejects `NotAllowedError`). `mode: "active"` needs transient user
-   activation. One request per view at a time (a second rejects
-   `NotAllowedError`). Without a handler a request rejects `NotAllowedError`
-   before anything is fetched.
+   origin, the view's top-level document (or, in the core, a same-origin frame;
+   the engines run the shim in the top frame only, and a cross-origin iframe
+   rejects `NotAllowedError`). `mode: "active"` needs transient user activation.
+   One request per view at a time (a second rejects `NotAllowedError`). Without
+   a handler a request rejects `NotAllowedError` before anything is fetched.
 2. **A strict request.** Exactly one provider; `configURL` an https URL;
    `clientId` a non-empty string of at most 256 bytes; `nonce`, `loginHint` and
    `domainHint` strings of at most 256 bytes; `params` at most 4 KiB of JSON.

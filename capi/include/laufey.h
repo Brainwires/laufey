@@ -4197,8 +4197,9 @@ struct laufey_backend_api {
   // Registers the app's FedCM handler (`handler` NULL removes it; a request
   // it hasn't answered then rejects NotAllowedError). Without a handler a
   // page's FedCM request rejects NotAllowedError before anything is fetched.
-  // Any thread. See docs/webviews.md ("FedCM"). NULL where the backend has
-  // no FedCM (fedcm_capabilities says so).
+  // Any thread. See docs/webviews.md ("FedCM"). The WebView backend has the
+  // entry points (fedcm_capabilities says where requests reach the handler:
+  // WKWebView, WebKitGTK); NULL on CEF and Winit.
   void (*set_fedcm_handler)(void* backend_data, laufey_fedcm_handler_fn handler,
                             void* user_data);
   // Answers REQUEST `id` once:

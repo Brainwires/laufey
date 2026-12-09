@@ -1068,6 +1068,131 @@ void TestLifecycle() {
   }
 }
 
+// The glue's message, at file scope (\" in raw strings).
+constexpr char kGlueGet[] =
+    R"({"op":"get","id":5,"origin":"https://rp.example",)"
+    R"("userActivation":false,"request":"{\"providers\":[{\"configURL\":)"
+    R"(\"https://accounts.idp.example/fedcm.json\",\"clientId\":\"rp1\"}]}"})";
+constexpr char kGlueGetActive[] =
+    R"({"op":"get","id":6,"origin":"https://rp.example",)"
+    R"("userActivation":true,"request":"{\"providers\":[{\"configURL\":)"
+    R"(\"https://accounts.idp.example/fedcm.json\",\"clientId\":\"rp1\"}],)"
+    R"(\"mode\":\"active\"}"})";
+constexpr char kGlueGetInactive[] =
+    R"({"op":"get","id":7,"origin":"https://rp.example",)"
+    R"("userActivation":false,"request":"{\"providers\":[{\"configURL\":)"
+    R"(\"https://accounts.idp.example/fedcm.json\",\"clientId\":\"rp1\"}],)"
+    R"(\"mode\":\"active\"}"})";
+constexpr char kGlueAbort5[] =
+    R"({"op":"abort","id":5,"origin":"https://rp.example"})";
+constexpr char kGlueAbort9[] =
+    R"({"op":"abort","id":9,"origin":"https://rp.example"})";
+
+void TestPageMessages() {
+  FedcmPageMessage m;
+  EXPECT(ParseFedcmPageMessage(kGlueGet, &m));
+  EXPECT(m.op == "get" && m.id == 5 && m.origin == kRp && !m.user_activation);
+  EXPECT(Has(m.request_json, "\"clientId\":\"rp1\""));
+  EXPECT(ParseFedcmPageMessage(kGlueAbort5, &m) && m.op == "abort");
+  for (const char* bad :
+       {"", "[]", R"({"op":"create","id":1,"origin":"x"})",
+        R"({"op":"get","id":1,"origin":"x"})", R"({"op":"abort","id":-1,)"
+                                                R"("origin":"x"})",
+        R"({"op":"abort","id":1})",
+        R"({"op":"abort","id":1,"origin":"x","userActivation":1})"}) {
+    FedcmPageMessage scratch;
+    EXPECT(!ParseFedcmPageMessage(bad, &scratch));
+  }
+
+  World w;
+  w.StandardIdp();
+  FedcmView view(w.Env());
+  FedcmCaller frame;
+  frame.window_id = 3;
+  frame.webview_id = 7;
+  frame.partition = "p1";
+  // The engine's origin must be the glue's, and not opaque.
+  Outcome o1, o2;
+  view.HandlePageMessage(kGlueGet, "https://other.example", frame, Into(&o1));
+  EXPECT(IsError(o1, "NotAllowedError"));
+  view.HandlePageMessage(kGlueGet, "null", frame, Into(&o2));
+  EXPECT(IsError(o2, "NotAllowedError"));
+  EXPECT(w.http->sent.empty());
+  // Activation comes from the glue's message (read in its world).
+  Outcome o3;
+  view.HandlePageMessage(kGlueGetInactive, kRp, frame, Into(&o3));
+  EXPECT(IsError(o3, "NotAllowedError"));
+  Outcome o4;
+  view.HandlePageMessage(kGlueGetActive, kRp, frame, Into(&o4));
+  EXPECT(view.HasPendingRequest());
+  view.Close();
+  EXPECT(IsError(o4, "NotAllowedError"));
+  // A request, an abort of another id (ignored), then of its own.
+  Outcome o5, a9, a5;
+  view.HandlePageMessage(kGlueGet, kRp, frame, Into(&o5));
+  w.Run();
+  EXPECT(Has(LastRequestJson(), "\"windowId\":3") &&
+         Has(LastRequestJson(), "\"partition\":\"p1\""));
+  view.HandlePageMessage(kGlueAbort9, kRp, frame, Into(&a9));
+  EXPECT(a9.calls == 1 && a9.json == "{}" && o5.calls == 0);
+  view.HandlePageMessage(kGlueAbort5, kRp, frame, Into(&a5));
+  EXPECT(a5.calls == 1 && IsError(o5, "AbortError"));
+  EXPECT(g_events.back().kind == LAUFEY_FEDCM_EVENT_CANCEL);
+}
+
+void TestCookies() {
+  FedcmUrl url;
+  EXPECT(ParseFedcmUrl("https://accounts.idp.example/fedcm/accounts", nullptr,
+                       false, &url));
+  auto cookie = [](const char* name, const char* domain, bool host_only,
+                   const char* path) {
+    FedcmCookie c;
+    c.name = name;
+    c.value = "v";
+    c.domain = domain;
+    c.host_only = host_only;
+    c.path = path;
+    c.cross_site = true;
+    return c;
+  };
+  std::vector<FedcmCookie> jar = {
+      cookie("a", ".idp.example", false, "/"),
+      cookie("b", "accounts.idp.example", true, "/fedcm"),
+      cookie("c", "idp.example", true, "/"),        // host-only elsewhere
+      cookie("d", ".other.example", false, "/"),    // another domain
+      cookie("e", ".idp.example", false, "/fed"),   // not a path prefix
+      cookie("f", ".dp.example", false, "/"),       // not dot-aligned
+      cookie("g", ".idp.example", false, "/fedcm/accounts"),
+  };
+  FedcmCookie lax = cookie("lax", ".idp.example", false, "/");
+  lax.cross_site = false;
+  jar.push_back(lax);
+  FedcmCookie old = cookie("old", ".idp.example", false, "/");
+  old.expires_ms = 1000;
+  jar.push_back(old);
+  FedcmCookie later = cookie("later", ".idp.example", false, "/");
+  later.expires_ms = 5000;
+  jar.push_back(later);
+  FedcmCookie secure = cookie("s", ".idp.example", false, "/");
+  secure.secure = true;
+  jar.push_back(secure);
+  EXPECT(FedcmCookieHeader(jar, url, 2000) ==
+         "g=v; b=v; a=v; later=v; s=v");
+  // Secure cookies only over https (or loopback); nothing at all elsewhere.
+  FedcmUrl http;
+  EXPECT(ParseFedcmUrl("http://127.0.0.1:8080/a", nullptr, true, &http));
+  FedcmCookie ip = cookie("ip", "127.0.0.1", true, "/");
+  FedcmCookie ip_secure = ip;
+  ip_secure.name = "ips";
+  ip_secure.secure = true;
+  FedcmCookie ip_domain = cookie("ipd", ".0.0.1", false, "/");
+  EXPECT(FedcmCookieHeader({ip, ip_secure, ip_domain}, http, 0) ==
+         "ip=v; ips=v");
+  FedcmCookie split = cookie("x", ".idp.example", false, "/");
+  split.value = "1; y=2";
+  EXPECT(FedcmCookieHeader({split}, url, 0).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1083,6 +1208,8 @@ int main() {
   TestSigninNeeded();
   TestAssertion();
   TestLifecycle();
+  TestPageMessages();
+  TestCookies();
   SetFedcmHandler(nullptr, nullptr);
   EXPECT(!HasFedcmHandler());
   std::printf("fedcm_test: ok\n");

@@ -15,6 +15,7 @@
 #include "autofill_bridge_js.h"
 #include "laufey_autofill.h"
 #include "laufey_bridge_origin.h"
+#include "script_world_mac.h"
 
 namespace {
 
@@ -25,26 +26,11 @@ NSString* const kHandlerName = @"laufeyAutofill";
 // The associated object that holds a view's bridge.
 char kBridgeKey;
 
-std::string Utf8(NSString* s) {
-  const char* utf8 = s.UTF8String;
-  return utf8 ? std::string(utf8) : std::string();
-}
+using laufey_world_mac::FrameOrigin;
+using laufey_world_mac::Utf8;
 
 NSString* NS(const std::string& s) {
-  NSString* out = [[NSString alloc] initWithBytes:s.data()
-                                           length:s.size()
-                                         encoding:NSUTF8StringEncoding];
-  return out ?: @"null";
-}
-
-// The HTML serialization of a frame's security origin. WebKit reports a
-// scheme's default port as 0, and an opaque origin with no protocol.
-std::string OriginOf(WKSecurityOrigin* origin) {
-  if (!origin || origin.protocol.length == 0)
-    return laufey_common::kOpaqueOrigin;
-  return laufey_common::SerializeOrigin(
-      Utf8(origin.protocol), Utf8(origin.host),
-      origin.port > 0 ? static_cast<int>(origin.port) : -1);
+  return laufey_world_mac::NSFromUtf8(s, @"null");
 }
 
 }  // namespace
@@ -97,40 +83,25 @@ static NSHashTable* AllBridges() {
   if (self.injected || !view)
     return;
   self.injected = YES;
-  WKUserContentController* ucc = view.configuration.userContentController;
-  WKContentWorld* world = [WKContentWorld worldWithName:kWorldName];
-  [ucc addScriptMessageHandlerWithReply:self
-                           contentWorld:world
-                                   name:kHandlerName];
   // The hook's own world, every frame; WebKit names each message's frame,
   // so cross-origin frames run it too.
   NSString* source =
       [@(laufey_autofill::kAutofillJs) stringByAppendingString:@"(true);"];
-  [ucc addUserScript:
-           [[WKUserScript alloc]
-                 initWithSource:source
-                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-               forMainFrameOnly:NO
-                 inContentWorld:world]];
+  laufey_world_mac::InstallWorld(view, self, kWorldName, kHandlerName, source,
+                                 NO, nil);
 }
 
 - (void)documentCommitted {
   laufey_common::WithdrawAutofillEvents(_owner);
-  WKWebView* view = self.view;
-  NSString* url = view.URL.absoluteString;
-  _committed = url ? laufey_common::OriginOfUrl(Utf8(url)) : std::string();
+  _committed = laufey_world_mac::CommittedOrigin(self.view);
 }
 
 - (void)detach {
   laufey_common::WithdrawAutofillEvents(_owner);
   _committed.clear();
   WKWebView* view = self.view;
-  if (self.injected && view) {
-    [view.configuration.userContentController
-        removeScriptMessageHandlerForName:kHandlerName
-                             contentWorld:[WKContentWorld
-                                              worldWithName:kWorldName]];
-  }
+  if (self.injected && view)
+    laufey_world_mac::RemoveWorld(view, kWorldName, kHandlerName);
   self.injected = NO;
 }
 
@@ -163,7 +134,7 @@ static NSHashTable* AllBridges() {
   source.webview_id = _webviewId;
   source.has_partition = _hasPartition;
   source.partition = _partition;
-  source.origin = OriginOf(frame.securityOrigin);
+  source.origin = FrameOrigin(frame.securityOrigin);
   // The script's own origin must be the engine's: an opaque document, or
   // one the script misreads, is refused.
   if (source.origin == laufey_common::kOpaqueOrigin ||

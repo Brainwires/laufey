@@ -18,7 +18,7 @@ use crate::{api, ffi};
 /// Where the backend's FedCM runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FedcmSupport {
-  /// No FedCM here (CEF, Winit, iOS, or a backend that doesn't wire it).
+  /// No FedCM here (WebView2 for now, CEF, Winit, iOS).
   #[default]
   Unsupported,
   /// A page-world shim forwarding to the backend's isolated world

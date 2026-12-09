@@ -74,16 +74,20 @@ elseif(PLATFORM_MACOS)
   set(LAUFEY_SRCS_PLATFORM
     src/webview_macos.mm
     src/child_webview_mac.mm
+    src/script_world_mac.mm
     src/webauthn_bridge_mac.mm
     src/autofill_bridge_mac.mm
+    src/fedcm_bridge_mac.mm
     src/main_mac.mm
   )
 elseif(PLATFORM_LINUX)
   set(LAUFEY_SRCS_PLATFORM
     src/webview_linux.cc
     src/child_webview_linux.cc
+    src/script_world_linux.cc
     src/webauthn_bridge_linux.cc
     src/autofill_bridge_linux.cc
+    src/fedcm_bridge_linux.cc
     src/main_linux.cc
   )
 elseif(PLATFORM_WINDOWS)
@@ -236,6 +240,7 @@ elseif(PLATFORM_LINUX)
     add_executable(laufey_webauthn_bridge_gtk_test
       tests/webauthn_bridge_gtk_test.cc
       src/webauthn_bridge_linux.cc
+      src/script_world_linux.cc
     )
     target_include_directories(laufey_webauthn_bridge_gtk_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -250,6 +255,29 @@ elseif(PLATFORM_LINUX)
     target_compile_features(laufey_webauthn_bridge_gtk_test PRIVATE cxx_std_17)
     add_test(NAME laufey_webauthn_bridge_gtk_test
              COMMAND laufey_webauthn_bridge_gtk_test)
+
+    # FedCM in a real web view (the same display rule): the shim beside the
+    # WebAuthn bridge's in both orders, a stub IdP on loopback over http
+    # (the test-only switch), the fetches' cookies and Origin as the IdP
+    # saw them, the chooser's answers, AbortSignal.
+    add_executable(laufey_fedcm_gtk_test
+      tests/fedcm_gtk_test.cc
+      src/fedcm_bridge_linux.cc
+      src/webauthn_bridge_linux.cc
+      src/script_world_linux.cc
+    )
+    target_include_directories(laufey_fedcm_gtk_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${WEBKITGTK_INCLUDE_DIRS}
+      ${GTK_INCLUDE_DIRS}
+    )
+    target_link_libraries(laufey_fedcm_gtk_test PRIVATE
+      ${WEBKITGTK_LIBRARIES}
+      ${GTK_LIBRARIES}
+      laufey_backend_common
+    )
+    target_compile_features(laufey_fedcm_gtk_test PRIVATE cxx_std_17)
+    add_test(NAME laufey_fedcm_gtk_test COMMAND laufey_fedcm_gtk_test)
   endif()
 
 elseif(PLATFORM_WINDOWS)
