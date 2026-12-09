@@ -23,6 +23,9 @@
 //   document start (an event on `document` carrying it as relatedTarget,
 //   from whichever runs second), when no page script can listen yet. The
 //   shim captures every builtin it uses then; the page gets Promises.
+//   A get with `identity` and no `publicKey` goes to FedCM's shim
+//   (fedcm_bridge_js.h) when it offered itself at document start
+//   ("laufey-webauthn-ready" / "laufey-fedcm-offer", either order).
 //
 // The wire: the shim sets the element's data-request attribute to
 // {"op","id","mediation","publicKey"} (binary members base64url) and fires
@@ -113,6 +116,7 @@ inline constexpr char kWebAuthnShimJs[] =
   const TE = TypeError;
   const Ev = Event;
   const MEv = MouseEvent;
+  const CEvDetail = Object.getOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get;
   const StringC = String;
   const fromCharCode = String.fromCharCode;
   const charCodeAt = String.prototype.charCodeAt;
@@ -137,6 +141,17 @@ inline constexpr char kWebAuthnShimJs[] =
   }
   apply(addEventListener, doc, ['laufey-webauthn-glue', onGlue, true]);
   hello();
+
+  // --- FedCM's shim, if laufey installs one (fedcm_bridge_js.h) ---------------
+  let identityGet = null;
+  function onFedcmOffer(e) {
+    const fn = apply(CEvDetail, e, []);
+    if (identityGet || typeof fn !== 'function') return;
+    identityGet = fn;
+    apply(removeEventListener, doc, ['laufey-fedcm-offer', onFedcmOffer, true]);
+  }
+  apply(addEventListener, doc, ['laufey-fedcm-offer', onFedcmOffer, true]);
+  apply(dispatchEvent, doc, [new Ev('laufey-webauthn-ready')]);
 
   const pending = new MapC();
   let nextId = 1;
@@ -446,7 +461,13 @@ inline constexpr char kWebAuthnShimJs[] =
     defineProperty(container, name, { value: fn, writable: false, enumerable: true, configurable: false });
   }
   containerMethod('create', function (options) { return ceremony('create', options); });
-  containerMethod('get', function (options) { return ceremony('get', options); });
+  containerMethod('get', function (options) {
+    if (identityGet && options && typeof options === 'object' && options.publicKey === undefined &&
+        options.identity !== undefined && options.identity !== null) {
+      return identityGet(options);
+    }
+    return ceremony('get', options);
+  });
   containerMethod('store', function () {
     return Prom.reject(new DOMEx('Storing credentials is not supported.', 'NotSupportedError'));
   });

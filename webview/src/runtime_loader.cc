@@ -948,6 +948,28 @@ static int32_t Backend_AutofillRespond(void* data, uint64_t id,
     return backend->AutofillRespond(id, json);
   return LAUFEY_WEBVIEW_INVALID;
 }
+
+// FedCM, the browser role (API 68; laufey_fedcm.h).
+static uint32_t Backend_FedcmCapabilities(void* data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->FedcmCapabilities();
+  return LAUFEY_FEDCM_UNSUPPORTED;
+}
+
+static void Backend_SetFedcmHandler(void* data, laufey_fedcm_handler_fn handler,
+                                    void* user_data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->SetFedcmHandler(handler, user_data);
+}
+
+static int32_t Backend_FedcmRespond(void* data, uint64_t id, const char* json) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->FedcmRespond(id, json);
+  return LAUFEY_WEBVIEW_INVALID;
+}
 #endif
 
 static void Backend_Share(void* data, uint32_t window_id,
@@ -2394,6 +2416,11 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.autofill_capabilities = Backend_AutofillCapabilities;
   backend_api_.set_autofill_handler = Backend_SetAutofillHandler;
   backend_api_.autofill_respond = Backend_AutofillRespond;
+  // FedCM, the browser role (API 68): WKWebView and WebKitGTK
+  // (fedcm_capabilities says where it runs; unsupported on WebView2 for now).
+  backend_api_.set_fedcm_handler = Backend_SetFedcmHandler;
+  backend_api_.fedcm_respond = Backend_FedcmRespond;
+  backend_api_.fedcm_capabilities = Backend_FedcmCapabilities;
 #endif
 #if defined(__linux__) || defined(_WIN32) || \
     (defined(__APPLE__) && !TARGET_OS_IPHONE)

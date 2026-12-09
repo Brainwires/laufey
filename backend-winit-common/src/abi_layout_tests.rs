@@ -305,7 +305,10 @@ fn vtable_layout_matches_the_header() {
     webview_content_rules_blocked_count,
     autofill_capabilities,
     set_autofill_handler,
-    autofill_respond
+    autofill_respond,
+    set_fedcm_handler,
+    fedcm_respond,
+    fedcm_capabilities
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

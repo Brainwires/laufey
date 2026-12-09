@@ -8,8 +8,6 @@
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 
-#include <dlfcn.h>
-
 #include <cstring>
 #include <memory>
 #include <string>
@@ -20,6 +18,7 @@
 #include "laufey_webauthn_bridge.h"
 #include "laufey_webauthn_provider.h"
 #include "laufey_webauthn_session.h"
+#include "script_world_mac.h"
 #include "webauthn_bridge_js.h"
 
 namespace {
@@ -31,46 +30,11 @@ NSString* const kWorldName = @"laufey-webauthn";
 // The associated object that holds a view's bridge.
 char kBridgeKey;
 
-std::string Utf8(NSString* s) {
-  const char* utf8 = s.UTF8String;
-  return utf8 ? std::string(utf8) : std::string();
-}
+using laufey_world_mac::IsPublicSuffix;
+using laufey_world_mac::Utf8;
 
 NSString* NS(const std::string& s) {
-  NSString* out = [[NSString alloc] initWithBytes:s.data()
-                                           length:s.size()
-                                         encoding:NSUTF8StringEncoding];
-  return out ?: @"";
-}
-
-// The HTML serialization of a frame's security origin. WebKit reports a
-// scheme's default port as 0, and an opaque origin with no protocol.
-std::string OriginOf(WKSecurityOrigin* origin) {
-  if (!origin || origin.protocol.length == 0)
-    return laufey_common::kOpaqueOrigin;
-  return laufey_common::SerializeOrigin(
-      Utf8(origin.protocol), Utf8(origin.host),
-      origin.port > 0 ? static_cast<int>(origin.port) : -1);
-}
-
-// The Public Suffix List WebKit itself uses (CFNetwork's
-// _CFHostIsDomainTopLevel, looked up at run time; without it every domain
-// counts as one, so only the document's own host can be the RP ID). Any
-// single label is a public suffix (the list's "*" rule).
-bool IsPublicSuffix(const std::string& domain) {
-  using TopLevelFn = Boolean (*)(CFStringRef);
-  static TopLevelFn top_level = reinterpret_cast<TopLevelFn>(
-      dlsym(RTLD_DEFAULT, "_CFHostIsDomainTopLevel"));
-  if (domain.empty() || domain.find('.') == std::string::npos || !top_level)
-    return true;
-  CFStringRef cf = CFStringCreateWithBytes(
-      kCFAllocatorDefault, reinterpret_cast<const UInt8*>(domain.data()),
-      static_cast<CFIndex>(domain.size()), kCFStringEncodingUTF8, false);
-  if (!cf)
-    return true;
-  bool result = top_level(cf);
-  CFRelease(cf);
-  return result;
+  return laufey_world_mac::NSFromUtf8(s, @"");
 }
 
 // --- The fallthrough: AuthenticationServices
@@ -181,26 +145,12 @@ static NSHashTable* AllBridges() {
   if (self.injected || !view || !_session)
     return;
   self.injected = YES;
-  WKUserContentController* ucc = view.configuration.userContentController;
-  WKContentWorld* world = [WKContentWorld worldWithName:kWorldName];
-  [ucc addScriptMessageHandlerWithReply:self
-                           contentWorld:world
-                                   name:@(laufey_webauthn_gtk::
-                                              kWebAuthnHandler)];
-  // The glue: the bridge's own world, the main frame only.
-  [ucc addUserScript:
-           [[WKUserScript alloc]
-                 initWithSource:@(laufey_webauthn_gtk::kWebAuthnGlueJs)
-                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-               forMainFrameOnly:YES
-                 inContentWorld:world]];
-  // The page's navigator.credentials: the page world, the main frame only.
-  [ucc addUserScript:
-           [[WKUserScript alloc]
-                 initWithSource:@(laufey_webauthn_gtk::kWebAuthnShimJs)
-                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-               forMainFrameOnly:YES
-                 inContentWorld:[WKContentWorld pageWorld]]];
+  // The glue in the bridge's own world and the page's navigator.credentials
+  // in the page world, both the main frame only.
+  laufey_world_mac::InstallWorld(view, self, kWorldName,
+                                 @(laufey_webauthn_gtk::kWebAuthnHandler),
+                                 @(laufey_webauthn_gtk::kWebAuthnGlueJs), YES,
+                                 @(laufey_webauthn_gtk::kWebAuthnShimJs));
 }
 
 - (void)documentChanging {
@@ -215,11 +165,8 @@ static NSHashTable* AllBridges() {
   }
   WKWebView* view = self.view;
   if (self.injected && view) {
-    [view.configuration.userContentController
-        removeScriptMessageHandlerForName:
-            @(laufey_webauthn_gtk::kWebAuthnHandler)
-                             contentWorld:[WKContentWorld
-                                              worldWithName:kWorldName]];
+    laufey_world_mac::RemoveWorld(view, kWorldName,
+                                  @(laufey_webauthn_gtk::kWebAuthnHandler));
   }
   self.injected = NO;
 }
@@ -247,7 +194,7 @@ static NSHashTable* AllBridges() {
     return;
   }
   _session->HandleMessage(
-      text, OriginOf(frame.securityOrigin),
+      text, laufey_world_mac::FrameOrigin(frame.securityOrigin),
       [replyHandler](const std::string& json) { replyHandler(NS(json), nil); });
 }
 

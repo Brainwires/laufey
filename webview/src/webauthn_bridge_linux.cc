@@ -20,6 +20,7 @@
 #include "laufey_passkey.h"
 #include "laufey_webauthn_bridge.h"
 #include "laufey_webauthn_provider.h"
+#include "script_world_linux.h"
 #include "webauthn_bridge_js.h"
 
 namespace laufey_webauthn_gtk {
@@ -90,9 +91,7 @@ std::shared_ptr<Bridge> Lock(const Ticket& t) {
 
 void ReplyRaw(WebKitScriptMessageReply* reply, JSCContext* context,
               const std::string& text) {
-  JSCValue* value = jsc_value_new_string(context, text.c_str());
-  webkit_script_message_reply_return_value(reply, value);
-  g_object_unref(value);
+  laufey_world_gtk::ReplyNow(reply, context, text);
 }
 
 // Ends the active ceremony: `page_json` to the page (if any), the provider /
@@ -415,9 +414,7 @@ void OnLoadChanged(WebKitWebView* view, WebKitLoadEvent event, gpointer data) {
     case WEBKIT_LOAD_REDIRECTED:
       break;
     case WEBKIT_LOAD_COMMITTED: {
-      const char* uri = webkit_web_view_get_uri(view);
-      std::string origin =
-          uri ? laufey_common::OriginOfUrl(uri) : laufey_common::kOpaqueOrigin;
+      std::string origin = laufey_world_gtk::CommittedOrigin(view);
       if (b->active)
         FinishError(b, WebAuthnDomError::kNotAllowed, "the page changed");
       b->committed = origin;
@@ -444,11 +441,9 @@ void Teardown(gpointer data) {
   b->alive = false;
   if (b->active)
     Finish(b, nullptr);
-  if (b->message_handler)
-    g_signal_handler_disconnect(b->content_manager, b->message_handler);
   if (b->injected) {
-    webkit_user_content_manager_unregister_script_message_handler_in_world(
-        b->content_manager, kWebAuthnHandler, kWebAuthnWorld);
+    laufey_world_gtk::RemoveWorld(b->content_manager, kWebAuthnHandler,
+                                  kWebAuthnWorld, b->message_handler);
   }
   g_object_unref(b->content_manager);
   delete holder;
@@ -463,25 +458,12 @@ void Inject(const std::shared_ptr<Bridge>& b, std::shared_ptr<Bridge>* holder) {
   if (b->injected || !b->alive)
     return;
   b->injected = true;
-  std::string signal =
-      std::string("script-message-with-reply-received::") + kWebAuthnHandler;
-  b->message_handler = g_signal_connect(b->content_manager, signal.c_str(),
-                                        G_CALLBACK(OnMessage), holder);
-  webkit_user_content_manager_register_script_message_handler_with_reply(
-      b->content_manager, kWebAuthnHandler, kWebAuthnWorld);
-  // The glue: the bridge's own world, the top frame only.
-  WebKitUserScript* glue = webkit_user_script_new_for_world(
-      kWebAuthnGlueJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-      WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kWebAuthnWorld, nullptr,
-      nullptr);
-  webkit_user_content_manager_add_script(b->content_manager, glue);
-  webkit_user_script_unref(glue);
-  // The page's navigator.credentials: the page's world, the top frame only.
-  WebKitUserScript* shim = webkit_user_script_new(
-      kWebAuthnShimJs, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-      WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
-  webkit_user_content_manager_add_script(b->content_manager, shim);
-  webkit_user_script_unref(shim);
+  // The glue in the bridge's own world and the page's navigator.credentials
+  // in the page's world, both the top frame only.
+  b->message_handler = laufey_world_gtk::InstallWorld(
+      b->content_manager, kWebAuthnHandler, kWebAuthnWorld, kWebAuthnGlueJs,
+      WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, kWebAuthnShimJs,
+      G_CALLBACK(OnMessage), holder);
 }
 
 constexpr char kHolderKey[] = "laufey-webauthn-bridge";
@@ -489,13 +471,7 @@ constexpr char kHolderKey[] = "laufey-webauthn-bridge";
 }  // namespace
 
 bool IsPublicSuffix(const char* domain) {
-  if (!domain || !*domain)
-    return true;
-  // The list's "*" rule, which libsoup leaves out: any single label (an
-  // unknown TLD, "localhost") is a public suffix.
-  if (!std::strchr(domain, '.'))
-    return true;
-  return soup_tld_domain_is_public_suffix(domain);
+  return laufey_world_gtk::IsPublicSuffix(domain);
 }
 
 void Attach(WebKitWebView* view, WebKitUserContentManager* content_manager,

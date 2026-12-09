@@ -56,6 +56,7 @@
 
 #include "child_webview_mac.h"
 #include "autofill_bridge_mac.h"
+#include "fedcm_bridge_mac.h"
 #include "webauthn_bridge_mac.h"
 
 #include <algorithm>
@@ -1531,6 +1532,7 @@ WKWebView* OpenPopupWindow(ChildView* opener,
 - (void)webView:(WKWebView*)webView didCommitNavigation:(WKNavigation*)nav {
   laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   laufey_autofill_mac::DocumentCommitted((__bridge void*)webView);
+  laufey_fedcm_mac::DocumentCommitted((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId)) {
     SetLoad(v, "interactive", Utf8(webView.URL.absoluteString));
     // The history entry exists once the navigation commits: report the
@@ -1578,6 +1580,7 @@ WKWebView* OpenPopupWindow(ChildView* opener,
 - (void)webViewWebContentProcessDidTerminate:(WKWebView*)webView {
   laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   laufey_autofill_mac::DocumentCommitted((__bridge void*)webView);
+  laufey_fedcm_mac::DocumentCommitted((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId))
     SetLoad(v, "failed", Utf8(webView.URL.absoluteString), "failed",
             "the page's web content process ended");
@@ -2048,6 +2051,9 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   // The autofill hook (API 67; autofill_bridge_mac.h).
   laufey_autofill_mac::Attach((__bridge void*)view, window_id, id,
                               options.partition.c_str());
+  // FedCM, the browser role (API 68; fedcm_bridge_mac.h).
+  laufey_fedcm_mac::Attach((__bridge void*)view, window_id, id,
+                           options.partition.c_str());
   view.navigationDelegate = delegate;
   view.UIDelegate = delegate;
   if (!options.user_agent.empty())
@@ -2557,6 +2563,7 @@ bool CloseView(uint32_t id, bool close_popup_window) {
         removeScriptMessageHandlerForName:kContextMenuHandler];
     laufey_webauthn_mac::Detach((__bridge void*)v.view);
     laufey_autofill_mac::Detach((__bridge void*)v.view);
+    laufey_fedcm_mac::Detach((__bridge void*)v.view);
     [v.view stopLoading];
     v.view.navigationDelegate = nil;
     v.view.UIDelegate = nil;

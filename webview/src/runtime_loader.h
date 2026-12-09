@@ -685,6 +685,19 @@ class LaufeyBackend {
     return LAUFEY_WEBVIEW_INVALID;
   }
 
+  // --- FedCM, the browser role (API >= 68) ---
+  // WKWebView and WebKitGTK implement it (fedcm_bridge_*.h). Elsewhere
+  // (WebView2 for now) fedcm_capabilities is LAUFEY_FEDCM_UNSUPPORTED, a
+  // handler is accepted and never called, and every answer is INVALID.
+  virtual uint32_t FedcmCapabilities() {
+    return LAUFEY_FEDCM_UNSUPPORTED;
+  }
+  virtual void SetFedcmHandler(laufey_fedcm_handler_fn /*handler*/,
+                               void* /*user_data*/) {}
+  virtual int32_t FedcmRespond(uint64_t /*id*/, const char* /*json*/) {
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+
   // --- Platform authenticator (API >= 64) ---
   // The native window user verification is owned by, for `window_id` (not
   // 0): false when there is no such window. The default names none (macOS's

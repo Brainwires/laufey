@@ -1074,6 +1074,186 @@ answer the event can't take; the event still waits). Rust:
 `laufey::autofill_respond` → `Ok(())` or an `AutofillRespondError` (`Invalid`,
 `Refused`, `Unsupported`).
 
+## FedCM (the browser role)
+
+A page's `navigator.credentials.get({ identity: { providers: [...] } })` (FedCM)
+in a view is carried out by laufey, not by the engine: WKWebView and WebKitGTK
+have no FedCM, and WebView2 doesn't expose Chromium's to an embedder. laufey
+makes every request to the identity provider (IdP) itself, under FedCM's privacy
+rules, and the app, as the browser, only shows the account chooser:
+`set_fedcm_handler(handler, user_data)` (API 68; Rust
+`laufey::set_fedcm_handler`) receives each request and `fedcm_respond(id, json)`
+answers it. The app as an IdP is out of scope.
+
+**Where it runs.** `fedcm_capabilities()` (Rust `laufey::fedcm_capabilities`)
+answers `LAUFEY_FEDCM_UNSUPPORTED`, `_ISOLATED` (a page-world shim forwarding to
+laufey's isolated world: WKWebView, WebKitGTK) or `_MAIN_WORLD` (the same shim
+in the page's world: WebView2). There is no `LAUFEY_WEBVIEW_CAP_*` bit.
+
+| Backend                     | `fedcm_capabilities`                            |
+| --------------------------- | ----------------------------------------------- |
+| WebView, macOS (WKWebView)  | `ISOLATED` on macOS 11+                         |
+| WebView, Linux (WebKitGTK)  | `ISOLATED` on WebKitGTK 2.40+                   |
+| WebView, Windows (WebView2) | `UNSUPPORTED` (the main-world shim comes later) |
+| CEF, Winit                  | `UNSUPPORTED` (the entry points are NULL)       |
+
+On WKWebView and WebKitGTK the page gets `IdentityCredential` and
+`IdentityCredentialError`, and `navigator.credentials.get` with `identity`
+becomes laufey's request; every other `get` goes to the one that was there
+before, untouched: the engine's own on WKWebView, or the WebAuthn bridge's when
+it is installed (the two shims hand `identity` requests over at document start,
+whichever runs first). The shim runs in the top frame only (a sub-frame's
+`get({ identity })` is the engine's, which has no FedCM). It talks to glue in
+laufey's own script world, which adds what the page must not be able to say: its
+origin and `navigator.userActivation.isActive`, both read in that world. The
+RP's origin is still the engine's: WKWebView's
+`WKScriptMessage.frameInfo.securityOrigin` of a main-frame message, the origin
+WebKitGTK's top frame committed; the glue's must equal it. A navigation of the
+top frame ends a pending request.
+
+**The IdP's requests per engine.** Neither stores what the IdP sets (no cookie
+jar, `Set-Cookie` is never written back), caches, or follows a redirect. A
+credentialed request's `Cookie` header is built from the requesting view's own
+partition: the cookies whose domain and path match the URL, not expired,
+`Secure` ones only over https or to a loopback host, and only those the engine
+would send cross-site (FedCM's requests are cross-site from the RP's page).
+
+- WKWebView: an ephemeral `NSURLSession` per request (no cookie, cache or
+  credential storage; the delegate refuses redirects and stops the body past 1
+  MiB); the cookies are the view's `WKWebsiteDataStore.httpCookieStore`'s (the
+  partition's data store, the default one for a window's page), where
+  "cross-site" means no `SameSite=Lax` / `Strict` (WebKit sends an unspecified
+  `SameSite` cross-site).
+- WebKitGTK: a libsoup 3 `SoupSession` of the view's own (no cookie jar or
+  cache; `SOUP_MESSAGE_NO_REDIRECT`; the body read in chunks up to 1 MiB); the
+  cookies come from `webkit_cookie_manager_get_cookies` on the view's
+  `WebKitWebContext` (the partition's), `SameSite=None` only.
+
+### The contract
+
+1. **Engine facts only.** The relying party (RP) is the requesting frame's
+   origin as the engine reports it, never page data: a secure, non-opaque
+   origin, the view's top-level document (or, in the core, a same-origin frame;
+   the engines run the shim in the top frame only, and a cross-origin iframe
+   rejects `NotAllowedError`). `mode: "active"` needs transient user activation.
+   One request per view at a time (a second rejects `NotAllowedError`). Without
+   a handler a request rejects `NotAllowedError` before anything is fetched.
+2. **A strict request.** Exactly one provider; `configURL` an https URL;
+   `clientId` a non-empty string of at most 256 bytes; `nonce`, `loginHint` and
+   `domainHint` strings of at most 256 bytes; `params` at most 4 KiB of JSON.
+   Anything else is a `TypeError` (more than one provider, or
+   `mediation:
+   "conditional"`, is `NotSupportedError`).
+3. **laufey's fetches.** Every request carries `Sec-Fetch-Dest: webidentity` and
+   `Accept: application/json`, never a `Referer`; a redirect is refused, each
+   request gives up after 10 s, a body over 1 MiB is refused, and a response
+   must be JSON (a JSON MIME type). Cookies come from the requesting view's
+   partition and are never written back. In order:
+   - the **well-known file**
+     `https://<eTLD+1 of configURL>/.well-known/web-identity`, uncredentialed,
+     no `Origin`: its `provider_urls` must be exactly `[configURL]`, or it names
+     `accounts_endpoint` and `login_url` and the config must use exactly those.
+     It is skipped when the RP and the IdP are same-site (FedCM: no privacy gain
+     there). eTLD+1 uses the engine's Public Suffix List, the one the WebAuthn
+     bridge's RP ID check uses;
+   - the **config** (`configURL`), uncredentialed, no `Origin`:
+     `accounts_endpoint`, `id_assertion_endpoint` and `login_url` are required,
+     and every endpoint must be same-origin with `configURL`;
+   - the **accounts**, credentialed (the IdP's cookies), no `Origin`, no client
+     id: the IdP doesn't learn the RP before the user picks an account. Every
+     account needs an `id` (unique) and something to show (`name`, `email`,
+     `tel` or `username`), or the list is refused. `loginHint`, `domainHint`
+     (`"any"`: any account with domain hints) and the config's `account_label`
+     filter them;
+   - the **client metadata** (when the config names an endpoint),
+     uncredentialed, `Origin` = the RP, `?client_id=`: the RP's privacy policy
+     and terms of service links. A failure here only leaves them out.
+4. **The chooser.** The handler gets a `REQUEST` event (below). Failing any of
+   the steps above rejects the page's promise with `NetworkError` after a random
+   delay of up to 10 s, whichever step it was, so a page can't tell which one
+   failed or whether the user has an account; the app is never asked.
+5. **The ID assertion.** After the app picks an account: a credentialed `POST`
+   to `id_assertion_endpoint` with `Origin` = the RP and a form body
+   (`client_id`, `nonce` when given, `account_id`, `disclosure_text_shown`,
+   `is_auto_selected=false`, `params` when given). The response must allow the
+   RP by CORS (`Access-Control-Allow-Origin` exactly the RP's origin and
+   `Access-Control-Allow-Credentials: true`), else `NetworkError`. `{"token"}`
+   resolves the page's promise with an `IdentityCredential` (`token`,
+   `isAutoSelected: false`, `configURL`); `{"error": {"code", "url"}}` (or a
+   failed status) rejects `IdentityCredentialError` with them (`url` only when
+   same-site with the endpoint). `continue_on` is not supported yet
+   (`NetworkError`).
+
+Phase 1 never signs in without the app: `mediation: "silent"` rejects
+`NetworkError`, and `"optional"` always asks. `IdentityCredential.disconnect()`,
+`continue_on` and the Login Status API come later.
+
+### Events and answers
+
+Events (`kind` `LAUFEY_FEDCM_EVENT_REQUEST` or `_CANCEL`) arrive on the UI
+thread; the handler returns promptly and answers later from any thread. Every
+event starts with `{"id": <n>`.
+
+```json
+{
+  "id": 4,
+  "kind": "choose",
+  "webviewId": 7,
+  "windowId": 3,
+  "partition": "work",
+  "rp": { "origin": "https://rp.example", "topOrigin": "https://rp.example" },
+  "idp": {
+    "configURL": "https://accounts.idp.example/fedcm.json",
+    "origin": "https://accounts.idp.example",
+    "name": "IdP",
+    "iconUrl": "https://cdn.idp.example/i.png",
+    "brandColor": "#123456",
+    "termsUrl": "https://rp.example/t",
+    "privacyUrl": "https://rp.example/p"
+  },
+  "mode": "passive",
+  "context": "signin",
+  "accounts": [
+    {
+      "id": "1",
+      "name": "Ann",
+      "email": "ann@x.example",
+      "givenName": "Ann",
+      "pictureUrl": "https://cdn.idp.example/a.png",
+      "returning": true,
+      "loginHints": ["ann"],
+      "domainHints": ["x.example"]
+    }
+  ]
+}
+```
+
+`returning` is true when the account's `approved_clients` names the RP's client
+id. `name`, `email`, `tel`, `username`, `givenName`, `pictureUrl`, the hints and
+the `idp` members besides `configURL` and `origin` appear only when the IdP gave
+them. laufey never fetches `pictureUrl` or `iconUrl`: an app that shows them
+fetches them itself, uncredentialed. Answer `{"accountId": "1"}` (one of the
+event's accounts; add `"disclosureTextShown": true` when the app showed the RP's
+terms and privacy links for a new account) or `{"cancel": true}` (the page gets
+`NotAllowedError`).
+
+With no matching account (none signed in at the IdP, or none matches the hints),
+the event is `"kind": "signin-needed"`, with `loginUrl` (the IdP's `login_url`
+with the page's `login_hint` / `domain_hint`) and `canRetry` instead of
+`accounts`. The app may open `loginUrl` in a popup or tab (in the same
+partition, so the cookies land where the next fetch looks) and answer
+`{"retry": true}`: laufey fetches the accounts once more and sends a new
+`REQUEST`. A second `signin-needed` has `canRetry: false` and takes only
+`{"cancel": true}`.
+
+`fedcm_respond` answers once: it returns `LAUFEY_WEBVIEW_INVALID` for an id that
+isn't pending, a document that isn't a JSON object, or an answer the request
+doesn't take (an account it didn't offer, `retry` on a chooser); the request
+then stays pending. When a request ends unanswered (the page's `AbortSignal`, a
+navigation, the view closing) the handler gets `CANCEL` (`{"id": <n>}`).
+Removing the handler (`handler` NULL) rejects every pending request with
+`NotAllowedError`.
+
 ## Zoom, find, DevTools, context menu, print and clipboard
 
 Each is behind its `LAUFEY_WEBVIEW_CAP_*` bit; where it is not reported the call

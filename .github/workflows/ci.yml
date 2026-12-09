@@ -1467,7 +1467,21 @@ jobs:
           # laufey_platform_authenticator_mac_test's keys use the same
           # login keychain.
           LAUFEY_KEYS_TEST_REQUIRE: ${{ runner.os == 'macOS' && '1' || '' }}
-        run: ctest --test-dir webview/build --output-on-failure
+        # The WebKitGTK real-webview tests run in the next step, with a display.
+        run: ctest --test-dir webview/build --output-on-failure -E '_gtk_test$'
+
+      # The WebKitGTK bridges in a real web view (WebAuthn, FedCM) under Xvfb.
+      # LAUFEY_TEST_REQUIRE_DISPLAY=1: a test that can't get a display fails
+      # instead of skipping; --no-tests=error: so does one that wasn't built.
+      - name: WebKitGTK web view tests (Xvfb)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          xvfb-run -a env LAUFEY_TEST_REQUIRE_DISPLAY=1 \
+            ctest --test-dir webview/build \
+              -R '^laufey_(webauthn_bridge|fedcm)_gtk_test$' \
+              --no-tests=error --output-on-failure
 
       - name: Package
         shell: bash
