@@ -253,8 +253,9 @@ void OnCookies(GObject* source, GAsyncResult* result, gpointer data) {
 // The engine's FedcmHttp: a session of its own, the view's cookie manager.
 class GtkFedcmHttp : public laufey_common::FedcmHttp {
  public:
-  explicit GtkFedcmHttp(WebKitCookieManager* cookies)
-      : cookies_(cookies ? WEBKIT_COOKIE_MANAGER(g_object_ref(cookies))
+  GtkFedcmHttp(WebKitCookieManager* cookies, bool insecure_loopback)
+      : insecure_loopback_(insecure_loopback),
+        cookies_(cookies ? WEBKIT_COOKIE_MANAGER(g_object_ref(cookies))
                          : nullptr),
         session_(soup_session_new_with_options(
             "timeout",
@@ -278,13 +279,25 @@ class GtkFedcmHttp : public laufey_common::FedcmHttp {
       StartFetch(session_, request, "", std::move(done));
       return;
     }
+    // Tests only (AllowInsecureLoopbackForTesting): the IdP is http on a
+    // loopback host, and webkit_cookie_manager_get_cookies never returns a
+    // Secure cookie for an http URL, loopback included, while WebKit keeps a
+    // SameSite=None cookie only when it is Secure. So the store is asked for
+    // the https form of the URL (same host and path; cookies ignore the
+    // port), and FedcmCookieHeader then applies its own rules to the http
+    // URL (Secure allowed on loopback). With the switch off every IdP URL is
+    // https and the URL is asked as it is.
+    std::string lookup = request.url;
+    if (insecure_loopback_ && url.scheme == "http")
+      lookup = "https://" + url.host + url.path + url.query;
     auto* job = new CookieJob{SOUP_SESSION(g_object_ref(session_)), request,
                               url, std::move(done)};
-    webkit_cookie_manager_get_cookies(cookies_, request.url.c_str(), nullptr,
+    webkit_cookie_manager_get_cookies(cookies_, lookup.c_str(), nullptr,
                                       OnCookies, job);
   }
 
  private:
+  bool insecure_loopback_;
   WebKitCookieManager* cookies_;  // ref'd
   SoupSession* session_;
 };
@@ -294,8 +307,10 @@ laufey_common::FedcmEnv EnvFor(WebKitWebView* view) {
   WebKitWebsiteDataManager* data =
       context ? webkit_web_context_get_website_data_manager(context) : nullptr;
   laufey_common::FedcmEnv env;
+  env.allow_insecure_loopback = g_insecure_loopback.load();
   env.http = std::make_shared<GtkFedcmHttp>(
-      data ? webkit_website_data_manager_get_cookie_manager(data) : nullptr);
+      data ? webkit_website_data_manager_get_cookie_manager(data) : nullptr,
+      env.allow_insecure_loopback);
   env.post_delayed = [](uint32_t ms, std::function<void()> task) {
     // The default main context: the GTK thread, from any thread.
     g_timeout_add_full(
@@ -311,7 +326,6 @@ laufey_common::FedcmEnv EnvFor(WebKitWebView* view) {
   env.is_public = [](const std::string& d) {
     return laufey_world_gtk::IsPublicSuffix(d.c_str());
   };
-  env.allow_insecure_loopback = g_insecure_loopback.load();
   return env;
 }
 

@@ -307,6 +307,10 @@ void AddIdpCookies() {
                                     i == 0 ? "s1" : "x", "127.0.0.1", "/", -1);
     soup_cookie_set_same_site_policy(
         c, i == 0 ? SOUP_SAME_SITE_POLICY_NONE : SOUP_SAME_SITE_POLICY_LAX);
+    // WebKit refuses SameSite=None without Secure (as browsers do); Secure
+    // over loopback http is sent (FedcmCookieHeader treats loopback as secure).
+    if (i == 0)
+      soup_cookie_set_secure(c, TRUE);
     bool done = false;
     webkit_cookie_manager_add_cookie(
         cm, c, nullptr,

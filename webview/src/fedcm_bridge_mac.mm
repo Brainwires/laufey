@@ -221,6 +221,10 @@ class MacFedcmHttp : public laufey_common::FedcmHttp {
     }
     FedcmHttpRequest copy = request;
     auto held = std::make_shared<FedcmFetchDone>(std::move(done));
+    // Every cookie of the store, matched to the URL by FedcmCookieHeader (not
+    // by WebKit): a Secure cookie for an http loopback IdP (an e2e fixture)
+    // is therefore found, unlike WebKitGTK's per-URL lookup
+    // (fedcm_bridge_linux.cc).
     [cookies getAllCookies:^(NSArray<NSHTTPCookie*>* all) {
       int64_t now =
           static_cast<int64_t>([NSDate date].timeIntervalSince1970 * 1000.0);
