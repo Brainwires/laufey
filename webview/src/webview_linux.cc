@@ -24,6 +24,7 @@
 #include "laufey_single_instance.h"
 #include "laufey_bridge_origin.h"
 #include "laufey_committed_origin.h"
+#include "autofill_bridge_linux.h"
 #include "webauthn_bridge_linux.h"
 #include "laufey_downloads.h"
 #include "laufey_navigation_guard.h"
@@ -1425,6 +1426,17 @@ class WebKitGTKBackend : public LaufeyBackend {
   int32_t WebAuthnProviderRespond(uint64_t id, const char* json) override {
     return laufey_webauthn_gtk::Respond(id, json);
   }
+  // The autofill hook (API 67; autofill_bridge_linux.h).
+  uint32_t AutofillCapabilities() override {
+    return laufey_autofill_gtk::Capabilities();
+  }
+  void SetAutofillHandler(laufey_autofill_fn handler,
+                          void* user_data) override {
+    laufey_autofill_gtk::SetHandler(handler, user_data);
+  }
+  int32_t AutofillRespond(uint64_t id, const char* json) override {
+    return laufey_autofill_gtk::Respond(id, json);
+  }
 
   uint32_t PasskeyCapabilities() override {
     return laufey_common::PasskeyCapabilitiesLinux();
@@ -2396,6 +2408,9 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
     any_web_view_created_.store(true);
     // WebAuthn for the window's top frame (webauthn_bridge_linux.h).
     laufey_webauthn_gtk::Attach(webview, content_manager, window_id, 0);
+    // The autofill hook (API 67; autofill_bridge_linux.h): no partition.
+    laufey_autofill_gtk::Attach(webview, content_manager, window_id, 0,
+                                nullptr);
 
     g_signal_connect(webview, "script-dialog", G_CALLBACK(on_script_dialog),
                      nullptr);

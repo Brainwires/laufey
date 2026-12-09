@@ -73,6 +73,7 @@
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_webview_clear.h"
+#include "autofill_bridge_linux.h"
 #include "webauthn_bridge_linux.h"
 
 using laufey_common::WebViewOptions;
@@ -2256,6 +2257,9 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   g_object_ref_sink(view);
   // WebAuthn for the view's top frame (webauthn_bridge_linux.h).
   laufey_webauthn_gtk::Attach(view, content_manager, window_id, id);
+  // The autofill hook (API 67; autofill_bridge_linux.h).
+  laufey_autofill_gtk::Attach(view, content_manager, window_id, id,
+                              options.partition.c_str());
 
   WebKitSettings* settings = webkit_web_view_get_settings(view);
   if (!options.user_agent.empty())
