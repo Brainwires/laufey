@@ -54,6 +54,8 @@ set(LAUFEY_COMMON_SRCS
   src/webauthn_provider.cc
   src/webauthn_session.cc
   src/autofill.cc
+  src/fedcm.cc
+  src/fedcm_handler.cc
   src/window_state.cc
   src/io.cc
   src/shortcuts.cc
@@ -491,6 +493,18 @@ if(LAUFEY_BUILD_TESTS)
     Threads::Threads
   )
   add_test(NAME laufey_autofill_test COMMAND laufey_autofill_test)
+
+  # FedCM's browser role without an engine (laufey_fedcm.h): request
+  # validation, URLs and eTLD+1, the fetch pipeline over a fake HTTP client
+  # (headers, credentials, Origin, redirects, CORS, caps, same-origin
+  # endpoints, the well-known file, hints), the host's answers and the
+  # random rejection delay.
+  add_executable(laufey_fedcm_test tests/fedcm_test.cc)
+  target_link_libraries(laufey_fedcm_test PRIVATE
+    laufey_backend_common
+    Threads::Threads
+  )
+  add_test(NAME laufey_fedcm_test COMMAND laufey_fedcm_test)
 
   add_executable(laufey_quit_request_test tests/quit_request_test.cc)
   target_link_libraries(laufey_quit_request_test PRIVATE laufey_backend_common)

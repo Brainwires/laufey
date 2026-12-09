@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 67
+#define LAUFEY_API_VERSION 68
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1019,6 +1019,51 @@ typedef void (*laufey_passkey_result_fn)(void* user_data,
 // any thread).
 typedef void (*laufey_webauthn_provider_fn)(void* user_data, uint32_t kind,
                                             const char* event_json);
+
+// --- FedCM, the browser role (API >= 68) -----------------------------------
+//
+// A page's navigator.credentials.get({ identity }) in a web view: the backend
+// makes every request to the identity provider (IdP) itself, under FedCM's
+// privacy rules, and asks the app (the browser UI) only to show the account
+// chooser. See docs/webviews.md ("FedCM") for the contract.
+//
+// Event kinds the handler receives.
+#define LAUFEY_FEDCM_EVENT_REQUEST 0  // a request: answer it
+#define LAUFEY_FEDCM_EVENT_CANCEL 1   // a request ended unanswered
+// fedcm_capabilities: where the backend's FedCM runs.
+#define LAUFEY_FEDCM_UNSUPPORTED 0
+// A page-world shim forwarding to glue in the backend's isolated world
+// (WKWebView, WebKitGTK).
+#define LAUFEY_FEDCM_ISOLATED 1
+// The same shim in the page's own world (WebView2: no isolated world).
+#define LAUFEY_FEDCM_MAIN_WORLD 2
+
+// A FedCM event: `kind` LAUFEY_FEDCM_EVENT_*, `event_json` a NUL-terminated
+// UTF-8 JSON object valid only for the call (copy it). It always starts
+// {"id":<n>,...}.
+//
+// REQUEST, "kind":"choose" (show the accounts; answer with one):
+//   {"id","kind":"choose","webviewId","windowId","partition",
+//    "rp":{"origin","topOrigin"},
+//    "idp":{"configURL","origin","name"?,"iconUrl"?,"brandColor"?,
+//           "termsUrl"?,"privacyUrl"?},
+//    "mode":"passive"|"active","context":"signin"|"signup"|"use"|"continue",
+//    "accounts":[{"id","name"?,"email"?,"tel"?,"username"?,"givenName"?,
+//                 "pictureUrl"?,"returning":bool,"loginHints"?:[..],
+//                 "domainHints"?:[..]}]}
+// REQUEST, "kind":"signin-needed" (the IdP has no account for this request;
+// the app may open "loginUrl" in a popup or tab, then retry):
+//   {"id","kind":"signin-needed","webviewId","windowId","partition","rp",
+//    "idp","mode","context","loginUrl","canRetry":bool}
+// ("loginUrl" carries the page's login_hint / domain_hint; "canRetry" is
+// false once the one retry was used.)
+// CANCEL: {"id"} (the page aborted or navigated, the view closed).
+//
+// The backend never fetches "pictureUrl" or "iconUrl": the app fetches them,
+// uncredentialed, if it shows them. Called on the backend's UI thread; it
+// must return promptly (answer later, from any thread).
+typedef void (*laufey_fedcm_handler_fn)(void* user_data, uint32_t kind,
+                                        const char* event_json);
 
 // --- Platform authenticator: user verification and keys (API >= 64) --------
 //
@@ -4146,6 +4191,32 @@ struct laufey_backend_api {
   // from inside the handler. NULL where autofill_capabilities is.
   int32_t (*autofill_respond)(void* backend_data, uint64_t id,
                               const char* answer_json);
+
+  // --- FedCM, the browser role (API >= 68) ---------------------------------
+  //
+  // Registers the app's FedCM handler (`handler` NULL removes it; a request
+  // it hasn't answered then rejects NotAllowedError). Without a handler a
+  // page's FedCM request rejects NotAllowedError before anything is fetched.
+  // Any thread. See docs/webviews.md ("FedCM"). NULL where the backend has
+  // no FedCM (fedcm_capabilities says so).
+  void (*set_fedcm_handler)(void* backend_data, laufey_fedcm_handler_fn handler,
+                            void* user_data);
+  // Answers REQUEST `id` once:
+  //   "choose":        {"accountId":"<one of the event's accounts>",
+  //                     "disclosureTextShown"?: bool} | {"cancel":true}
+  //   "signin-needed": {"retry":true} (fetch the accounts again, once) |
+  //                    {"cancel":true}
+  // A cancel rejects the page's promise with NotAllowedError.
+  // LAUFEY_WEBVIEW_OK; LAUFEY_WEBVIEW_INVALID for an unknown (answered,
+  // cancelled) id, a document that isn't a JSON object, or an answer the
+  // request doesn't take (an account id it didn't offer, retry on a chooser):
+  // the request then stays pending. Any thread. NULL where set_fedcm_handler
+  // is.
+  int32_t (*fedcm_respond)(void* backend_data, uint64_t id,
+                           const char* answer_json);
+  // Where FedCM runs here: LAUFEY_FEDCM_UNSUPPORTED, _ISOLATED or
+  // _MAIN_WORLD. Any thread. NULL means unsupported.
+  uint32_t (*fedcm_capabilities)(void* backend_data);
 };
 
 #ifdef __cplusplus

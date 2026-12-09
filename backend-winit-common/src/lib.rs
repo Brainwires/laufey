@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 67;
+pub const LAUFEY_API_VERSION: u32 = 68;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1269,6 +1269,13 @@ pub struct LaufeyBackendApi {
   >,
   pub autofill_respond:
     Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> i32>,
+  // --- FedCM, the browser role (API >= 68); NULL on Winit, which has no web
+  // views.
+  pub set_fedcm_handler:
+    Option<unsafe extern "C" fn(*mut c_void, FedcmHandlerFn, *mut c_void)>,
+  pub fedcm_respond:
+    Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> i32>,
+  pub fedcm_capabilities: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -1297,6 +1304,9 @@ pub type WebViewClearDataFn =
 /// `laufey_webview_content_rules_fn` (API 66).
 pub type WebViewContentRulesFn =
   Option<unsafe extern "C" fn(*mut c_void, i32, i64, u32, *const c_char)>;
+/// `laufey_fedcm_handler_fn` (API 68).
+pub type FedcmHandlerFn =
+  Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char)>;
 
 /// `laufey_rect_t` (API 50).
 #[repr(C)]
@@ -2317,6 +2327,9 @@ pub fn create_api_base() -> LaufeyBackendApi {
     autofill_capabilities: None,
     set_autofill_handler: None,
     autofill_respond: None,
+    set_fedcm_handler: None,
+    fedcm_respond: None,
+    fedcm_capabilities: None,
   }
 }
 
