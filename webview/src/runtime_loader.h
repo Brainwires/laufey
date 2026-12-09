@@ -18,6 +18,7 @@
 #include "laufey_bridge_origin.h"
 #include "laufey_js_calls.h"
 #include "laufey_sync_call.h"
+#include "laufey_content_rules.h"
 #include "laufey_webview_clear.h"
 #include "scheme_exchange.h"
 #include "webview_value.h"
@@ -986,6 +987,39 @@ class LaufeyBackend {
     done(user_data, LAUFEY_WEBVIEW_UNSUPPORTED, LAUFEY_WEBVIEW_CLEAR_ALL,
          "this backend can't clear web view data");
   }
+  // API 66 (laufey.h webview_content_rules_*): the trampolines check the
+  // arguments and the LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING bit, parse the
+  // list (laufey_content_rules.h, off the caller's thread) and keep the
+  // assignments in ContentRules. WebViewContentRuleActions: the
+  // LAUFEY_CONTENT_RULE_* actions the engine enforces. Install (on the parse
+  // thread): install `list` as `identifier` (natively too, from `json`,
+  // where the engine compiles it itself), apply it where it is assigned and
+  // answer (FinishContentRulesAdd). Remove: the trampoline already took it
+  // out of ContentRules; drop it natively, apply, answer. Apply: every
+  // live view applies ContentRules' lists for it again (after a set). Any
+  // thread for all four.
+  virtual uint32_t WebViewContentRuleActions() {
+    return 0;
+  }
+  // Whether the engine evaluates with laufey's matcher (no native content
+  // blocker): the parsed lists keep their compiled triggers.
+  virtual bool WebViewContentRulesUseMatcher() {
+    return true;
+  }
+  virtual void WebViewContentRulesInstall(
+      const std::string& /*identifier*/,
+      std::shared_ptr<const laufey_common::ContentRuleList> /*list*/,
+      const std::string& /*json*/,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+    answer->Fail(LAUFEY_WEBVIEW_UNSUPPORTED,
+                 "this backend has no content blocking");
+  }
+  virtual void WebViewContentRulesRemove(
+      const std::string& /*identifier*/,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+    answer->Ok();
+  }
+  virtual void WebViewContentRulesApply() {}
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.
   virtual std::string MenuSnapshot(int32_t /*kind*/, uint32_t /*id*/) {

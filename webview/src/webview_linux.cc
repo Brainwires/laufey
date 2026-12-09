@@ -1647,6 +1647,23 @@ class WebKitGTKBackend : public LaufeyBackend {
   void WebViewClearData(const laufey_common::WebViewClearRequest& request,
                         laufey_webview_clear_data_fn done,
                         void* user_data) override;
+  uint32_t WebViewContentRuleActions() override {
+    return laufey_child_webview_linux::ContentRuleActions();
+  }
+  bool WebViewContentRulesUseMatcher() override {
+    return false;
+  }
+  void WebViewContentRulesInstall(
+      const std::string& identifier,
+      std::shared_ptr<const laufey_common::ContentRuleList> list,
+      const std::string& json,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) override;
+  void WebViewContentRulesRemove(
+      const std::string& identifier,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) override;
+  void WebViewContentRulesApply() override {
+    gtk_invoke_sync([] { laufey_child_webview_linux::ApplyContentRules(); });
+  }
   bool WebViewRestack(uint32_t window_id,
                       const std::vector<uint32_t>& bottom_to_top) override;
 
@@ -2681,6 +2698,43 @@ void WebKitGTKBackend::WebViewClearData(
       [&] { laufey_child_webview_linux::ClearData(request, done, user_data); });
   if (!ran)
     done(user_data, LAUFEY_WEBVIEW_FAILED, 0, "the event loop has ended");
+}
+
+// API 66: WebKitGTK compiles the JSON laufey validated; the list is
+// installed (ContentRules) and applied on the GTK thread, then answered.
+void WebKitGTKBackend::WebViewContentRulesInstall(
+    const std::string& identifier,
+    std::shared_ptr<const laufey_common::ContentRuleList> list,
+    const std::string& json,
+    std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+  bool ran = gtk_invoke_sync([&] {
+    std::string id = identifier;
+    laufey_child_webview_linux::CompileContentRules(
+        identifier, json,
+        [id, list, answer](int32_t status, const std::string& error) {
+          if (status != LAUFEY_WEBVIEW_OK) {
+            answer->Fail(status, error);
+            return;
+          }
+          if (!laufey_common::FinishContentRulesAdd(
+                  id, list, laufey_child_webview_linux::ContentRuleActions(),
+                  answer,
+                  [] { laufey_child_webview_linux::ApplyContentRules(); }))
+            // A new list over the limit: never applied, dropped again.
+            laufey_child_webview_linux::RemoveContentRules(id);
+        });
+  });
+  if (!ran)
+    answer->Fail(LAUFEY_WEBVIEW_FAILED, "the event loop has ended");
+}
+
+void WebKitGTKBackend::WebViewContentRulesRemove(
+    const std::string& identifier,
+    std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+  gtk_invoke_sync(
+      [&] { laufey_child_webview_linux::RemoveContentRules(identifier); });
+  // Off every view either way (ContentRules no longer has it).
+  answer->Ok();
 }
 
 void WebKitGTKBackend::Navigate(uint32_t window_id, const std::string& url) {

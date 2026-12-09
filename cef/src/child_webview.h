@@ -70,6 +70,11 @@ int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
 // thread; `done` fires exactly once (on the UI thread).
 void ClearData(const laufey_common::WebViewClearRequest& request,
                laufey_webview_clear_data_fn done, void* user_data);
+// API 66 (laufey.h webview_content_rules_*): the LAUFEY_CONTENT_RULE_*
+// actions laufey's matcher enforces here (all of them; WebSockets are not
+// seen). The views read ContentRules per request: nothing to apply. Any
+// thread.
+uint32_t ContentRuleActions();
 // The window is closing: close its views (each fires CLOSED).
 void CloseAllForWindow(uint32_t window_id);
 // The window is about to close (its CanClose, after the close-requested

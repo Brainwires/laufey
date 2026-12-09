@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 65;
+pub const LAUFEY_API_VERSION: u32 = 66;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1222,6 +1222,42 @@ pub struct LaufeyBackendApi {
       *mut c_void,
     ) -> i32,
   >,
+  // --- Content blocking (API >= 66); NULL on Winit, which has no web views.
+  pub webview_content_rule_actions:
+    Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+  pub webview_content_rules_add: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      WebViewContentRulesFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_content_rules_remove: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      WebViewContentRulesFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_content_rules_set: Option<
+    unsafe extern "C" fn(*mut c_void, u32, *const *const c_char, usize) -> i32,
+  >,
+  pub webview_content_rules_set_partition: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const *const c_char,
+      usize,
+    ) -> i32,
+  >,
+  pub webview_content_rules_allow_sites: Option<
+    unsafe extern "C" fn(*mut c_void, u32, *const *const c_char, usize) -> i32,
+  >,
+  pub webview_content_rules_blocked_count:
+    Option<unsafe extern "C" fn(*mut c_void, u32) -> i64>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -1247,6 +1283,9 @@ pub type WebViewCaptureFn = Option<
 /// `laufey_webview_clear_data_fn` (API 65).
 pub type WebViewClearDataFn =
   Option<unsafe extern "C" fn(*mut c_void, i32, u32, *const c_char)>;
+/// `laufey_webview_content_rules_fn` (API 66).
+pub type WebViewContentRulesFn =
+  Option<unsafe extern "C" fn(*mut c_void, i32, i64, u32, *const c_char)>;
 
 /// `laufey_rect_t` (API 50).
 #[repr(C)]
@@ -2257,6 +2296,13 @@ pub fn create_api_base() -> LaufeyBackendApi {
     default_browser_status: None,
     set_default_browser: None,
     webview_clear_data: None,
+    webview_content_rule_actions: None,
+    webview_content_rules_add: None,
+    webview_content_rules_remove: None,
+    webview_content_rules_set: None,
+    webview_content_rules_set_partition: None,
+    webview_content_rules_allow_sites: None,
+    webview_content_rules_blocked_count: None,
   }
 }
 

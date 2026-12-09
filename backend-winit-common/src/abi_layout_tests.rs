@@ -295,7 +295,14 @@ fn vtable_layout_matches_the_header() {
     key_list,
     default_browser_status,
     set_default_browser,
-    webview_clear_data
+    webview_clear_data,
+    webview_content_rule_actions,
+    webview_content_rules_add,
+    webview_content_rules_remove,
+    webview_content_rules_set,
+    webview_content_rules_set_partition,
+    webview_content_rules_allow_sites,
+    webview_content_rules_blocked_count
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

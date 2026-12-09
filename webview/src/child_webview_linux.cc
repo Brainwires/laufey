@@ -35,6 +35,15 @@
 // webkit_web_view_evaluate_javascript in the same world, which no page CSP
 // restricts and which returns a classic script's completion value (not
 // awaited).
+//
+// Content blocking (API 66): each rule list is compiled by
+// WebKitUserContentFilterStore (under the app data directory, else a
+// temporary directory) from the JSON laufey validated, and a view's user
+// content manager holds the WebKitUserContentFilters ContentRules assigns
+// it. A view with allowed sites holds variants of its lists, compiled on
+// demand: the JSON with a trailing if-domain "ignore-previous-rules" on
+// those sites (ContentRulesWithAllowedSites). No blocked count: WebKit
+// tells the embedder nothing per blocked request.
 
 #include "child_webview_linux.h"
 
@@ -53,11 +62,13 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "laufey_backend_common.h"
 #include "laufey_committed_origin.h"
+#include "laufey_content_rules.h"
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
@@ -69,6 +80,13 @@ using laufey_common::WebViewSinks;
 
 namespace laufey_child_webview_linux {
 namespace {
+
+// Content blocking (API 66): WebKitUserContentFilterStore (2.24).
+#if WEBKIT_CHECK_VERSION(2, 24, 0)
+#define LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS 1
+#else
+#define LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS 0
+#endif
 
 // call_async_javascript_function (with a script world) is WebKitGTK 2.40.
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
@@ -142,6 +160,9 @@ struct ChildView {
   bool key_reported = false;
   bool key_repeat = false;
   guint16 held_keycode = 0;
+  // Content blocking (API 66): the filters the content manager holds, as
+  // Filters() names with the generation they were added at ("" for none).
+  std::string content_rules;
 };
 
 // GTK thread only.
@@ -459,6 +480,215 @@ void OnDataCleared(GObject* source, GAsyncResult* result, gpointer data) {
     g_error_free(error);
   (*join)->End(message);
 }
+
+// --- Content blocking (API 66)
+// ------------------------------------------------------------------------
+
+#if LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
+
+// The compiled filters (strong references; GTK thread only): an installed
+// list under its identifier, and its variant for a view's allowed sites
+// under "<identifier>#<ContentAllowedSitesKey>".
+std::map<std::string, WebKitUserContentFilter*>& Filters() {
+  static auto* filters = new std::map<std::string, WebKitUserContentFilter*>();
+  return *filters;
+}
+
+// Each installed list's JSON, for its variants.
+std::map<std::string, std::string>& FilterSources() {
+  static auto* sources = new std::map<std::string, std::string>();
+  return *sources;
+}
+
+std::set<std::string>& PendingFilters() {
+  static auto* pending = new std::set<std::string>();
+  return *pending;
+}
+
+// Bumped whenever a filter is replaced or dropped: views apply again.
+uint64_t g_filters_generation = 0;
+
+WebKitUserContentFilterStore* FilterStore() {
+  static WebKitUserContentFilterStore* store = nullptr;
+  if (store)
+    return store;
+  std::string dir = laufey_common::AppDataSubdir("ContentFilters");
+  if (dir.empty()) {
+    if (gchar* tmp = g_dir_make_tmp("laufey-content-filters-XXXXXX", nullptr)) {
+      dir = tmp;
+      g_free(tmp);
+    }
+  }
+  if (!dir.empty())
+    store = webkit_user_content_filter_store_new(dir.c_str());
+  return store;
+}
+
+std::string FilterStoreId(const std::string& name) {
+  std::string id = name;
+  std::replace(id.begin(), id.end(), '#', '.');
+  return "laufey-content-rules." + id;
+}
+
+// `then` gets the filter (a reference it owns) or the error.
+using FilterSaved = std::function<void(WebKitUserContentFilter*, GError*)>;
+
+void OnFilterSaved(GObject* source, GAsyncResult* result, gpointer data) {
+  std::unique_ptr<FilterSaved> then(static_cast<FilterSaved*>(data));
+  GError* error = nullptr;
+  WebKitUserContentFilter* filter =
+      webkit_user_content_filter_store_save_finish(
+          WEBKIT_USER_CONTENT_FILTER_STORE(source), result, &error);
+  (*then)(filter, error);
+  if (error)
+    g_error_free(error);
+}
+
+void SaveNamed(const std::string& name, const std::string& source,
+               FilterSaved then) {
+  WebKitUserContentFilterStore* store = FilterStore();
+  if (!store) {
+    then(nullptr, nullptr);
+    return;
+  }
+  GBytes* bytes = g_bytes_new(source.data(), source.size());
+  webkit_user_content_filter_store_save(store, FilterStoreId(name).c_str(),
+                                        bytes, nullptr, OnFilterSaved,
+                                        new FilterSaved(std::move(then)));
+  g_bytes_unref(bytes);
+}
+
+void SetFilter(const std::string& name, WebKitUserContentFilter* filter) {
+  auto it = Filters().find(name);
+  if (it != Filters().end())
+    webkit_user_content_filter_unref(it->second);
+  Filters()[name] = filter;
+  ++g_filters_generation;
+}
+
+void DropNamed(const std::string& name) {
+  auto it = Filters().find(name);
+  if (it == Filters().end())
+    return;
+  webkit_user_content_filter_unref(it->second);
+  Filters().erase(it);
+  ++g_filters_generation;
+  if (WebKitUserContentFilterStore* store = FilterStore())
+    webkit_user_content_filter_store_remove(store, FilterStoreId(name).c_str(),
+                                            nullptr, nullptr, nullptr);
+}
+
+void DropVariants(const std::string& identifier) {
+  std::string prefix = identifier + "#";
+  std::vector<std::string> names;
+  for (const auto& [name, filter] : Filters()) {
+    if (name.compare(0, prefix.size(), prefix) == 0)
+      names.push_back(name);
+  }
+  for (const std::string& name : names)
+    DropNamed(name);
+}
+
+void ApplyAll();
+
+void CompileVariant(const std::string& identifier, const std::string& key,
+                    const std::vector<std::string>& sites) {
+  std::string name = identifier + "#" + key;
+  auto source = FilterSources().find(identifier);
+  if (source == FilterSources().end() || PendingFilters().count(name))
+    return;
+  PendingFilters().insert(name);
+  SaveNamed(name,
+            laufey_common::ContentRulesWithAllowedSites(source->second, sites),
+            [name, identifier](WebKitUserContentFilter* filter, GError* error) {
+              PendingFilters().erase(name);
+              // Replaced or removed meanwhile: a stale variant stays out.
+              if (filter && FilterSources().count(identifier)) {
+                SetFilter(name, filter);
+              } else {
+                if (filter)
+                  webkit_user_content_filter_unref(filter);
+                if (error)
+                  g_warning(
+                      "laufey: WebKitGTK could not compile a rule list for a "
+                      "web view's allowed sites: %s",
+                      error->message);
+              }
+              ApplyAll();
+            });
+}
+
+// The view's content manager holds the filters ContentRules assigns it now,
+// in order: for a view with allowed sites, their variants (until one is
+// compiled, the list itself).
+void ApplyContentRulesTo(ChildView* v) {
+  laufey_common::ContentRules& rules = laufey_common::ContentRules::Instance();
+  std::vector<std::string> ids = rules.IdentifiersFor(v->id);
+  std::vector<std::string> sites;
+  std::string key;
+  if (!ids.empty()) {
+    sites = rules.AllowedSitesFor(v->id);
+    key = laufey_common::ContentAllowedSitesKey(sites);
+  }
+  std::vector<WebKitUserContentFilter*> filters;
+  std::string applied;
+  for (const std::string& id : ids) {
+    std::string name = id;
+    auto it = Filters().end();
+    if (!key.empty()) {
+      it = Filters().find(id + "#" + key);
+      if (it != Filters().end())
+        name = id + "#" + key;
+      else
+        CompileVariant(id, key, sites);
+    }
+    if (it == Filters().end())
+      it = Filters().find(id);
+    if (it != Filters().end()) {
+      filters.push_back(it->second);
+      applied += name + "\n";
+    }
+  }
+  if (!applied.empty())
+    applied += std::to_string(g_filters_generation);
+  if (applied == v->content_rules)
+    return;
+  webkit_user_content_manager_remove_all_filters(v->content_manager);
+  for (WebKitUserContentFilter* filter : filters)
+    webkit_user_content_manager_add_filter(v->content_manager, filter);
+  v->content_rules = applied;
+}
+
+// Every view applies again; variants no view uses any more are dropped.
+void ApplyAll() {
+  std::set<std::string> used;
+  for (auto& [id, v] : Views()) {
+    ApplyContentRulesTo(&v);
+    size_t start = 0;
+    while (start < v.content_rules.size()) {
+      size_t end = v.content_rules.find('\n', start);
+      if (end == std::string::npos)
+        break;
+      used.insert(v.content_rules.substr(start, end - start));
+      start = end + 1;
+    }
+  }
+  std::vector<std::string> stale;
+  for (const auto& [name, filter] : Filters()) {
+    if (name.find('#') != std::string::npos && !used.count(name) &&
+        !PendingFilters().count(name))
+      stale.push_back(name);
+  }
+  for (const std::string& name : stale)
+    DropNamed(name);
+}
+
+#else  // !LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
+
+void ApplyContentRulesTo(ChildView*) {}
+void ApplyAll() {}
+
+#endif  // LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
 
 // --- Placement
 // ------------------------------------------------------------------
@@ -1890,7 +2120,66 @@ uint32_t Capabilities() {
   caps |= laufey_webauthn_gtk::Capabilities();
   // webkit_website_data_manager_clear on the partition's context (API 65).
   caps |= LAUFEY_WEBVIEW_CAP_CLEAR_DATA;
+#if LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
+  // WebKitUserContentFilterStore + the views' content managers (API 66).
+  caps |= LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING;
+#endif
   return caps;
+}
+
+uint32_t ContentRuleActions() {
+#if LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
+  // WebKit's own content blocker: every action laufey accepts.
+  return LAUFEY_CONTENT_RULE_ALL;
+#else
+  return 0;
+#endif
+}
+
+void CompileContentRules(
+    const std::string& identifier, const std::string& json,
+    std::function<void(int32_t, const std::string&)> then) {
+#if LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
+  SaveNamed(
+      identifier, json,
+      [identifier, json, then](WebKitUserContentFilter* filter, GError* error) {
+        if (filter) {
+          // A new list: its old variants are stale.
+          DropVariants(identifier);
+          SetFilter(identifier, filter);
+          FilterSources()[identifier] = json;
+          then(LAUFEY_WEBVIEW_OK, "");
+          return;
+        }
+        bool invalid =
+            error && error->domain == WEBKIT_USER_CONTENT_FILTER_ERROR &&
+            error->code == WEBKIT_USER_CONTENT_FILTER_ERROR_INVALID_SOURCE;
+        std::string why = error && error->message
+                              ? std::string(error->message)
+                              : std::string("no filter store");
+        then(invalid ? LAUFEY_WEBVIEW_INVALID : LAUFEY_WEBVIEW_FAILED,
+             "WebKitGTK could not compile the rule list: " + why);
+      });
+#else
+  (void)identifier;
+  (void)json;
+  then(LAUFEY_WEBVIEW_UNSUPPORTED, "this WebKitGTK has no content filters");
+#endif
+}
+
+void RemoveContentRules(const std::string& identifier) {
+#if LAUFEY_CHILD_WEBVIEW_CONTENT_FILTERS
+  FilterSources().erase(identifier);
+  DropVariants(identifier);
+  DropNamed(identifier);
+#else
+  (void)identifier;
+#endif
+  ApplyAll();
+}
+
+void ApplyContentRules() {
+  ApplyAll();
 }
 
 void ClearData(const laufey_common::WebViewClearRequest& request,
@@ -2016,6 +2305,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   v.bounds = options.bounds;
   v.visible = options.visible;
 
+  // Content blocking (API 66): the partition's lists before the first load
+  // (a popup's: OpenPopupWindow, which knows its opener).
+  if (!related) {
+    laufey_common::ContentRules::Instance().NoteView(id, options.partition);
+    ApplyContentRulesTo(&v);
+  }
+
   HookOverlay(overlay);
   // A gtk_widget_show_all of the window never reveals a hidden view.
   gtk_widget_set_no_show_all(GTK_WIDGET(view), TRUE);
@@ -2082,6 +2378,12 @@ GtkWidget* OpenPopupWindow(ChildView* opener, const std::string& url) {
   options.visible = false;  // until ready-to-show
   options.popup_window = true;
   WebKitWebView* view = MakeView(id, window_id, overlay, related, options);
+  // Content blocking (API 66): the opener's own lists and allowed sites, or
+  // the partition's lists.
+  laufey_common::ContentRules::Instance().NoteView(id, options.partition,
+                                                   opener_id);
+  if (ChildView* v = Find(id))
+    ApplyContentRulesTo(v);
   Emit(opener_id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
        laufey_common::WebViewPopupWindowJson(url, window_id, id));
   // "create" hands WebKit a floating reference; ours (MakeView's) stays.

@@ -61,6 +61,20 @@ int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
 // thread.
 void ClearData(const laufey_common::WebViewClearRequest& request,
                laufey_webview_clear_data_fn done, void* user_data);
+// API 66 (laufey.h webview_content_rules_*). The LAUFEY_CONTENT_RULE_*
+// actions WebKitGTK enforces (all of them from 2.24; any thread).
+// CompileContentRules compiles `json` (validated by laufey) with
+// WebKitUserContentFilterStore as `identifier` and keeps the filter; `then`
+// gets LAUFEY_WEBVIEW_OK, INVALID (WebKit refused it), FAILED or
+// UNSUPPORTED with why, on the GTK thread. RemoveContentRules drops the
+// filter (off every view) and its store entry. ApplyContentRules: each
+// view's content manager holds the filters ContentRules assigns it now.
+// GTK thread.
+uint32_t ContentRuleActions();
+void CompileContentRules(const std::string& identifier, const std::string& json,
+                         std::function<void(int32_t, const std::string&)> then);
+void RemoveContentRules(const std::string& identifier);
+void ApplyContentRules();
 // The window is closing: close its views (each fires CLOSED; a popup's view
 // leaves its window to the close under way).
 void CloseAllForWindow(uint32_t window_id);

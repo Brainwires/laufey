@@ -158,6 +158,16 @@ impl WebViewCapabilities {
   pub fn clear_data(&self) -> bool {
     self.0 & ffi::LAUFEY_WEBVIEW_CAP_CLEAR_DATA != 0
   }
+  /// The `webview_content_rules_*` functions work (API 66); which actions
+  /// are enforced: [`webview_content_rule_actions`].
+  pub fn content_blocking(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING != 0
+  }
+  /// [`WebView::content_blocked_count`] counts (API 66; WebView2 and CEF,
+  /// not WKWebView or WebKitGTK).
+  pub fn content_blocked_count(&self) -> bool {
+    self.0 & ffi::LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT != 0
+  }
   pub fn engine(&self) -> Option<WebViewEngine> {
     let raw = (self.0 & ffi::LAUFEY_WEBVIEW_ENGINE_MASK)
       >> ffi::LAUFEY_WEBVIEW_ENGINE_SHIFT;
@@ -1190,6 +1200,339 @@ fn webview_clear_data_with<F>(
   }
 }
 
+// --- Content blocking (API 66) ---------------------------------------------
+
+/// Content rule actions (`LAUFEY_CONTENT_RULE_*`); combine them with `|`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct ContentRuleActions(pub u32);
+
+impl ContentRuleActions {
+  /// `"block"`.
+  pub const BLOCK: Self = Self(ffi::LAUFEY_CONTENT_RULE_BLOCK);
+  /// `"block-cookies"`.
+  pub const BLOCK_COOKIES: Self = Self(ffi::LAUFEY_CONTENT_RULE_BLOCK_COOKIES);
+  /// `"css-display-none"`.
+  pub const CSS_DISPLAY_NONE: Self =
+    Self(ffi::LAUFEY_CONTENT_RULE_CSS_DISPLAY_NONE);
+  /// `"ignore-previous-rules"`.
+  pub const IGNORE_PREVIOUS_RULES: Self =
+    Self(ffi::LAUFEY_CONTENT_RULE_IGNORE_PREVIOUS_RULES);
+  /// `"make-https"`.
+  pub const MAKE_HTTPS: Self = Self(ffi::LAUFEY_CONTENT_RULE_MAKE_HTTPS);
+  pub const ALL: Self = Self(ffi::LAUFEY_CONTENT_RULE_ALL);
+
+  pub fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+  /// Whether every action of `other` is in `self`.
+  pub fn contains(self, other: Self) -> bool {
+    self.0 & other.0 == other.0
+  }
+}
+
+impl std::ops::BitOr for ContentRuleActions {
+  type Output = Self;
+  fn bitor(self, rhs: Self) -> Self {
+    Self(self.0 | rhs.0)
+  }
+}
+
+/// A content rule list call that failed: `code` is [`WebViewError::code`]'s
+/// (`"invalid"`, `"limit"`, `"unsupported"`, `"failed"`), `rule_index` the
+/// rule at fault when the list was refused because of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentRulesError {
+  pub code: &'static str,
+  pub rule_index: Option<usize>,
+  pub message: String,
+}
+
+/// The `LAUFEY_CONTENT_RULE_*` actions this backend's engine enforces
+/// (empty: none, or no content blocking).
+pub fn webview_content_rule_actions() -> ContentRuleActions {
+  content_rule_actions_with(api())
+}
+
+fn content_rule_actions_with(api: &LaufeyBackendApi) -> ContentRuleActions {
+  match api.webview_content_rule_actions {
+    Some(f) => ContentRuleActions(unsafe { f(api.backend_data) }),
+    None => ContentRuleActions(0),
+  }
+}
+
+type ContentRulesCallback =
+  Box<dyn FnOnce(Result<ContentRuleActions, ContentRulesError>) + Send>;
+
+unsafe extern "C" fn content_rules_trampoline(
+  user_data: *mut c_void,
+  status: i32,
+  rule_index: i64,
+  unenforced: u32,
+  error: *const c_char,
+) {
+  if user_data.is_null() {
+    return;
+  }
+  // SAFETY: the box made in content_rules_call; the backend fires it once.
+  let cb = unsafe { Box::from_raw(user_data as *mut ContentRulesCallback) };
+  if status == ffi::LAUFEY_WEBVIEW_OK as i32 {
+    cb(Ok(ContentRuleActions(unenforced)));
+    return;
+  }
+  let message = if error.is_null() {
+    String::new()
+  } else {
+    unsafe { CStr::from_ptr(error) }
+      .to_string_lossy()
+      .into_owned()
+  };
+  cb(Err(ContentRulesError {
+    code: failure_code(status),
+    rule_index: usize::try_from(rule_index).ok(),
+    message,
+  }));
+}
+
+fn content_rules_error(code: &'static str, message: &str) -> ContentRulesError {
+  ContentRulesError {
+    code,
+    rule_index: None,
+    message: message.into(),
+  }
+}
+
+/// Compiles `json` (a Safari content-blocker rule list) and installs it as
+/// `identifier`, replacing a list of that name. `done` runs exactly once, on
+/// any thread: `Ok` with the actions the list uses that this engine does not
+/// enforce (kept, without effect), or a [`ContentRulesError`] (`"invalid"`
+/// with the rule at fault, `"limit"`, `"unsupported"`, `"failed"`). See
+/// docs/webviews.md ("Content blocking").
+pub fn webview_content_rules_add<F>(identifier: &str, json: &str, done: F)
+where
+  F: FnOnce(Result<ContentRuleActions, ContentRulesError>) + Send + 'static,
+{
+  content_rules_add_with(api(), identifier, json, done)
+}
+
+fn content_rules_add_with<F>(
+  api: &LaufeyBackendApi,
+  identifier: &str,
+  json: &str,
+  done: F,
+) where
+  F: FnOnce(Result<ContentRuleActions, ContentRulesError>) + Send + 'static,
+{
+  let Some(f) = api.webview_content_rules_add else {
+    done(Err(content_rules_error(
+      "unsupported",
+      "this backend has no content blocking",
+    )));
+    return;
+  };
+  let (Ok(id), Ok(text)) = (CString::new(identifier), CString::new(json))
+  else {
+    done(Err(content_rules_error(
+      "invalid",
+      "the identifier or the rule list contains a NUL byte",
+    )));
+    return;
+  };
+  let boxed: Box<ContentRulesCallback> = Box::new(Box::new(done));
+  let user_data = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      id.as_ptr(),
+      text.as_ptr(),
+      Some(content_rules_trampoline),
+      user_data,
+    )
+  };
+  refused(
+    status,
+    user_data,
+    "a bad identifier or a rule list too large",
+  );
+}
+
+// A refused call: the backend never calls `done`, so the box is still ours.
+fn refused(status: i32, user_data: *mut c_void, invalid: &str) {
+  if status == ffi::LAUFEY_WEBVIEW_OK as i32 {
+    return;
+  }
+  let cb = unsafe { Box::from_raw(user_data as *mut ContentRulesCallback) };
+  let message = if status == ffi::LAUFEY_WEBVIEW_INVALID as i32 {
+    invalid
+  } else {
+    "this backend has no content blocking"
+  };
+  cb(Err(content_rules_error(failure_code(status), message)));
+}
+
+/// Removes the list installed as `identifier` from every web view and
+/// partition. `done` runs exactly once, on any thread (`"invalid"`: no such
+/// list).
+pub fn webview_content_rules_remove<F>(identifier: &str, done: F)
+where
+  F: FnOnce(Result<(), ContentRulesError>) + Send + 'static,
+{
+  content_rules_remove_with(api(), identifier, done)
+}
+
+fn content_rules_remove_with<F>(
+  api: &LaufeyBackendApi,
+  identifier: &str,
+  done: F,
+) where
+  F: FnOnce(Result<(), ContentRulesError>) + Send + 'static,
+{
+  let Some(f) = api.webview_content_rules_remove else {
+    done(Err(content_rules_error(
+      "unsupported",
+      "this backend has no content blocking",
+    )));
+    return;
+  };
+  let Ok(id) = CString::new(identifier) else {
+    done(Err(content_rules_error(
+      "invalid",
+      "the identifier contains a NUL byte",
+    )));
+    return;
+  };
+  let wrapped: ContentRulesCallback = Box::new(move |r| done(r.map(|_| ())));
+  let user_data = Box::into_raw(Box::new(wrapped)) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      id.as_ptr(),
+      Some(content_rules_trampoline),
+      user_data,
+    )
+  };
+  refused(
+    status,
+    user_data,
+    "no rule list is installed under that name",
+  );
+}
+
+// `names` as C strings and the pointer array the ABI takes.
+fn c_strings(names: &[&str]) -> Option<(Vec<CString>, Vec<*const c_char>)> {
+  let owned = names
+    .iter()
+    .map(|n| CString::new(*n).ok())
+    .collect::<Option<Vec<_>>>()?;
+  let ptrs = owned.iter().map(|c| c.as_ptr()).collect();
+  Some((owned, ptrs))
+}
+
+fn status_result(status: i32) -> Result<(), WebViewError> {
+  if status == ffi::LAUFEY_WEBVIEW_OK as i32 {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
+  }
+}
+
+/// The lists web views of `partition` (`None`: `"webview:default"`) apply
+/// when they have none of their own, now and when created later; empty:
+/// none.
+pub fn webview_content_rules_set_partition(
+  partition: Option<&str>,
+  identifiers: &[&str],
+) -> Result<(), WebViewError> {
+  content_rules_set_partition_with(api(), partition, identifiers)
+}
+
+fn content_rules_set_partition_with(
+  api: &LaufeyBackendApi,
+  partition: Option<&str>,
+  identifiers: &[&str],
+) -> Result<(), WebViewError> {
+  let f = api
+    .webview_content_rules_set_partition
+    .ok_or(WebViewError::Unsupported)?;
+  let name =
+    CString::new(partition.unwrap_or("")).map_err(|_| WebViewError::Invalid)?;
+  let (_owned, ptrs) = c_strings(identifiers).ok_or(WebViewError::Invalid)?;
+  status_result(unsafe {
+    f(api.backend_data, name.as_ptr(), ptrs.as_ptr(), ptrs.len())
+  })
+}
+
+fn content_rules_set_with(
+  api: &LaufeyBackendApi,
+  webview_id: u32,
+  identifiers: Option<&[&str]>,
+) -> Result<(), WebViewError> {
+  let f = api
+    .webview_content_rules_set
+    .ok_or(WebViewError::Unsupported)?;
+  let Some(identifiers) = identifiers else {
+    // NULL with 0: the view follows its partition's lists again.
+    return status_result(unsafe {
+      f(api.backend_data, webview_id, std::ptr::null(), 0)
+    });
+  };
+  let (_owned, ptrs) = c_strings(identifiers).ok_or(WebViewError::Invalid)?;
+  status_result(unsafe {
+    f(api.backend_data, webview_id, ptrs.as_ptr(), ptrs.len())
+  })
+}
+
+fn content_rules_allow_sites_with(
+  api: &LaufeyBackendApi,
+  webview_id: u32,
+  hosts: &[&str],
+) -> Result<(), WebViewError> {
+  let f = api
+    .webview_content_rules_allow_sites
+    .ok_or(WebViewError::Unsupported)?;
+  let (_owned, ptrs) = c_strings(hosts).ok_or(WebViewError::Invalid)?;
+  status_result(unsafe {
+    f(api.backend_data, webview_id, ptrs.as_ptr(), ptrs.len())
+  })
+}
+
+fn content_blocked_count_with(
+  api: &LaufeyBackendApi,
+  webview_id: u32,
+) -> Option<u64> {
+  let f = api.webview_content_rules_blocked_count?;
+  u64::try_from(unsafe { f(api.backend_data, webview_id) }).ok()
+}
+
+impl WebView {
+  /// The content rule lists this view applies, in order (`Some(&[])`:
+  /// none), replacing what it applied; `None`: its partition's again
+  /// ([`webview_content_rules_set_partition`]). Next requests and documents
+  /// see it.
+  pub fn set_content_rules(
+    &self,
+    identifiers: Option<&[&str]>,
+  ) -> Result<(), WebViewError> {
+    content_rules_set_with(api(), self.id(), identifiers)
+  }
+
+  /// The sites (hosts, each with its subdomains) on whose pages none of
+  /// this view's rule lists act; empty: none. From the view's next
+  /// top-level navigation.
+  pub fn allow_content_rules_sites(
+    &self,
+    hosts: &[&str],
+  ) -> Result<(), WebViewError> {
+    content_rules_allow_sites_with(api(), self.id(), hosts)
+  }
+
+  /// The requests this view's rule lists blocked since its last top-level
+  /// navigation; `None` where the engine can't count them
+  /// ([`WebViewCapabilities::content_blocked_count`]) or the view is gone.
+  pub fn content_blocked_count(&self) -> Option<u64> {
+    content_blocked_count_with(api(), self.id())
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1907,5 +2250,257 @@ mod tests {
     );
     assert_eq!(since_millis(None), 0);
     assert_eq!(since_millis(Some(std::time::UNIX_EPOCH)), 0);
+  }
+
+  static LAST_SET: Mutex<(u32, Option<Vec<String>>)> = Mutex::new((0, None));
+
+  unsafe fn read_names(
+    names: *const *const c_char,
+    count: usize,
+  ) -> Vec<String> {
+    (0..count)
+      .map(|i| {
+        unsafe { CStr::from_ptr(*names.add(i)) }
+          .to_string_lossy()
+          .into_owned()
+      })
+      .collect()
+  }
+
+  unsafe extern "C" fn fake_rules_add(
+    _: *mut c_void,
+    identifier: *const c_char,
+    json: *const c_char,
+    done: Option<
+      unsafe extern "C" fn(*mut c_void, i32, i64, u32, *const c_char),
+    >,
+    user_data: *mut c_void,
+  ) -> i32 {
+    let id = unsafe { CStr::from_ptr(identifier) }.to_string_lossy();
+    let json = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+    let done = done.unwrap();
+    match id.as_ref() {
+      "bad" => return ffi::LAUFEY_WEBVIEW_INVALID as i32,
+      "rule" => {
+        let why = CString::new("rule 3: bad").unwrap();
+        unsafe {
+          done(
+            user_data,
+            ffi::LAUFEY_WEBVIEW_INVALID as i32,
+            3,
+            0,
+            why.as_ptr(),
+          )
+        };
+      }
+      "whole" => {
+        let why = CString::new("not JSON").unwrap();
+        unsafe {
+          done(
+            user_data,
+            ffi::LAUFEY_WEBVIEW_INVALID as i32,
+            -1,
+            0,
+            why.as_ptr(),
+          )
+        };
+      }
+      _ => {
+        assert_eq!(json, "[]");
+        unsafe {
+          done(
+            user_data,
+            ffi::LAUFEY_WEBVIEW_OK as i32,
+            -1,
+            ffi::LAUFEY_CONTENT_RULE_BLOCK_COOKIES,
+            std::ptr::null(),
+          )
+        };
+      }
+    }
+    ffi::LAUFEY_WEBVIEW_OK as i32
+  }
+
+  unsafe extern "C" fn fake_rules_remove(
+    _: *mut c_void,
+    identifier: *const c_char,
+    done: Option<
+      unsafe extern "C" fn(*mut c_void, i32, i64, u32, *const c_char),
+    >,
+    user_data: *mut c_void,
+  ) -> i32 {
+    if unsafe { CStr::from_ptr(identifier) }.to_bytes() == b"none" {
+      return ffi::LAUFEY_WEBVIEW_INVALID as i32;
+    }
+    unsafe {
+      done.unwrap()(
+        user_data,
+        ffi::LAUFEY_WEBVIEW_OK as i32,
+        -1,
+        0,
+        std::ptr::null(),
+      )
+    };
+    ffi::LAUFEY_WEBVIEW_OK as i32
+  }
+
+  unsafe extern "C" fn fake_rules_set(
+    _: *mut c_void,
+    webview_id: u32,
+    names: *const *const c_char,
+    count: usize,
+  ) -> i32 {
+    let list = (!names.is_null()).then(|| unsafe { read_names(names, count) });
+    *LAST_SET.lock().unwrap() = (webview_id, list);
+    if webview_id == 0 {
+      ffi::LAUFEY_WEBVIEW_CLOSED as i32
+    } else {
+      ffi::LAUFEY_WEBVIEW_OK as i32
+    }
+  }
+
+  unsafe extern "C" fn fake_rules_set_partition(
+    _: *mut c_void,
+    partition: *const c_char,
+    names: *const *const c_char,
+    count: usize,
+  ) -> i32 {
+    let p = unsafe { CStr::from_ptr(partition) }.to_string_lossy();
+    let list = unsafe { read_names(names, count) };
+    *LAST_SET.lock().unwrap() = (p.len() as u32, Some(list));
+    ffi::LAUFEY_WEBVIEW_OK as i32
+  }
+
+  unsafe extern "C" fn fake_blocked_count(_: *mut c_void, id: u32) -> i64 {
+    if id == 7 {
+      12
+    } else {
+      -1
+    }
+  }
+
+  unsafe extern "C" fn fake_rule_actions(_: *mut c_void) -> u32 {
+    ffi::LAUFEY_CONTENT_RULE_BLOCK | ffi::LAUFEY_CONTENT_RULE_MAKE_HTTPS
+  }
+
+  fn add(
+    api: &LaufeyBackendApi,
+    id: &str,
+    json: &str,
+  ) -> Result<ContentRuleActions, ContentRulesError> {
+    let (tx, rx) = mpsc::channel();
+    content_rules_add_with(api, id, json, move |r| {
+      let _ = tx.send(r);
+    });
+    rx.recv().unwrap()
+  }
+
+  fn remove(api: &LaufeyBackendApi, id: &str) -> Result<(), ContentRulesError> {
+    let (tx, rx) = mpsc::channel();
+    content_rules_remove_with(api, id, move |r| {
+      let _ = tx.send(r);
+    });
+    rx.recv().unwrap()
+  }
+
+  #[test]
+  fn content_rule_actions_match_the_header() {
+    assert_eq!(ContentRuleActions::ALL.0, 0x1f);
+    let all = ContentRuleActions::BLOCK
+      | ContentRuleActions::BLOCK_COOKIES
+      | ContentRuleActions::CSS_DISPLAY_NONE
+      | ContentRuleActions::IGNORE_PREVIOUS_RULES
+      | ContentRuleActions::MAKE_HTTPS;
+    assert_eq!(all, ContentRuleActions::ALL);
+    assert!(ContentRuleActions::default().is_empty());
+    assert!(all.contains(ContentRuleActions::BLOCK));
+    let caps = WebViewCapabilities(
+      ffi::LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING
+        | ffi::LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT,
+    );
+    assert!(caps.content_blocking() && caps.content_blocked_count());
+    assert!(!WebViewCapabilities(0).content_blocking());
+    assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING, 1 << 30);
+    assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT, 1 << 31);
+  }
+
+  #[test]
+  fn content_rules_calls() {
+    let none: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    assert_eq!(add(&none, "a", "[]").unwrap_err().code, "unsupported");
+    assert_eq!(remove(&none, "a").unwrap_err().code, "unsupported");
+    assert!(content_rule_actions_with(&none).is_empty());
+    assert_eq!(
+      content_rules_set_with(&none, 1, Some(&["a"][..])),
+      Err(WebViewError::Unsupported)
+    );
+    assert_eq!(content_blocked_count_with(&none, 7), None);
+
+    let mut api: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    api.webview_content_rule_actions = Some(fake_rule_actions);
+    api.webview_content_rules_add = Some(fake_rules_add);
+    api.webview_content_rules_remove = Some(fake_rules_remove);
+    api.webview_content_rules_set = Some(fake_rules_set);
+    api.webview_content_rules_set_partition = Some(fake_rules_set_partition);
+    api.webview_content_rules_allow_sites = Some(fake_rules_set);
+    api.webview_content_rules_blocked_count = Some(fake_blocked_count);
+
+    assert_eq!(
+      content_rule_actions_with(&api),
+      ContentRuleActions::BLOCK | ContentRuleActions::MAKE_HTTPS
+    );
+    assert_eq!(add(&api, "ok", "[]"), Ok(ContentRuleActions::BLOCK_COOKIES));
+    assert_eq!(
+      add(&api, "rule", "[]"),
+      Err(ContentRulesError {
+        code: "invalid",
+        rule_index: Some(3),
+        message: "rule 3: bad".into()
+      })
+    );
+    let whole = add(&api, "whole", "[]").unwrap_err();
+    assert_eq!((whole.code, whole.rule_index), ("invalid", None));
+    // Refused at once: the backend never calls back.
+    assert_eq!(add(&api, "bad", "[]").unwrap_err().code, "invalid");
+    assert_eq!(add(&api, "nul\0", "[]").unwrap_err().code, "invalid");
+    assert_eq!(remove(&api, "a"), Ok(()));
+    assert_eq!(remove(&api, "none").unwrap_err().code, "invalid");
+
+    assert_eq!(
+      content_rules_set_with(&api, 4, Some(&["a", "b"][..])),
+      Ok(())
+    );
+    assert_eq!(
+      *LAST_SET.lock().unwrap(),
+      (4, Some(vec!["a".to_string(), "b".to_string()]))
+    );
+    // None: NULL over the ABI (follow the partition).
+    assert_eq!(content_rules_set_with(&api, 4, None), Ok(()));
+    assert_eq!(*LAST_SET.lock().unwrap(), (4, None));
+    assert_eq!(
+      content_rules_set_with(&api, 0, Some(&[][..])),
+      Err(WebViewError::Closed)
+    );
+    assert_eq!(
+      content_rules_set_with(&api, 4, Some(&["n\0ul"][..])),
+      Err(WebViewError::Invalid)
+    );
+    assert_eq!(
+      content_rules_set_partition_with(&api, Some("p1"), &["x"]),
+      Ok(())
+    );
+    assert_eq!(*LAST_SET.lock().unwrap(), (2, Some(vec!["x".to_string()])));
+    assert_eq!(content_rules_set_partition_with(&api, None, &[]), Ok(()));
+    assert_eq!(*LAST_SET.lock().unwrap(), (0, Some(vec![])));
+    assert_eq!(
+      content_rules_allow_sites_with(&api, 9, &["example.com"]),
+      Ok(())
+    );
+    assert_eq!(
+      *LAST_SET.lock().unwrap(),
+      (9, Some(vec!["example.com".to_string()]))
+    );
+    assert_eq!(content_blocked_count_with(&api, 7), Some(12));
+    assert_eq!(content_blocked_count_with(&api, 8), None);
   }
 }

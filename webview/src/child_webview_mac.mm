@@ -33,6 +33,16 @@
 // in an inactive window. Hiding a focused view (and BLUR) makes the page view
 // the first responder: FOCUS false with its "reason", and no activation.
 //
+// Content blocking (API 66): each rule list is compiled by
+// WKContentRuleListStore (a store under the app data directory, else the
+// default one) from the JSON laufey validated, and a view's
+// WKUserContentController holds the WKContentRuleLists ContentRules assigns
+// it (ApplyContentRules swaps them when an assignment or a list changes). A
+// view with allowed sites holds variants of its lists, compiled on demand:
+// the JSON with a trailing if-domain "ignore-previous-rules" on those sites
+// (ContentRulesWithAllowedSites). No blocked count: WebKit tells the
+// embedder nothing per blocked request (public API).
+//
 // Evaluate runs WebViewEvalScript through callAsyncJavaScript in a content
 // world of its own. A page whose CSP refuses eval (it does in every world)
 // answers eval_blocked before anything ran; the script then runs through
@@ -54,10 +64,13 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "laufey_backend_common.h"
+#include "laufey_content_rules.h"
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
@@ -111,6 +124,10 @@ struct ChildView {
   bool find_match_case = false;
   int find_active = 0;
   uint64_t find_gen = 0;
+  // Content blocking (API 66): the lists the view's user content controller
+  // holds, as RuleLists() names with the generation they were added at
+  // ("" for none), so an unchanged view is left alone.
+  std::string content_rules;
 };
 
 // Main thread only.
@@ -706,6 +723,203 @@ NSSet<NSString*>* ClearDataTypes(uint32_t kinds) {
     [types unionSet:rest];
   }
   return types;
+}
+
+// --- Content blocking (API 66) ---------------------------------------------
+
+// The compiled lists (main thread only): an installed list under its
+// identifier, and its variant for a view's allowed sites under
+// "<identifier>#<ContentAllowedSitesKey>" (the list plus an
+// ignore-previous-rules rule on those sites).
+NSMutableDictionary<NSString*, WKContentRuleList*>* RuleLists() {
+  static NSMutableDictionary* lists = [NSMutableDictionary dictionary];
+  return lists;
+}
+
+// Each installed list's JSON, for its variants.
+std::map<std::string, std::string>& RuleSources() {
+  static auto* sources = new std::map<std::string, std::string>();
+  return *sources;
+}
+
+// The variants being compiled.
+std::set<std::string>& PendingVariants() {
+  static auto* pending = new std::set<std::string>();
+  return *pending;
+}
+
+// Bumped whenever a list object is replaced or dropped: views re-apply.
+uint64_t g_rules_generation = 0;
+
+// The store's identifier for a RuleLists() name.
+NSString* RuleStoreIdentifier(const std::string& name) {
+  std::string id = name;
+  std::replace(id.begin(), id.end(), '#', '.');
+  return NS("laufey-content-rules." + id);
+}
+
+// A store of laufey's own under the app data directory (its files are
+// replaced or removed with their lists), else WebKit's default store.
+WKContentRuleListStore* RuleStore() {
+  static WKContentRuleListStore* store = nil;
+  if (!store) {
+    std::string dir = laufey_common::AppDataSubdir("ContentRuleLists");
+    if (!dir.empty())
+      store = [WKContentRuleListStore
+          storeWithURL:[NSURL fileURLWithPath:NS(dir) isDirectory:YES]];
+    if (!store)
+      store = [WKContentRuleListStore defaultStore];
+  }
+  return store;
+}
+
+// Compiles `source` as RuleLists() name `name`; `then(list, error)` on the
+// main thread.
+void CompileNamed(const std::string& name, const std::string& source,
+                  std::function<void(WKContentRuleList*, NSError*)> then) {
+  NSString* text = [[NSString alloc] initWithBytes:source.data()
+                                            length:source.size()
+                                          encoding:NSUTF8StringEncoding];
+  auto done =
+      std::make_shared<std::function<void(WKContentRuleList*, NSError*)>>(
+          std::move(then));
+  if (!text) {
+    (*done)(nil, nil);
+    return;
+  }
+  [RuleStore() compileContentRuleListForIdentifier:RuleStoreIdentifier(name)
+                            encodedContentRuleList:text
+                                 completionHandler:^(WKContentRuleList* list,
+                                                     NSError* error) {
+                                   if ([NSThread isMainThread]) {
+                                     (*done)(list, error);
+                                     return;
+                                   }
+                                   dispatch_async(dispatch_get_main_queue(), ^{
+                                     (*done)(list, error);
+                                   });
+                                 }];
+}
+
+// Drops RuleLists() name `name` and its store entry.
+void DropNamed(const std::string& name) {
+  if (!RuleLists()[NS(name)])
+    return;
+  [RuleLists() removeObjectForKey:NS(name)];
+  ++g_rules_generation;
+  [RuleStore() removeContentRuleListForIdentifier:RuleStoreIdentifier(name)
+                                completionHandler:^(NSError*){
+                                }];
+}
+
+// Drops the allowed-site variants of `identifier`.
+void DropVariants(const std::string& identifier) {
+  std::string prefix = identifier + "#";
+  std::vector<std::string> names;
+  for (NSString* key in RuleLists()) {
+    std::string name = Utf8(key);
+    if (name.compare(0, prefix.size(), prefix) == 0)
+      names.push_back(name);
+  }
+  for (const std::string& name : names)
+    DropNamed(name);
+}
+
+void ApplyAll();
+
+// The variant of `identifier` for `sites` (`key` their name): compiled once,
+// then every view applies again.
+void CompileVariant(const std::string& identifier, const std::string& key,
+                    const std::vector<std::string>& sites) {
+  std::string name = identifier + "#" + key;
+  auto source = RuleSources().find(identifier);
+  if (source == RuleSources().end() || PendingVariants().count(name))
+    return;
+  PendingVariants().insert(name);
+  CompileNamed(
+      name, laufey_common::ContentRulesWithAllowedSites(source->second, sites),
+      [name, identifier](WKContentRuleList* list, NSError* error) {
+        PendingVariants().erase(name);
+        // The list may have been replaced or removed meanwhile: that drops
+        // its variants, and a stale one must not come back.
+        if (list && RuleSources().count(identifier)) {
+          RuleLists()[NS(name)] = list;
+          ++g_rules_generation;
+        } else if (error) {
+          std::cerr << "laufey: WebKit could not compile a rule list for a "
+                       "web view's allowed sites: "
+                    << Utf8(error.localizedDescription) << std::endl;
+        }
+        ApplyAll();
+      });
+}
+
+// The view's user content controller holds the lists ContentRules assigns
+// it now, in order: for a view with allowed sites, their variants (until a
+// variant is compiled, the list itself).
+void ApplyContentRulesTo(ChildView* v) {
+  laufey_common::ContentRules& rules = laufey_common::ContentRules::Instance();
+  std::vector<std::string> ids = rules.IdentifiersFor(v->id);
+  std::vector<std::string> sites;
+  std::string key;
+  if (!ids.empty()) {
+    sites = rules.AllowedSitesFor(v->id);
+    key = laufey_common::ContentAllowedSitesKey(sites);
+  }
+  std::vector<WKContentRuleList*> lists;
+  std::string applied;
+  for (const std::string& id : ids) {
+    WKContentRuleList* list = nil;
+    std::string name = id;
+    if (!key.empty()) {
+      list = RuleLists()[NS(id + "#" + key)];
+      if (list)
+        name = id + "#" + key;
+      else
+        CompileVariant(id, key, sites);
+    }
+    if (!list)
+      list = RuleLists()[NS(id)];
+    if (list) {
+      lists.push_back(list);
+      applied += name + "\n";
+    }
+  }
+  if (!applied.empty())
+    applied += std::to_string(g_rules_generation);
+  if (applied == v->content_rules)
+    return;
+  WKUserContentController* controller =
+      v->view.configuration.userContentController;
+  [controller removeAllContentRuleLists];
+  for (WKContentRuleList* list : lists)
+    [controller addContentRuleList:list];
+  v->content_rules = applied;
+}
+
+// Every view applies again; variants no view uses any more are dropped.
+void ApplyAll() {
+  std::set<std::string> used;
+  for (auto& [id, v] : Views()) {
+    ApplyContentRulesTo(&v);
+    size_t start = 0;
+    while (start < v.content_rules.size()) {
+      size_t end = v.content_rules.find('\n', start);
+      if (end == std::string::npos)
+        break;
+      used.insert(v.content_rules.substr(start, end - start));
+      start = end + 1;
+    }
+  }
+  std::vector<std::string> stale;
+  for (NSString* key in RuleLists()) {
+    std::string name = Utf8(key);
+    if (name.find('#') != std::string::npos && !used.count(name) &&
+        !PendingVariants().count(name))
+      stale.push_back(name);
+  }
+  for (const std::string& name : stale)
+    DropNamed(name);
 }
 
 // PNG / JPEG through ImageIO (no NSBitmapImageRep copy of the pixels).
@@ -1687,7 +1901,66 @@ uint32_t Capabilities() {
   caps |= laufey_webauthn_mac::Capabilities();
   // removeDataOfTypes:modifiedSince: on the partition's store (API 65).
   caps |= LAUFEY_WEBVIEW_CAP_CLEAR_DATA;
+  // WKContentRuleListStore + WKUserContentController (API 66).
+  caps |= LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING;
   return caps;
+}
+
+uint32_t ContentRuleActions() {
+  // WebKit's own content blocker: every action laufey accepts.
+  return LAUFEY_CONTENT_RULE_ALL;
+}
+
+void CompileContentRules(
+    const std::string& identifier, const std::string& json,
+    std::function<void(int32_t, const std::string&)> then) {
+  auto done =
+      std::make_shared<std::function<void(int32_t, const std::string&)>>(
+          std::move(then));
+  CompileNamed(
+      identifier, json,
+      [identifier, json, done](WKContentRuleList* list, NSError* error) {
+        if (list) {
+          // A new list: its old variants are stale (compiled again for the
+          // views that need them).
+          DropVariants(identifier);
+          RuleLists()[NS(identifier)] = list;
+          RuleSources()[identifier] = json;
+          ++g_rules_generation;
+          (*done)(LAUFEY_WEBVIEW_OK, "");
+          return;
+        }
+        std::string why =
+            error ? Utf8(error.localizedDescription) : std::string("not UTF-8");
+        bool invalid =
+            !error || ([error.domain isEqualToString:WKErrorDomain] &&
+                       error.code == WKErrorContentRuleListStoreCompileFailed);
+        (*done)(invalid ? LAUFEY_WEBVIEW_INVALID : LAUFEY_WEBVIEW_FAILED,
+                "WebKit could not compile the rule list: " + why);
+      });
+}
+
+void RemoveContentRules(const std::string& identifier,
+                        std::function<void()> then) {
+  RuleSources().erase(identifier);
+  DropVariants(identifier);
+  [RuleLists() removeObjectForKey:NS(identifier)];
+  ++g_rules_generation;
+  ApplyAll();
+  auto done = std::make_shared<std::function<void()>>(std::move(then));
+  [RuleStore()
+      removeContentRuleListForIdentifier:RuleStoreIdentifier(identifier)
+                       completionHandler:^(NSError*) {
+                         // Off every view already: a store file left behind
+                         // is replaced by the next list of that name.
+                         dispatch_async(dispatch_get_main_queue(), ^{
+                           (*done)();
+                         });
+                       }];
+}
+
+void ApplyContentRules() {
+  ApplyAll();
 }
 
 namespace {
@@ -1697,7 +1970,8 @@ namespace {
 // (its store, process pool and opener), else a new one for the partition.
 LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
                              WKWebViewConfiguration* base,
-                             const WebViewOptions& options) {
+                             const WebViewOptions& options,
+                             uint32_t opener_id) {
   WKWebViewConfiguration* config = base;
   if (!config) {
     config = [[WKWebViewConfiguration alloc] init];
@@ -1786,6 +2060,11 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   v.options = options;
   v.bounds = options.bounds;
   v.visible = options.visible;
+  // Content blocking (API 66): the partition's lists, or a popup's opener's
+  // own, before the first load.
+  laufey_common::ContentRules::Instance().NoteView(id, options.partition,
+                                                   opener_id);
+  ApplyContentRulesTo(&v);
   return view;
 }
 
@@ -1834,7 +2113,8 @@ WKWebView* OpenPopupWindow(ChildView* opener,
   options.bounds = {};
   options.visible = true;
   options.popup_window = true;
-  LaufeyChildWebView* view = MakeView(id, window_id, configuration, options);
+  LaufeyChildWebView* view =
+      MakeView(id, window_id, configuration, options, opener_id);
   Emit(opener_id, LAUFEY_WEBVIEW_EVENT_NEW_WINDOW,
        laufey_common::WebViewPopupWindowJson(url, window_id, id));
   // The window is built by a main-queue block CreateWindowEx queued: this one
@@ -1931,7 +2211,7 @@ uint32_t Create(uint32_t window_id, void* page_view_ptr,
     return 0;
   }
   @autoreleasepool {
-    LaufeyChildWebView* view = MakeView(id, window_id, nil, options);
+    LaufeyChildWebView* view = MakeView(id, window_id, nil, options, 0);
     AddToPage(Find(id), page_view);
     NSURL* url = [NSURL URLWithString:NS(options.url)];
     if (url)

@@ -471,6 +471,25 @@ class WKWebViewBackend : public LaufeyBackend {
   void WebViewClearData(const laufey_common::WebViewClearRequest& request,
                         laufey_webview_clear_data_fn done,
                         void* user_data) override;
+  uint32_t WebViewContentRuleActions() override {
+    return laufey_child_webview_mac::ContentRuleActions();
+  }
+  bool WebViewContentRulesUseMatcher() override {
+    return false;
+  }
+  void WebViewContentRulesInstall(
+      const std::string& identifier,
+      std::shared_ptr<const laufey_common::ContentRuleList> list,
+      const std::string& json,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) override;
+  void WebViewContentRulesRemove(
+      const std::string& identifier,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) override;
+  void WebViewContentRulesApply() override {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      laufey_child_webview_mac::ApplyContentRules();
+    });
+  }
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -2818,6 +2837,43 @@ void WKWebViewBackend::WebViewClearData(
   laufey_common::WebViewClearRequest copy = request;
   dispatch_async(dispatch_get_main_queue(), ^{
     laufey_child_webview_mac::ClearData(copy, done, user_data);
+  });
+}
+
+// API 66: WebKit compiles the JSON laufey validated; the list is installed
+// (ContentRules) and applied on the main thread, then answered.
+void WKWebViewBackend::WebViewContentRulesInstall(
+    const std::string& identifier,
+    std::shared_ptr<const laufey_common::ContentRuleList> list,
+    const std::string& json,
+    std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+  std::string id = identifier;
+  std::string source = json;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    laufey_child_webview_mac::CompileContentRules(
+        id, source,
+        [id, list, answer](int32_t status, const std::string& error) {
+          if (status != LAUFEY_WEBVIEW_OK) {
+            answer->Fail(status, error);
+            return;
+          }
+          if (!laufey_common::FinishContentRulesAdd(
+                  id, list, laufey_child_webview_mac::ContentRuleActions(),
+                  answer,
+                  [] { laufey_child_webview_mac::ApplyContentRules(); }))
+            // A new list over the limit: never applied, dropped again.
+            laufey_child_webview_mac::RemoveContentRules(id, [] {});
+        });
+  });
+}
+
+void WKWebViewBackend::WebViewContentRulesRemove(
+    const std::string& identifier,
+    std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+  std::string id = identifier;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    laufey_child_webview_mac::RemoveContentRules(id,
+                                                 [answer] { answer->Ok(); });
   });
 }
 

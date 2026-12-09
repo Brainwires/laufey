@@ -69,6 +69,7 @@ set(LAUFEY_COMMON_SRCS
   src/title_bar.cc
   src/webview.cc
   src/webview_clear.cc
+  src/content_rules.cc
   src/overlay.cc
   src/quit_request.cc
   src/message_dialog.cc
@@ -472,6 +473,13 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_webview_clear_test tests/webview_clear_test.cc)
   target_link_libraries(laufey_webview_clear_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_webview_clear_test COMMAND laufey_webview_clear_test)
+
+  # Content blocking (API 66): Safari content-blocker rule lists parsed and
+  # evaluated by laufey's own matcher, the url-filter subset, the registry
+  # of installed lists (no OS API).
+  add_executable(laufey_content_rules_test tests/content_rules_test.cc)
+  target_link_libraries(laufey_content_rules_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_content_rules_test COMMAND laufey_content_rules_test)
 
   add_executable(laufey_quit_request_test tests/quit_request_test.cc)
   target_link_libraries(laufey_quit_request_test PRIVATE laufey_backend_common)
