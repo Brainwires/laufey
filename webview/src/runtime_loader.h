@@ -672,6 +672,19 @@ class LaufeyBackend {
     return LAUFEY_WEBVIEW_INVALID;
   }
 
+  // --- Autofill hook (API >= 67) ---
+  // WKWebView and WebKitGTK implement it (autofill_bridge_*.h). Elsewhere
+  // (WebView2 for now) autofill_capabilities is 0, a handler is accepted
+  // and never fires, and every answer is INVALID (no event is waiting).
+  virtual uint32_t AutofillCapabilities() {
+    return 0;
+  }
+  virtual void SetAutofillHandler(laufey_autofill_fn /*handler*/,
+                                  void* /*user_data*/) {}
+  virtual int32_t AutofillRespond(uint64_t /*id*/, const char* /*json*/) {
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+
   // --- Platform authenticator (API >= 64) ---
   // The native window user verification is owned by, for `window_id` (not
   // 0): false when there is no such window. The default names none (macOS's

@@ -53,6 +53,7 @@ set(LAUFEY_COMMON_SRCS
   src/webauthn_bridge.cc
   src/webauthn_provider.cc
   src/webauthn_session.cc
+  src/autofill.cc
   src/window_state.cc
   src/io.cc
   src/shortcuts.cc
@@ -480,6 +481,16 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_content_rules_test tests/content_rules_test.cc)
   target_link_libraries(laufey_content_rules_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_content_rules_test COMMAND laufey_content_rules_test)
+
+  # The autofill hook's engine-independent half (API 67): the script's
+  # messages, the event documents, the answers checked against their event,
+  # one answer per event, dropping (no OS API).
+  add_executable(laufey_autofill_test tests/autofill_test.cc)
+  target_link_libraries(laufey_autofill_test PRIVATE
+    laufey_backend_common
+    Threads::Threads
+  )
+  add_test(NAME laufey_autofill_test COMMAND laufey_autofill_test)
 
   add_executable(laufey_quit_request_test tests/quit_request_test.cc)
   target_link_libraries(laufey_quit_request_test PRIVATE laufey_backend_common)

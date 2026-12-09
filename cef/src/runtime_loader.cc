@@ -4066,6 +4066,23 @@ static int64_t Backend_WebViewContentRulesBlockedCount(void* data,
   return laufey_common::ContentRules::Instance().BlockedCount(webview_id);
 }
 
+// The autofill hook (API 67): not on CEF yet. autofill_capabilities is 0, a
+// handler is accepted and never fires, and no event is ever waiting for an
+// answer (the seam a CEF hook fills: its own script world per frame, see
+// docs/webviews.md "Autofill hook").
+static uint32_t Backend_AutofillCapabilities(void* /*data*/) {
+  return 0;
+}
+
+static void Backend_SetAutofillHandler(void* /*data*/,
+                                       laufey_autofill_fn /*handler*/,
+                                       void* /*user_data*/) {}
+
+static int32_t Backend_AutofillRespond(void* /*data*/, uint64_t /*id*/,
+                                       const char* /*json*/) {
+  return LAUFEY_WEBVIEW_INVALID;
+}
+
 // menu_snapshot (API 59). macOS reads AppKit's menus (runtime_loader_mac.mm);
 // Windows and Linux read window `id`'s Views menu bar (its buttons and the
 // CefMenuModels they drop, views_menu.cc) on the UI thread.
@@ -4466,6 +4483,10 @@ void RuntimeLoader::InitializeBackendApi() {
       Backend_WebViewContentRulesAllowSites;
   backend_api_.webview_content_rules_blocked_count =
       Backend_WebViewContentRulesBlockedCount;
+  // The autofill hook (API 67): reports unsupported for now.
+  backend_api_.autofill_capabilities = Backend_AutofillCapabilities;
+  backend_api_.set_autofill_handler = Backend_SetAutofillHandler;
+  backend_api_.autofill_respond = Backend_AutofillRespond;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

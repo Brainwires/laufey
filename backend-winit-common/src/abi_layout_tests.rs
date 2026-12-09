@@ -302,7 +302,10 @@ fn vtable_layout_matches_the_header() {
     webview_content_rules_set,
     webview_content_rules_set_partition,
     webview_content_rules_allow_sites,
-    webview_content_rules_blocked_count
+    webview_content_rules_blocked_count,
+    autofill_capabilities,
+    set_autofill_handler,
+    autofill_respond
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),
