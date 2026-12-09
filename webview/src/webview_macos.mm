@@ -34,6 +34,7 @@
 #include "laufey_system.h"
 #include "laufey_window.h"
 #include "child_webview_mac.h"
+#include "autofill_bridge_mac.h"
 #include "webauthn_bridge_mac.h"
 #include "init_script.h"
 #include "scheme_download.h"
@@ -219,6 +220,17 @@ class WKWebViewBackend : public LaufeyBackend {
   }
   int32_t WebAuthnProviderRespond(uint64_t id, const char* json) override {
     return laufey_webauthn_mac::Respond(id, json);
+  }
+  // The autofill hook (API 67; autofill_bridge_mac.h).
+  uint32_t AutofillCapabilities() override {
+    return laufey_autofill_mac::Capabilities();
+  }
+  void SetAutofillHandler(laufey_autofill_fn handler,
+                          void* user_data) override {
+    laufey_autofill_mac::SetHandler(handler, user_data);
+  }
+  int32_t AutofillRespond(uint64_t id, const char* json) override {
+    return laufey_autofill_mac::Respond(id, json);
   }
   void Share(uint32_t window_id, const laufey_common::ShareRequest& request,
              laufey_share_fn callback, void* user_data) override;
@@ -1638,6 +1650,9 @@ API_AVAILABLE(macos(11.3))
   laufey_common::MediaCaptureRequests::Instance().ForgetDocument(self.windowId);
   RuntimeLoader::GetInstance()->ForgetJsCallsOfDocument(self.windowId);
   laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
+  // The old document's autofill events go; sub-frames' topOrigin is the new
+  // document's (autofill_bridge_mac.h).
+  laufey_autofill_mac::DocumentCommitted((__bridge void*)webView);
 }
 
 // The main frame started a navigation: a WebAuthn ceremony of the page that
@@ -1887,6 +1902,7 @@ WKWebViewBackend::~WKWebViewBackend() {
         [state.webview.configuration.userContentController
             removeScriptMessageHandlerForName:@"laufey"];
         laufey_webauthn_mac::Detach((__bridge void*)state.webview);
+        laufey_autofill_mac::Detach((__bridge void*)state.webview);
       }
       // Detach the delegate: AppKit may keep an on-screen window alive past
       // this destructor, and its windowWillClose: would otherwise call back
@@ -1957,6 +1973,7 @@ void WKWebViewBackend::RemoveWindowState(uint32_t window_id) {
       [state.webview.configuration.userContentController
           removeScriptMessageHandlerForName:@"laufey"];
       laufey_webauthn_mac::Detach((__bridge void*)state.webview);
+      laufey_autofill_mac::Detach((__bridge void*)state.webview);
     }
     if (state.window) {
       [state.window setDelegate:nil];
@@ -2439,6 +2456,9 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
       webview.laufeyWindowId = window_id;
       // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
       laufey_webauthn_mac::Attach((__bridge void*)webview, window_id, 0);
+      // The autofill hook (API 67; autofill_bridge_mac.h): no partition.
+      laufey_autofill_mac::Attach((__bridge void*)webview, window_id, 0,
+                                  nullptr);
       // BackgroundThrottling::None: WebKit takes a page whose window is not
       // on screen (ordered out, minimized, covered) for an occluded one and
       // throttles it whatever the scheduling policy says; with occlusion

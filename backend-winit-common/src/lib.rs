@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 66;
+pub const LAUFEY_API_VERSION: u32 = 67;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1258,6 +1258,17 @@ pub struct LaufeyBackendApi {
   >,
   pub webview_content_rules_blocked_count:
     Option<unsafe extern "C" fn(*mut c_void, u32) -> i64>,
+  // --- Autofill hook (API >= 67); NULL on Winit, which has no web views.
+  pub autofill_capabilities: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+  pub set_autofill_handler: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+      *mut c_void,
+    ),
+  >,
+  pub autofill_respond:
+    Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> i32>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2303,6 +2314,9 @@ pub fn create_api_base() -> LaufeyBackendApi {
     webview_content_rules_set_partition: None,
     webview_content_rules_allow_sites: None,
     webview_content_rules_blocked_count: None,
+    autofill_capabilities: None,
+    set_autofill_handler: None,
+    autofill_respond: None,
   }
 }
 

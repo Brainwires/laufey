@@ -925,6 +925,29 @@ static int32_t Backend_WebAuthnProviderRespond(void* data, uint64_t id,
     return backend->WebAuthnProviderRespond(id, json);
   return LAUFEY_WEBVIEW_INVALID;
 }
+
+// The autofill hook (API 67; laufey_autofill.h).
+static uint32_t Backend_AutofillCapabilities(void* data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->AutofillCapabilities();
+  return 0;
+}
+
+static void Backend_SetAutofillHandler(void* data, laufey_autofill_fn handler,
+                                       void* user_data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->SetAutofillHandler(handler, user_data);
+}
+
+static int32_t Backend_AutofillRespond(void* data, uint64_t id,
+                                       const char* json) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->AutofillRespond(id, json);
+  return LAUFEY_WEBVIEW_INVALID;
+}
 #endif
 
 static void Backend_Share(void* data, uint32_t window_id,
@@ -2366,6 +2389,11 @@ void RuntimeLoader::InitializeBackendApi() {
   // WebView2 (LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER says where it runs).
   backend_api_.set_webauthn_provider = Backend_SetWebAuthnProvider;
   backend_api_.webauthn_provider_respond = Backend_WebAuthnProviderRespond;
+  // The autofill hook (API 67): WKWebView and WebKitGTK
+  // (autofill_capabilities says where it fires; 0 on WebView2 for now).
+  backend_api_.autofill_capabilities = Backend_AutofillCapabilities;
+  backend_api_.set_autofill_handler = Backend_SetAutofillHandler;
+  backend_api_.autofill_respond = Backend_AutofillRespond;
 #endif
 #if defined(__linux__) || defined(_WIN32) || \
     (defined(__APPLE__) && !TARGET_OS_IPHONE)

@@ -174,6 +174,14 @@ The pointers group into:
   `LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT`). Native on WKWebView and
   WebKitGTK, laufey's matcher on WebView2 and CEF; `NULL` on Winit. See
   [webviews.md](webviews.md#content-blocking).
+- **Autofill hook** (API ≥ 67) — `autofill_capabilities`
+  (`LAUFEY_AUTOFILL_CAP_*`), `set_autofill_handler` (a `laufey_autofill_fn` for
+  JSON events: `form-found`, `focus`, `key-icon`, `pick`, `submit`) and
+  `autofill_respond` (an offer, a fill for the user's click, or none): the app
+  as its pages' password manager, with the frame's origin from the engine and
+  the hook's script in a world of its own. WKWebView (macOS 11+) and WebKitGTK
+  (2.40+); WebView2 and CEF report 0 for now; `NULL` on Winit and iOS. See
+  [webviews.md](webviews.md#autofill-hook).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,
   read from the native menu objects. `NULL` on Winit. See [menus.md](menus.md).

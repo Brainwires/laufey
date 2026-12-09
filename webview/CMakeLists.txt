@@ -75,6 +75,7 @@ elseif(PLATFORM_MACOS)
     src/webview_macos.mm
     src/child_webview_mac.mm
     src/webauthn_bridge_mac.mm
+    src/autofill_bridge_mac.mm
     src/main_mac.mm
   )
 elseif(PLATFORM_LINUX)
@@ -82,6 +83,7 @@ elseif(PLATFORM_LINUX)
     src/webview_linux.cc
     src/child_webview_linux.cc
     src/webauthn_bridge_linux.cc
+    src/autofill_bridge_linux.cc
     src/main_linux.cc
   )
 elseif(PLATFORM_WINDOWS)

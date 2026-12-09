@@ -914,6 +914,166 @@ so the page can remove it (WebKit's is a user style sheet). Matching is linear
 in the URL's length (a Thompson NFA, no backtracking), and rules are prefiltered
 by a literal each must contain.
 
+## Autofill hook
+
+An app can be its pages' password manager: `set_autofill_handler` (API 67; Rust:
+`laufey::set_autofill_handler`) makes it receive what a page's login forms do,
+and `autofill_respond(id, json)` answers. laufey draws the key icon and the
+account chooser itself and fills the fields; the app only decides. It works in
+child web views and in windows' own pages, in every partition, ephemeral ones
+included (each event names its partition, so the app decides what to offer or
+save there).
+
+`autofill_capabilities()` says where it fires (`LAUFEY_AUTOFILL_CAP_*`; 0: it
+never does). It is a function of its own rather than a `LAUFEY_WEBVIEW_CAP_*`
+bit.
+
+| Engine                | `autofill_capabilities`                                       | Frames                                                                                                                                                         |
+| --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WKWebView (macOS 11+) | `ISOLATED_WORLD`, `SAME_ORIGIN_FRAMES`, `CROSS_ORIGIN_FRAMES` | Every frame. `origin` is the message's `WKFrameInfo.securityOrigin`; a cross-origin frame is reported with its own origin and `sameOriginWithAncestors` false. |
+| WebKitGTK (2.40+)     | `ISOLATED_WORLD`, `SAME_ORIGIN_FRAMES`                        | The top frame and iframes same-origin with every ancestor. WebKitGTK's script messages name no frame, so cross-origin frames are skipped.                      |
+| WebView2              | 0 for now                                                     | The entry points exist; the handler never fires. A main-world hook (`MAIN_WORLD`) is a later change.                                                           |
+| CEF                   | 0 for now                                                     | As WebView2.                                                                                                                                                   |
+| Winit, iOS            | NULL entry points                                             |                                                                                                                                                                |
+
+### Trust rules
+
+1. **The page can't speak for the hook.** The hook's script and its message
+   handler live in a script world of laufey's own (a `WKContentWorld`, a
+   WebKitGTK script world), injected into every frame at document start. Page
+   script runs in the page's world, where the handler doesn't exist and the
+   script's globals (its ids, offers and pending replies) can't be reached; DOM
+   methods the script calls on page nodes are its own world's, captured before
+   any page script runs.
+2. **The frame is the engine's.** `frame.origin`, `frame.topOrigin` and
+   `frame.sameOriginWithAncestors` come from the backend: WKWebView's
+   `WKScriptMessage.frameInfo` (the script's own `self.origin` must say the
+   same; an opaque document is refused), with `topOrigin` the origin of the
+   document the main frame last committed; on WebKitGTK the origin the top frame
+   committed (`WEBKIT_LOAD_COMMITTED`), which the script's `self.origin` must
+   equal. Nothing in an event is taken from page script; the form descriptions
+   are the hook's own reading of the DOM, checked and rebuilt by the backend
+   (sizes, ids, known members only).
+3. **Values travel only at submit.** No event but `submit` carries a field
+   value, and no answer but a `fill` carries one to the page. A `fill` answers
+   only a `key-icon` or `pick` whose `userActivation` is true; anything else is
+   refused (`LAUFEY_WEBVIEW_NOT_ALLOWED`). An `offer` with `values`, or an
+   account with any member but `id`, `label` and `site`, is refused too.
+4. **`userActivation` is the user's.** It is true only for a trusted event
+   (`event.isTrusted` in the hook's world, which page script can't forge) while
+   the document has transient activation (`navigator.userActivation.isActive`
+   where the engine has it). For `submit` it means a trusted submit event, or
+   the SPA click below, within a second of trusted input.
+5. **A fill goes back to the document that asked.** The answer travels in the
+   reply to that document's own message, which the engine drops once the
+   document is gone; the script then fills only fields of the event's form that
+   are still in the document, with its world's native value setter, and fires
+   `input` and `change` (bubbling), as typing would.
+6. **One answer, none needed.** Each event takes at most one answer; an
+   unanswered one needs none (no timeout, nothing reaches the page). A refused
+   answer leaves the event waiting. A view's events are dropped when its main
+   frame commits another document, its content process ends or it closes, and
+   past 32 waiting events per view the oldest goes; then, and after
+   `set_autofill_handler(NULL)`, answers are `LAUFEY_WEBVIEW_INVALID`.
+7. **Threads.** Events arrive on the UI thread, and the handler returns
+   promptly; `autofill_respond` works from any thread, even from inside the
+   handler.
+
+What never reaches the app: a field value outside `submit`, the page's URL (only
+origins), anything from a cross-origin frame on WebKitGTK. What never reaches
+page script: the offer (account ids, labels, `site`, `generate`) and the reply
+to each message, which stay in the hook's world; the chooser, in a closed shadow
+root, shows only the `label`s (and "Suggest a strong password"); a password
+reaches the page only as the value a `fill` the user clicked for writes into the
+field. With `LAUFEY_TRACE_AUTOFILL=1` the backend logs refusals to stderr, never
+a value, an account or a URL.
+
+### Events
+
+Every event is a JSON object:
+
+```json
+{
+  "id": 12,
+  "kind": "form-found",
+  "webviewId": 3,
+  "windowId": 1,
+  "partition": "ephemeral:login",
+  "frame": {
+    "origin": "https://accounts.example.com",
+    "topOrigin": "https://accounts.example.com",
+    "sameOriginWithAncestors": true
+  },
+  "forms": [
+    {
+      "formId": "m1",
+      "fields": [
+        { "id": "i2", "type": "email", "autocomplete": "username" },
+        {
+          "id": "i3",
+          "type": "password",
+          "autocomplete": "current-password",
+          "minLength": 8
+        }
+      ]
+    }
+  ]
+}
+```
+
+`webviewId` is `0` and `partition` `null` for a window's own page. `formId` and
+field ids are the hook's, opaque, stable for the element's life. The kinds:
+
+- `form-found`: a group with a password field, or a lone username field
+  (`autocomplete` username / email, or `type=email`, with a button near it),
+  appeared or changed: a `<form>`, or the document for inputs outside one (one
+  group per document). New and SPA-inserted forms are found through a
+  `MutationObserver`, debounced 250 ms. `fields` lists the group's fillable
+  inputs (only the username fields for a lone one): `id`, `type`, the raw
+  `autocomplete` attribute, and `minLength`, `maxLength`, `pattern` when set.
+  Inputs inside the page's own shadow roots are not seen.
+- `focus`: a reported field got focus (`formId`, `fieldId`).
+- `key-icon`: the user clicked a field's key icon (`formId`, `fieldId`,
+  `userActivation`).
+- `pick`: the user picked a chooser entry (`formId`, `accountId`: an offered
+  account's `id`, or `"generate"`; `userActivation`).
+- `submit`: the form's submit event, or a trusted click on its submit button (a
+  button of the document for a formless group) followed within 2 s by the group
+  leaving the document or the page navigating; `formId`, `values`
+  (`{ fieldId: value }` of the group's non-empty fields, read at the submit, or
+  at the click for the second form) and `userActivation`. It takes no answer.
+
+### Answers
+
+```json
+{
+  "kind": "offer",
+  "fields": ["i2", "i3"],
+  "accounts": [
+    { "id": "a1", "label": "me@example.com", "site": "example.com" }
+  ],
+  "generate": true
+}
+```
+
+- To `form-found` / `focus`: `offer` draws a key icon at the end of each listed
+  field (in a closed shadow root the hook owns); clicking it sends `key-icon`
+  and opens a chooser of the accounts' `label`s (plus "Suggest a strong
+  password" when `generate`), whose entries send `pick`. `accounts` at most 64,
+  `id` and `label` non-empty (an `id` of `"generate"` is refused), `site`
+  optional.
+- To `key-icon` / `pick` with `userActivation` true:
+  `{"kind": "fill",
+  "values": {"i2": "me@example.com", "i3": "..."}}` (at most
+  64 fields, values of at most 4096 bytes).
+- To any of the four: `{"kind": "none"}` clears the event's forms' offers.
+
+`autofill_respond` returns `LAUFEY_WEBVIEW_OK`, `LAUFEY_WEBVIEW_INVALID` (no
+such event waiting, a malformed answer) or `LAUFEY_WEBVIEW_NOT_ALLOWED` (an
+answer the event can't take; the event still waits). Rust:
+`laufey::autofill_respond` → `Ok(())` or an `AutofillRespondError` (`Invalid`,
+`Refused`, `Unsupported`).
+
 ## Zoom, find, DevTools, context menu, print and clipboard
 
 Each is behind its `LAUFEY_WEBVIEW_CAP_*` bit; where it is not reported the call

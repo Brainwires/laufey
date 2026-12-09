@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 66
+#define LAUFEY_API_VERSION 67
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1495,7 +1495,9 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 #define LAUFEY_WEBVIEW_FAILED 7        // the engine failed
 #define LAUFEY_WEBVIEW_SCRIPT_ERROR 8  // evaluate: the script threw
 #define LAUFEY_WEBVIEW_NOT_SERIALIZABLE 9  // evaluate: no JSON for the value
-#define LAUFEY_WEBVIEW_NOT_ALLOWED 10  // open_devtools: app DevTools are off
+// open_devtools: app DevTools are off; autofill_respond: an answer the event
+// can't take.
+#define LAUFEY_WEBVIEW_NOT_ALLOWED 10
 
 // The most web views one window holds at once.
 #define LAUFEY_WEBVIEW_MAX_PER_WINDOW 32
@@ -1763,6 +1765,37 @@ typedef void (*laufey_webview_content_rules_fn)(void* user_data, int32_t status,
                                                 int64_t rule_index,
                                                 uint32_t unenforced_actions,
                                                 const char* error);
+
+// --- Autofill hook (API >= 67) ----------------------------------------------
+//
+// The app as its pages' password manager: set_autofill_handler receives what
+// a page's login forms do (found, focused, the key icon or a chooser entry
+// clicked, submitted), as JSON events built by the backend with the frame's
+// origin from the engine, and autofill_respond answers an event with an
+// offer (a key icon and an account chooser drawn by laufey) or a fill. Field
+// values cross to the app only in "submit" events, and from the app only in
+// a "fill" answering a click the user made. See docs/webviews.md ("Autofill
+// hook") for the events, the answers and the trust rules.
+//
+// autofill_capabilities bits (0: the hook never fires here).
+// The hook's script and its message handler run in a script world of
+// laufey's own (WKContentWorld, a WebKitGTK script world): page script can
+// neither post events nor see the fields' ids, offers or fills.
+#define LAUFEY_AUTOFILL_CAP_ISOLATED_WORLD (1u << 0)
+// The hook's script shares the page's world (reserved: an engine without
+// isolated worlds; none reports it yet).
+#define LAUFEY_AUTOFILL_CAP_MAIN_WORLD (1u << 1)
+// Forms in iframes whose every ancestor is same-origin with them are
+// reported (and filled), as well as the top frame's.
+#define LAUFEY_AUTOFILL_CAP_SAME_ORIGIN_FRAMES (1u << 2)
+// Forms in cross-origin iframes are reported too, with the origin the engine
+// gives that frame and "sameOriginWithAncestors": false.
+#define LAUFEY_AUTOFILL_CAP_CROSS_ORIGIN_FRAMES (1u << 3)
+
+// An autofill event: `event_json` a NUL-terminated UTF-8 JSON object valid
+// only for the call (copy it). Called on the backend's UI thread; it must
+// return promptly (answer later, from any thread, or from inside the call).
+typedef void (*laufey_autofill_fn)(void* user_data, const char* event_json);
 
 struct laufey_backend_api {
   uint32_t version;
@@ -4089,6 +4122,30 @@ struct laufey_backend_api {
   // WebKitGTK: WebKit blocks with no per-request report).
   int64_t (*webview_content_rules_blocked_count)(void* backend_data,
                                                  uint32_t webview_id);
+
+  // --- Autofill hook (API >= 67) ---------------------------------------------
+  //
+  // LAUFEY_AUTOFILL_CAP_* for this backend: WKWebView (macOS 11+) and
+  // WebKitGTK (2.40+) report ISOLATED_WORLD with their frame bits; WebView2
+  // and CEF report 0 for now (their entry points exist; the handler never
+  // fires there). Any thread. NULL on Winit and iOS.
+  uint32_t (*autofill_capabilities)(void* backend_data);
+  // Registers the app's autofill handler (`handler` NULL removes it: the
+  // events it hasn't answered are dropped, and pages get no answer). Pages
+  // loaded after the first registration run the hook's script. Any thread.
+  void (*set_autofill_handler)(void* backend_data, laufey_autofill_fn handler,
+                               void* user_data);
+  // Answers event `id` at most once: {"kind":"offer",...} to "form-found" /
+  // "focus", {"kind":"fill","values":{...}} to "key-icon" / "pick" whose
+  // "userActivation" is true, {"kind":"none"} to any of the four
+  // (docs/webviews.md). LAUFEY_WEBVIEW_OK (the event is answered);
+  // LAUFEY_WEBVIEW_INVALID for an id that isn't waiting (answered, dropped,
+  // a "submit", unknown) or a malformed answer; LAUFEY_WEBVIEW_NOT_ALLOWED
+  // for an answer the event can't take (values in an offer, a fill to
+  // anything but a user's click): the event still waits. Any thread, also
+  // from inside the handler. NULL where autofill_capabilities is.
+  int32_t (*autofill_respond)(void* backend_data, uint64_t id,
+                              const char* answer_json);
 };
 
 #ifdef __cplusplus
