@@ -68,6 +68,20 @@ int32_t PermissionRespond(uint32_t id, uint32_t request_id, bool allow);
 // on disk. `done` fires exactly once, on the main thread.
 void ClearData(const laufey_common::WebViewClearRequest& request,
                laufey_webview_clear_data_fn done, void* user_data);
+// API 66 (laufey.h webview_content_rules_*). The LAUFEY_CONTENT_RULE_*
+// actions WebKit enforces (any thread). CompileContentRules compiles
+// `json` (validated by laufey) with WKContentRuleListStore as `identifier`
+// and keeps the list; `then` gets LAUFEY_WEBVIEW_OK, INVALID (WebKit
+// refused it) or FAILED with why, on the main thread. RemoveContentRules
+// drops the list (off every view at once) and its store entry, then calls
+// `then`. ApplyContentRules: each view's user content controller holds the
+// lists ContentRules assigns it now.
+uint32_t ContentRuleActions();
+void CompileContentRules(const std::string& identifier, const std::string& json,
+                         std::function<void(int32_t, const std::string&)> then);
+void RemoveContentRules(const std::string& identifier,
+                        std::function<void()> then);
+void ApplyContentRules();
 // The window is closing: close its views (each fires CLOSED; a popup's view
 // leaves its window to the close under way).
 void CloseAllForWindow(uint32_t window_id);

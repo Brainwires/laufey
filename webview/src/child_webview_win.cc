@@ -13,10 +13,23 @@
 //
 // Isolation: the view's web view gets no init script, no WebMessageReceived
 // handler (web messages and host objects are off), no WebResourceRequested
-// filter (the environment's custom schemes are served only for the page's
-// controllers) and none of the window's NavigationStarting / will-navigate
-// handlers, which belong to the page's web view. Its own NavigationStarting
-// cancels anything IsAllowedWebViewNavigation refuses.
+// filter but content blocking's (the environment's custom schemes are
+// served only for the page's controllers) and none of the window's
+// NavigationStarting / will-navigate handlers, which belong to the page's
+// web view. Its own NavigationStarting cancels anything
+// IsAllowedWebViewNavigation refuses.
+//
+// Content blocking (API 66; WebView2 has no content blocker): laufey's
+// matcher (laufey_content_rules.h). A view with rule lists has a
+// WebResourceRequested filter for every request ("*", every context and,
+// where ICoreWebView2_22 has it, every source: workers too): "block" answers
+// a 403 of laufey's own, "make-https" rewrites the request's URI. The main
+// frame's document is decided in NavigationStarting instead (cancelled with
+// LOAD "failed" "blocked", or navigated again over https). css-display-none
+// is a style sheet ExecuteScript adds to the main frame's document at
+// ContentLoading (not to frames). "block-cookies" is not enforced: WebView2
+// adds the cookies after WebResourceRequested and reports Set-Cookie only
+// read-only.
 //
 // Evaluate and capture go through the DevTools protocol
 // (CallDevToolsProtocolMethod), as on CEF: Runtime.evaluate in an isolated
@@ -85,6 +98,7 @@
 #include <vector>
 
 #include "laufey_backend_common.h"
+#include "laufey_content_rules.h"
 #include "laufey_downloads.h"
 #include "laufey_json.h"
 #include "laufey_launch_config.h"
@@ -217,6 +231,12 @@ struct ChildView {
   // deferral) until this popup's CoreWebView2 exists to answer it.
   ComPtr<ICoreWebView2NewWindowRequestedEventArgs> new_window_args;
   ComPtr<ICoreWebView2Deferral> new_window_deferral;
+  // Content blocking (API 66): the WebResourceRequested filter is on (and
+  // whether through ICoreWebView2_22's source kinds), and the URL the main
+  // frame is navigating to (its document request was decided already).
+  bool content_filter = false;
+  bool content_filter_kinds = false;
+  std::string navigating_url;
 };
 
 // UI thread only.
@@ -1864,6 +1884,117 @@ void AttributeFrames(ChildView* view, ICoreWebView2_4* webview4) {
   view->frames_attributed = true;
 }
 
+// --- Content blocking (API 66) ----------------------------------------------
+
+// The "resource-type" bits a WebView2 request context satisfies.
+uint32_t ContentTypesOf(COREWEBVIEW2_WEB_RESOURCE_CONTEXT context) {
+  using namespace laufey_common;
+  switch (context) {
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT:
+      return kContentDocument;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET:
+      return kContentStyleSheet;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE:
+      return kContentImage;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK:
+      return kContentMedia;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT:
+      return kContentFont;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT:
+      return kContentScript;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH:
+      return kContentRaw | kContentFetch;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE:
+      return kContentRaw;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET:
+      return kContentRaw | kContentWebSocket;
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT:
+      return kContentPing;
+    default:
+      return kContentOther;
+  }
+}
+
+// The view's WebResourceRequested filter is on while it has rule lists.
+void ApplyContentRulesTo(ChildView* v) {
+  if (!v->webview)
+    return;  // Configure applies them once it exists
+  bool want = laufey_common::ContentRules::Instance().AnyFor(v->id);
+  if (want == v->content_filter)
+    return;
+  ComPtr<ICoreWebView2_22> w22;
+  bool kinds = SUCCEEDED(v->webview.As(&w22)) && w22;
+  if (want) {
+    HRESULT hr = kinds
+                     ? w22->AddWebResourceRequestedFilterWithRequestSourceKinds(
+                           L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                           COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)
+                     : v->webview->AddWebResourceRequestedFilter(
+                           L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    if (SUCCEEDED(hr)) {
+      v->content_filter = true;
+      v->content_filter_kinds = kinds;
+    }
+  } else {
+    if (v->content_filter_kinds && kinds)
+      w22->RemoveWebResourceRequestedFilterWithRequestSourceKinds(
+          L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+          COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL);
+    else
+      v->webview->RemoveWebResourceRequestedFilter(
+          L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    v->content_filter = false;
+  }
+}
+
+// A subresource (or a frame's document): "block" answers a 403 of laufey's
+// own, "make-https" rewrites the URI. UI thread.
+void OnContentRequest(ChildView* v,
+                      ICoreWebView2WebResourceRequestedEventArgs* args) {
+  ComPtr<ICoreWebView2WebResourceRequest> request;
+  if (FAILED(args->get_Request(&request)) || !request)
+    return;
+  LPWSTR raw = nullptr;
+  std::string url;
+  if (SUCCEEDED(request->get_Uri(&raw)) && raw)
+    url = Utf8(raw);
+  if (raw)
+    CoTaskMemFree(raw);
+  COREWEBVIEW2_WEB_RESOURCE_CONTEXT context =
+      COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
+  args->get_ResourceContext(&context);
+  // The main frame's document was decided in NavigationStarting.
+  if (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT &&
+      url == v->navigating_url)
+    return;
+  laufey_common::ContentRequest r;
+  r.url = url;
+  r.top_url = CurrentUrl(v);
+  r.resource_types = ContentTypesOf(context);
+  laufey_common::ContentVerdict verdict =
+      laufey_common::ContentRules::Instance().EvaluateForView(v->id, r, false);
+  if (verdict.block) {
+    ComPtr<ICoreWebView2WebResourceResponse> response;
+    if (v->env &&
+        SUCCEEDED(v->env->CreateWebResourceResponse(
+            nullptr, 403, L"Blocked by a content rule",
+            L"Content-Type: text/plain", &response)) &&
+        response && SUCCEEDED(args->put_Response(response.Get())))
+      laufey_common::ContentRules::Instance().NoteBlocked(v->id);
+    return;
+  }
+  if (verdict.make_https) {
+    std::string secure = laufey_common::ContentMakeHttpsUrl(url);
+    if (!secure.empty()) {
+      std::wstring wide = Wide(secure);
+      request->put_Uri(wide.c_str());
+    }
+  }
+}
+
 // The view's settings and event handlers, before its first navigation.
 void Configure(ChildView* view) {
   uint32_t id = view->id;
@@ -1909,6 +2040,37 @@ void Configure(ChildView* view) {
             args->get_NavigationId(&navigation);
             BOOL redirected = FALSE;
             args->get_IsRedirected(&redirected);
+            // Content blocking (API 66): the main frame's document.
+            laufey_common::ContentRules& rules =
+                laufey_common::ContentRules::Instance();
+            if (!redirected)
+              rules.ResetBlocked(id);
+            v->navigating_url = url;
+            if (v->content_filter) {
+              laufey_common::ContentRequest doc;
+              doc.url = url;
+              doc.top_url = url;
+              doc.resource_types = laufey_common::kContentDocument;
+              laufey_common::ContentVerdict verdict =
+                  rules.EvaluateForView(id, doc, false);
+              std::string secure = verdict.make_https
+                                       ? laufey_common::ContentMakeHttpsUrl(url)
+                                       : std::string();
+              if (verdict.block) {
+                args->put_Cancel(TRUE);
+                rules.NoteBlocked(id);
+                v->navigation = navigation;
+                SetLoad(v, "failed", url, "blocked",
+                        "a content rule blocked the page");
+                return S_OK;
+              }
+              if (!secure.empty() && v->webview) {
+                args->put_Cancel(TRUE);
+                std::wstring wide = Wide(secure);
+                v->webview->Navigate(wide.c_str());
+                return S_OK;
+              }
+            }
             v->navigation = navigation;
             if (!redirected) {
               v->download_started = false;
@@ -1921,6 +2083,21 @@ void Configure(ChildView* view) {
           })
           .Get(),
       nullptr);
+
+  // Content blocking (API 66): requests come only while the view has rule
+  // lists (ApplyContentRulesTo adds the filter).
+  webview->add_WebResourceRequested(
+      Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+          [id](ICoreWebView2*,
+               ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+            ChildView* v = Find(id);
+            if (v && v->content_filter && args)
+              OnContentRequest(v, args);
+            return S_OK;
+          })
+          .Get(),
+      nullptr);
+  ApplyContentRulesTo(view);
 
   webview->add_ContentLoading(
       Callback<ICoreWebView2ContentLoadingEventHandler>(
@@ -1936,6 +2113,22 @@ void Configure(ChildView* view) {
             // The error page of a failed load is not the page's document.
             if (error_page || navigation != v->navigation)
               return S_OK;
+            // Content blocking (API 66): css-display-none for the document.
+            if (v->content_filter && v->webview) {
+              std::string doc_url = CurrentUrl(v);
+              laufey_common::ContentRequest doc;
+              doc.url = doc_url;
+              doc.top_url = doc_url;
+              doc.resource_types = laufey_common::kContentDocument;
+              std::string script = laufey_common::ContentStyleScript(
+                  laufey_common::ContentRules::Instance()
+                      .EvaluateForView(id, doc, true)
+                      .selectors);
+              if (!script.empty()) {
+                std::wstring wide = Wide(script);
+                v->webview->ExecuteScript(wide.c_str(), nullptr);
+              }
+            }
             SetLoad(v, "interactive", CurrentUrl(v));
             MaybeSendUrl(v);
             return S_OK;
@@ -2320,7 +2513,23 @@ uint32_t Capabilities() {
          LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS |
          // ICoreWebView2Profile2::ClearBrowsingData (API 65).
          LAUFEY_WEBVIEW_CAP_CLEAR_DATA |
+         // laufey's matcher on WebResourceRequested (API 66), which sees
+         // each blocked request.
+         LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING |
+         LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT |
          (LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 << LAUFEY_WEBVIEW_ENGINE_SHIFT);
+}
+
+uint32_t ContentRuleActions() {
+  // No block-cookies (see the top of this file).
+  return LAUFEY_CONTENT_RULE_BLOCK | LAUFEY_CONTENT_RULE_MAKE_HTTPS |
+         LAUFEY_CONTENT_RULE_CSS_DISPLAY_NONE |
+         LAUFEY_CONTENT_RULE_IGNORE_PREVIOUS_RULES;
+}
+
+void ApplyContentRules() {
+  for (auto& [id, v] : Views())
+    ApplyContentRulesTo(v.get());
 }
 
 bool SupportsEnvironment(ICoreWebView2Environment* env) {
@@ -2360,7 +2569,7 @@ namespace {
 // The view's host window in `parent` and its record, under `id` (the sink
 // already added); nullptr (and the id abandoned) when the host can't be made.
 ChildView* RegisterView(uint32_t id, uint32_t window_id, HWND parent,
-                        const WebViewOptions& options) {
+                        const WebViewOptions& options, uint32_t opener_id = 0) {
   HWND host = nullptr;
   if (RegisterHostClass()) {
     host = CreateWindowExW(
@@ -2382,6 +2591,10 @@ ChildView* RegisterView(uint32_t id, uint32_t window_id, HWND parent,
   v->pending_url = options.url;
   ChildView* raw = v.get();
   Views()[id] = std::move(v);
+  // Content blocking (API 66): the partition's lists, or a popup's opener's
+  // own (applied once its web view exists).
+  laufey_common::ContentRules::Instance().NoteView(id, options.partition,
+                                                   opener_id);
   SetWindowPos(host, HWND_TOP, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   ApplyBounds(raw);
@@ -2463,7 +2676,7 @@ bool OpenPopupWindow(ChildView* opener,
   options.bounds = {};
   options.visible = true;
   options.popup_window = true;
-  ChildView* v = RegisterView(id, window_id, parent, options);
+  ChildView* v = RegisterView(id, window_id, parent, options, opener_id);
   if (!v) {
     laufey_common::CloseWebViewPopupWindow(window_id);
     return false;

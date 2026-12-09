@@ -637,6 +637,34 @@ class WebView2Backend : public LaufeyBackend {
   void WebViewClearData(const laufey_common::WebViewClearRequest& request,
                         laufey_webview_clear_data_fn done,
                         void* user_data) override;
+  uint32_t WebViewContentRuleActions() override {
+    return laufey_child_webview_win::ContentRuleActions();
+  }
+  // API 66: laufey's matcher (WebView2 has no content blocker). The list is
+  // installed and the views' filters set on the UI thread, then answered.
+  void WebViewContentRulesInstall(
+      const std::string& identifier,
+      std::shared_ptr<const laufey_common::ContentRuleList> list,
+      const std::string& /*json*/,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) override {
+    std::string id = identifier;
+    RunOnUiThread([id, list, answer] {
+      laufey_common::FinishContentRulesAdd(
+          id, list, laufey_child_webview_win::ContentRuleActions(), answer,
+          [] { laufey_child_webview_win::ApplyContentRules(); });
+    });
+  }
+  void WebViewContentRulesRemove(
+      const std::string& /*identifier*/,
+      std::shared_ptr<laufey_common::ContentRulesAnswer> answer) override {
+    RunOnUiThread([answer] {
+      laufey_child_webview_win::ApplyContentRules();
+      answer->Ok();
+    });
+  }
+  void WebViewContentRulesApply() override {
+    RunOnUiThread([] { laufey_child_webview_win::ApplyContentRules(); });
+  }
   std::string MenuSnapshot(int32_t kind, uint32_t id) override;
   bool WebViewRestack(uint32_t window_id,
                       const std::vector<uint32_t>& bottom_to_top) override;

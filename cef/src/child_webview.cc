@@ -60,6 +60,16 @@
 // keys held now (macOS, Windows). Such a link is NEW_WINDOW "background-tab"
 // / "foreground-tab" and nothing opens.
 //
+// Content blocking (API 66; CEF has no content blocker): laufey's matcher
+// (laufey_content_rules.h). While a view has rule lists, ChildClient's
+// GetResourceRequestHandler (IO thread) gives each request a
+// ContentRequestHandler: OnBeforeResourceLoad cancels a blocked one
+// (RV_CANCEL) and rewrites a make-https one (CefRequest::SetURL, an internal
+// redirect), and its CefCookieAccessFilter neither sends nor saves cookies
+// for a block-cookies one. css-display-none is a style sheet each frame's
+// document gets at OnLoadStart (ExecuteJavaScript). WebSockets never reach
+// the resource handler: rules for them don't apply here.
+//
 // Popup windows ("allowPopups": "window"): OnBeforePopup lets CEF create the
 // popup browser (so the page keeps window.opener, and the popup shares the
 // opener's request context: its partition) with a ChildClient of its own,
@@ -90,12 +100,14 @@
 #include "include/cef_cookie.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_context.h"
+#include "include/cef_resource_request_handler.h"
 #include "include/views/cef_browser_view_delegate.h"
 #include "include/views/cef_display.h"
 #include "include/views/cef_overlay_controller.h"
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
 #include "laufey_backend_common.h"
+#include "laufey_content_rules.h"
 #include "laufey_downloads.h"
 #include "laufey_launch_config.h"
 #include "laufey_navigation_guard.h"
@@ -1125,6 +1137,126 @@ bool PreparePopupWindow(ChildView* opener, int popup_id, const std::string& url,
                         CefRefPtr<CefClient>* client,
                         CefRefPtr<CefDictionaryValue>* extra_info);
 
+// --- Content blocking (API 66) ----------------------------------------------
+
+// The "resource-type" bits a CEF resource type satisfies.
+uint32_t ContentTypesOf(cef_resource_type_t type) {
+  using namespace laufey_common;
+  switch (type) {
+    case RT_MAIN_FRAME:
+    case RT_SUB_FRAME:
+    case RT_NAVIGATION_PRELOAD_MAIN_FRAME:
+    case RT_NAVIGATION_PRELOAD_SUB_FRAME:
+      return kContentDocument;
+    case RT_STYLESHEET:
+      return kContentStyleSheet;
+    case RT_SCRIPT:
+    case RT_WORKER:
+    case RT_SHARED_WORKER:
+    case RT_SERVICE_WORKER:
+      return kContentScript;
+    case RT_IMAGE:
+    case RT_FAVICON:
+      return kContentImage;
+    case RT_FONT_RESOURCE:
+      return kContentFont;
+    case RT_MEDIA:
+      return kContentMedia;
+    case RT_XHR:  // fetch() too
+      return kContentRaw | kContentFetch;
+    case RT_PING:
+    case RT_CSP_REPORT:
+      return kContentPing;
+    default:
+      return kContentOther;
+  }
+}
+
+// What view `view_id`'s lists say about `request` (any thread).
+laufey_common::ContentVerdict EvaluateContentRequest(
+    uint32_t view_id, CefRefPtr<CefBrowser> browser,
+    CefRefPtr<CefRequest> request) {
+  laufey_common::ContentRequest r;
+  r.url = request->GetURL().ToString();
+  cef_resource_type_t type = request->GetResourceType();
+  r.resource_types = ContentTypesOf(type);
+  if (type == RT_MAIN_FRAME || type == RT_NAVIGATION_PRELOAD_MAIN_FRAME)
+    r.top_url = r.url;
+  else if (browser && browser->GetMainFrame())
+    r.top_url = browser->GetMainFrame()->GetURL().ToString();
+  return laufey_common::ContentRules::Instance().EvaluateForView(view_id, r,
+                                                                 false);
+}
+
+// One request of a view with rule lists (IO thread).
+class ContentRequestHandler : public CefResourceRequestHandler,
+                              public CefCookieAccessFilter {
+ public:
+  ContentRequestHandler(uint32_t view_id, bool block_cookies)
+      : view_id_(view_id), block_cookies_(block_cookies) {}
+
+  CefRefPtr<CefCookieAccessFilter> GetCookieAccessFilter(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+      CefRefPtr<CefRequest>) override {
+    return block_cookies_ ? this : nullptr;
+  }
+
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
+                                   CefRefPtr<CefFrame>,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback>) override {
+    // Again for each redirect, with its URL.
+    laufey_common::ContentVerdict verdict =
+        EvaluateContentRequest(view_id_, browser, request);
+    if (verdict.block) {
+      laufey_common::ContentRules::Instance().NoteBlocked(view_id_);
+      return RV_CANCEL;
+    }
+    if (verdict.make_https) {
+      std::string secure =
+          laufey_common::ContentMakeHttpsUrl(request->GetURL().ToString());
+      if (!secure.empty())
+        request->SetURL(secure);
+    }
+    return RV_CONTINUE;
+  }
+
+  // block-cookies: none sent, none saved.
+  bool CanSendCookie(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                     CefRefPtr<CefRequest>, const CefCookie&) override {
+    return false;
+  }
+  bool CanSaveCookie(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                     CefRefPtr<CefRequest>, CefRefPtr<CefResponse>,
+                     const CefCookie&) override {
+    return false;
+  }
+
+ private:
+  const uint32_t view_id_;
+  const bool block_cookies_;
+  IMPLEMENT_REFCOUNTING(ContentRequestHandler);
+};
+
+// css-display-none: the frame's document gets a style sheet hiding the
+// selectors its lists name for it. UI thread.
+void InjectContentStyles(uint32_t view_id, CefRefPtr<CefBrowser> browser,
+                         CefRefPtr<CefFrame> frame) {
+  laufey_common::ContentRules& rules = laufey_common::ContentRules::Instance();
+  if (!frame || !rules.AnyFor(view_id))
+    return;
+  laufey_common::ContentRequest doc;
+  doc.url = frame->GetURL().ToString();
+  doc.top_url = frame->IsMain() || !browser || !browser->GetMainFrame()
+                    ? doc.url
+                    : browser->GetMainFrame()->GetURL().ToString();
+  doc.resource_types = laufey_common::kContentDocument;
+  std::string script = laufey_common::ContentStyleScript(
+      rules.EvaluateForView(view_id, doc, true).selectors);
+  if (!script.empty())
+    frame->ExecuteJavaScript(script, doc.url, 0);
+}
+
 // Every browser of a child view shares this client type (one per view).
 class ChildClient : public CefClient,
                     public CefLifeSpanHandler,
@@ -1362,8 +1494,10 @@ class ChildClient : public CefClient,
       v->load = "complete";  // stopped
   }
 
-  void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+  void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    TransitionType) override {
+    if (Find(id_))
+      InjectContentStyles(id_, browser, frame);  // every frame's document
     ChildView* v = Find(id_);
     if (!v || !frame || !frame->IsMain() || v->suppress_load_events)
       return;
@@ -1421,6 +1555,8 @@ class ChildClient : public CefClient,
     if (!laufey_common::IsAllowedWebViewNavigation(url))
       return true;  // cancel: file:, data:, javascript:, app schemes...
     if (!is_redirect) {
+      // A new top-level navigation: the blocked count starts again (API 66).
+      laufey_common::ContentRules::Instance().ResetBlocked(id_);
       // A new document: what the old one asked for goes unanswered.
       CancelAppPermissions(id_);
       v = Find(id_);
@@ -1432,6 +1568,19 @@ class ChildClient : public CefClient,
       SetLoad(v, "loading", url);
     }
     return false;
+  }
+
+  // Content blocking (API 66; IO thread): a handler for each request while
+  // the view has rule lists (block-cookies decided here, for the cookie
+  // filter), none otherwise.
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefRequest> request, bool, bool, const CefString&,
+      bool&) override {
+    if (!request || !laufey_common::ContentRules::Instance().AnyFor(id_))
+      return nullptr;
+    return new ContentRequestHandler(
+        id_, EvaluateContentRequest(id_, browser, request).block_cookies);
   }
 
   // A link without a target opened in a new tab or window (Ctrl / Cmd, the
@@ -1997,6 +2146,10 @@ bool PreparePopupWindow(ChildView* opener, int popup_id, const std::string& url,
   v->popup_id = popup_id;
   v->client = new ChildClient(id);
   *client = v->client;
+  // Content blocking (API 66): the opener's own lists and allowed sites, or
+  // the partition's lists.
+  laufey_common::ContentRules::Instance().NoteView(id, v->options.partition,
+                                                   opener->id);
   Views()[id] = std::move(v);
   opener->pending_popups[popup_id] = id;
   // The renderer gives the popup no bridge either.
@@ -2084,6 +2237,10 @@ uint32_t Capabilities() {
          // Cookies and the HTTP cache of an open partition, the profile's
          // entries of an unopened one (API 65).
          LAUFEY_WEBVIEW_CAP_CLEAR_DATA |
+         // laufey's matcher in the resource request handler (API 66), which
+         // sees each blocked request.
+         LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING |
+         LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT |
          // "clipboardRead" is applied; "clipboardWrite": false is not (no
          // CEF switch: writes on a user gesture stay allowed).
          LAUFEY_WEBVIEW_CAP_CLIPBOARD |
@@ -2102,6 +2259,10 @@ uint32_t Capabilities() {
          // path needs the same web-browser entitlement; unverified on a
          // device, so not claimed (docs/webviews.md).
          (LAUFEY_WEBVIEW_ENGINE_CEF << LAUFEY_WEBVIEW_ENGINE_SHIFT);
+}
+
+uint32_t ContentRuleActions() {
+  return LAUFEY_CONTENT_RULE_ALL;
 }
 
 void ClearData(const laufey_common::WebViewClearRequest& request,
@@ -2192,6 +2353,8 @@ uint32_t Create(uint32_t window_id, CefRefPtr<CefWindow> window,
   v->client = new ChildClient(id);
   ChildView* raw = v.get();
   Views()[id] = std::move(v);
+  // Content blocking (API 66): the partition's lists, read per request.
+  laufey_common::ContentRules::Instance().NoteView(id, options.partition);
 
   CefBrowserSettings settings;
   CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();

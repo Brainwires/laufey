@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 65
+#define LAUFEY_API_VERSION 66
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1470,6 +1470,14 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // window with a view of its own (else create_webview refuses the option as
 // INVALID). See create_webview.
 #define LAUFEY_WEBVIEW_CAP_POPUP_WINDOWS (1u << 28)
+// Content blocking (API >= 66): webview_content_rules_* work. Which rule
+// actions this engine enforces: webview_content_rule_actions.
+#define LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING (1u << 30)
+// webview_content_rules_blocked_count counts the requests the view's rule
+// lists blocked (API >= 66; the engines where laufey enforces "block"
+// itself: WebView2, CEF). WKWebView and WebKitGTK block inside WebKit and
+// tell nobody: no bit, and the count is -1.
+#define LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT (1u << 31)
 #define LAUFEY_WEBVIEW_ENGINE_CEF 1
 #define LAUFEY_WEBVIEW_ENGINE_WKWEBVIEW 2
 #define LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 3
@@ -1702,6 +1710,59 @@ typedef void (*laufey_webview_capture_fn)(void* user_data, int32_t status,
 typedef void (*laufey_webview_clear_data_fn)(void* user_data, int32_t status,
                                              uint32_t unsupported_kinds,
                                              const char* reason);
+
+// --- Content blocking (API >= 66) -----------------------------------------
+//
+// Rule lists in Safari's content-blocker JSON format
+// (https://developer.apple.com/documentation/safariservices/creating-a-content-blocker),
+// installed under an identifier and applied to web views or partitions. See
+// docs/webviews.md ("Content blocking") for the format laufey accepts and
+// what each engine enforces.
+
+// Rule actions ("action": {"type": ...}), as webview_content_rule_actions
+// reports them and webview_content_rules_add's `unenforced_actions` names
+// them (bitmask).
+// "block", "block-cookies", "css-display-none", "ignore-previous-rules",
+// "make-https".
+#define LAUFEY_CONTENT_RULE_BLOCK (1u << 0)
+#define LAUFEY_CONTENT_RULE_BLOCK_COOKIES (1u << 1)
+#define LAUFEY_CONTENT_RULE_CSS_DISPLAY_NONE (1u << 2)
+#define LAUFEY_CONTENT_RULE_IGNORE_PREVIOUS_RULES (1u << 3)
+#define LAUFEY_CONTENT_RULE_MAKE_HTTPS (1u << 4)
+#define LAUFEY_CONTENT_RULE_ALL (0x1fu)
+
+// Limits. A list holds at most LAUFEY_CONTENT_RULES_MAX_RULES rules in at
+// most LAUFEY_CONTENT_RULES_MAX_JSON_BYTES of JSON; at most
+// LAUFEY_CONTENT_RULES_MAX_LISTS lists are installed at once, and a web view
+// or partition applies at most LAUFEY_CONTENT_RULES_MAX_APPLIED of them; a
+// web view allows at most LAUFEY_CONTENT_RULES_MAX_ALLOWED_SITES sites.
+#define LAUFEY_CONTENT_RULES_MAX_RULES 150000
+#define LAUFEY_CONTENT_RULES_MAX_JSON_BYTES (32u * 1024u * 1024u)
+#define LAUFEY_CONTENT_RULES_MAX_LISTS 64
+#define LAUFEY_CONTENT_RULES_MAX_APPLIED 16
+#define LAUFEY_CONTENT_RULES_MAX_ALLOWED_SITES 1024
+
+// webview_content_rules_add's and _remove's answer. Fires EXACTLY ONCE, on
+// any thread. `status`:
+//   LAUFEY_WEBVIEW_OK       the list is installed (add: and applied where it
+//                           is assigned) / removed
+//   LAUFEY_WEBVIEW_INVALID  add: the JSON is not a rule list laufey accepts;
+//                           `rule_index` is the 0-based index of the rule at
+//                           fault, or -1 when the fault is not one rule's
+//                           (not JSON, not an array, too many rules) or the
+//                           engine's compiler gave no index
+//   LAUFEY_WEBVIEW_LIMIT    add: LAUFEY_CONTENT_RULES_MAX_LISTS lists are
+//                           installed already (replacing one is no new list)
+//   LAUFEY_WEBVIEW_FAILED   the engine failed (add: the previous list under
+//                           the identifier, if any, stays)
+// `unenforced_actions` (add, OK only; else 0): the LAUFEY_CONTENT_RULE_*
+// actions the list uses that this engine does not enforce. Those rules are
+// kept but have no effect here, never a silent success. `error` (NULL for
+// OK) says what, UTF-8, valid only during the call.
+typedef void (*laufey_webview_content_rules_fn)(void* user_data, int32_t status,
+                                                int64_t rule_index,
+                                                uint32_t unenforced_actions,
+                                                const char* error);
 
 struct laufey_backend_api {
   uint32_t version;
@@ -3939,6 +4000,95 @@ struct laufey_backend_api {
                                 uint32_t kinds, int64_t since_ms,
                                 laufey_webview_clear_data_fn done,
                                 void* user_data);
+
+  // --- Content blocking (API >= 66) ----------------------------------------
+  //
+  // Each entry point is NULL on Winit; where
+  // LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING is not reported they return
+  // LAUFEY_WEBVIEW_UNSUPPORTED (0 for webview_content_rule_actions). Any
+  // thread.
+  //
+  // The LAUFEY_CONTENT_RULE_* actions this engine enforces (0: none). A list
+  // using other actions still installs; webview_content_rules_add names them
+  // in `unenforced_actions`.
+  uint32_t (*webview_content_rule_actions)(void* backend_data);
+
+  // Compiles `json` (UTF-8, a Safari content-blocker rule list, at most
+  // LAUFEY_CONTENT_RULES_MAX_JSON_BYTES) and installs it as `identifier`
+  // (1..64 characters of [A-Za-z0-9._:-], the first alphanumeric),
+  // replacing the list installed under that identifier, if any (the views
+  // and partitions using it switch to the new one). Installed lists live
+  // until removed or the process ends. Returns LAUFEY_WEBVIEW_OK when the
+  // compile started: `done` then fires exactly once (maybe before
+  // this returns), after the list is applied wherever it is assigned. Otherwise
+  // `done` is never called: INVALID (`identifier` not valid, `json` NULL or
+  // longer than the limit, `done` NULL) or UNSUPPORTED.
+  int32_t (*webview_content_rules_add)(void* backend_data,
+                                       const char* identifier, const char* json,
+                                       laufey_webview_content_rules_fn done,
+                                       void* user_data);
+
+  // Removes the list installed as `identifier` and takes it off every web
+  // view and partition using it. Returns LAUFEY_WEBVIEW_OK when the removal
+  // started: `done` fires exactly once (maybe before this returns). INVALID
+  // (no list is installed as `identifier`, or `done` NULL) or UNSUPPORTED:
+  // `done` is never called.
+  int32_t (*webview_content_rules_remove)(void* backend_data,
+                                          const char* identifier,
+                                          laufey_webview_content_rules_fn done,
+                                          void* user_data);
+
+  // The lists web view `webview_id` applies, in order: the `count`
+  // installed identifiers in `identifiers` (count 0: none), replacing what
+  // it applied. `identifiers` NULL (with `count` 0): the view follows its
+  // partition's lists again (webview_content_rules_set_partition), as a new
+  // view does. A popup view ("allowPopups": "window") starts with its
+  // opener's. The view's next requests and documents see the change (a page
+  // already loaded keeps what it has until it reloads). LAUFEY_WEBVIEW_OK,
+  // CLOSED (unknown view), INVALID (an identifier not installed, a duplicate,
+  // more than LAUFEY_CONTENT_RULES_MAX_APPLIED) or UNSUPPORTED.
+  int32_t (*webview_content_rules_set)(void* backend_data, uint32_t webview_id,
+                                       const char* const* identifiers,
+                                       size_t count);
+
+  // The lists the web views of partition `partition` (create_webview's
+  // name; NULL or "" is "webview:default") apply when they have none of
+  // their own (webview_content_rules_set), now and when created later.
+  // `count` 0: none. LAUFEY_WEBVIEW_OK, INVALID (a bad partition name, an
+  // identifier not installed, a duplicate, more than
+  // LAUFEY_CONTENT_RULES_MAX_APPLIED) or UNSUPPORTED.
+  int32_t (*webview_content_rules_set_partition)(void* backend_data,
+                                                 const char* partition,
+                                                 const char* const* identifiers,
+                                                 size_t count);
+
+  // The sites web view `webview_id` allows (replacing the ones it had): on a
+  // page whose top-level document's host is one of the `count` `hosts`, or a
+  // subdomain of one, none of the view's rule lists act (no block, no
+  // block-cookies, no css-display-none, no make-https); its other pages are
+  // unchanged. Each host an ASCII domain (punycode for an IDN; upper case is
+  // made lower; a leading "*." or "." is the same site). `hosts` NULL with
+  // `count` 0, or `count` 0: none. A popup view starts with its opener's.
+  // Takes effect from the view's next top-level navigation (a page already
+  // loaded keeps what it has until it reloads); on WKWebView and WebKitGTK,
+  // once WebKit compiled the lists for those sites, which happens off the
+  // caller's thread (laufey appends an if-domain "ignore-previous-rules"
+  // rule to each list and compiles that variant; until then the view keeps
+  // its lists as they were). LAUFEY_WEBVIEW_OK, CLOSED (unknown view),
+  // INVALID (a host that is not a domain, more than
+  // LAUFEY_CONTENT_RULES_MAX_ALLOWED_SITES) or UNSUPPORTED.
+  int32_t (*webview_content_rules_allow_sites)(void* backend_data,
+                                               uint32_t webview_id,
+                                               const char* const* hosts,
+                                               size_t count);
+
+  // The requests web view `webview_id`'s rule lists blocked since its last
+  // top-level navigation started (the blocked navigation itself included):
+  // >= 0, or -1 for an unknown view and where
+  // LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT is not reported (WKWebView,
+  // WebKitGTK: WebKit blocks with no per-request report).
+  int64_t (*webview_content_rules_blocked_count)(void* backend_data,
+                                                 uint32_t webview_id);
 };
 
 #ifdef __cplusplus

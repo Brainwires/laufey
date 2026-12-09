@@ -1584,6 +1584,136 @@ static int32_t Backend_WebViewClearData(void* data, const char* partition,
   return LAUFEY_WEBVIEW_OK;
 }
 
+// --- Content blocking (API 66) ---
+
+static LaufeyBackend* ContentBlockingBackend(void* data) {
+  LaufeyBackend* backend = static_cast<RuntimeLoader*>(data)->GetBackend();
+  if (!backend ||
+      !(backend->WebViewCapabilities() & LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING))
+    return nullptr;
+  return backend;
+}
+
+static uint32_t Backend_WebViewContentRuleActions(void* data) {
+  LaufeyBackend* backend = ContentBlockingBackend(data);
+  return backend ? backend->WebViewContentRuleActions() : 0;
+}
+
+// webview_content_rules_add: the arguments are checked here; the list is
+// parsed on a thread of its own and handed to the backend, which answers
+// `done` exactly once.
+static int32_t Backend_WebViewContentRulesAdd(
+    void* data, const char* identifier, const char* json,
+    laufey_webview_content_rules_fn done, void* user_data) {
+  std::string id;
+  std::string text;
+  std::string error;
+  if (!done || laufey_common::ParseContentRulesAddArgs(
+                   identifier, json, &id, &text, &error) != LAUFEY_WEBVIEW_OK)
+    return LAUFEY_WEBVIEW_INVALID;
+  LaufeyBackend* backend = ContentBlockingBackend(data);
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  // The engines with a native content blocker (WKWebView, WebKitGTK)
+  // compile the JSON themselves: laufey's matchers are only validated.
+  laufey_common::CompileContentRuleListAsync(
+      text, backend->WebViewContentRulesUseMatcher(),
+      laufey_common::ContentRulesAnswer::Create(done, user_data),
+      [backend, id, text](
+          std::shared_ptr<const laufey_common::ContentRuleList> list,
+          std::shared_ptr<laufey_common::ContentRulesAnswer> answer) {
+        backend->WebViewContentRulesInstall(id, std::move(list), text,
+                                            std::move(answer));
+      });
+  return LAUFEY_WEBVIEW_OK;
+}
+
+static int32_t Backend_WebViewContentRulesRemove(
+    void* data, const char* identifier, laufey_webview_content_rules_fn done,
+    void* user_data) {
+  if (!done || !identifier ||
+      !laufey_common::IsValidContentRuleListIdentifier(identifier))
+    return LAUFEY_WEBVIEW_INVALID;
+  LaufeyBackend* backend = ContentBlockingBackend(data);
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  if (!laufey_common::ContentRules::Instance().Remove(identifier))
+    return LAUFEY_WEBVIEW_INVALID;
+  backend->WebViewContentRulesRemove(
+      identifier, laufey_common::ContentRulesAnswer::Create(done, user_data));
+  return LAUFEY_WEBVIEW_OK;
+}
+
+static int32_t Backend_WebViewContentRulesSet(void* data, uint32_t webview_id,
+                                              const char* const* identifiers,
+                                              size_t count) {
+  LaufeyBackend* backend = ContentBlockingBackend(data);
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  bool follow = false;
+  std::vector<std::string> ids;
+  std::string error;
+  if (laufey_common::ParseContentRulesIdentifiers(
+          identifiers, count, &follow, &ids, &error) != LAUFEY_WEBVIEW_OK)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = laufey_common::ContentRules::Instance().SetView(
+      webview_id, follow, ids, &error);
+  if (status == LAUFEY_WEBVIEW_OK)
+    backend->WebViewContentRulesApply();
+  return status;
+}
+
+static int32_t Backend_WebViewContentRulesSetPartition(
+    void* data, const char* partition, const char* const* identifiers,
+    size_t count) {
+  LaufeyBackend* backend = ContentBlockingBackend(data);
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string name = (partition && *partition)
+                         ? std::string(partition)
+                         : std::string(laufey_common::kDefaultWebViewPartition);
+  if (!laufey_common::IsValidPartitionName(name))
+    return LAUFEY_WEBVIEW_INVALID;
+  std::vector<std::string> ids;
+  std::string error;
+  if (laufey_common::ParseContentRulesIdentifiers(
+          identifiers, count, nullptr, &ids, &error) != LAUFEY_WEBVIEW_OK)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status =
+      laufey_common::ContentRules::Instance().SetPartition(name, ids, &error);
+  if (status == LAUFEY_WEBVIEW_OK)
+    backend->WebViewContentRulesApply();
+  return status;
+}
+
+static int32_t Backend_WebViewContentRulesAllowSites(void* data,
+                                                     uint32_t webview_id,
+                                                     const char* const* hosts,
+                                                     size_t count) {
+  LaufeyBackend* backend = ContentBlockingBackend(data);
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::vector<std::string> sites;
+  std::string error;
+  if (laufey_common::ParseContentAllowedSites(hosts, count, &sites, &error) !=
+      LAUFEY_WEBVIEW_OK)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = laufey_common::ContentRules::Instance().SetAllowedSites(
+      webview_id, std::move(sites), &error);
+  if (status == LAUFEY_WEBVIEW_OK)
+    backend->WebViewContentRulesApply();
+  return status;
+}
+
+static int64_t Backend_WebViewContentRulesBlockedCount(void* data,
+                                                       uint32_t webview_id) {
+  LaufeyBackend* backend = static_cast<RuntimeLoader*>(data)->GetBackend();
+  if (!backend || !(backend->WebViewCapabilities() &
+                    LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT))
+    return -1;
+  return laufey_common::ContentRules::Instance().BlockedCount(webview_id);
+}
+
 static char* Backend_MenuSnapshot(void* data, int32_t kind, uint32_t id) {
   LaufeyBackend* backend = static_cast<RuntimeLoader*>(data)->GetBackend();
   if (!backend)
@@ -2321,6 +2451,17 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_permission_respond = Backend_WebViewPermissionRespond;
   // Clearing a partition's browsing data (API 65).
   backend_api_.webview_clear_data = Backend_WebViewClearData;
+  // Content blocking (API 66).
+  backend_api_.webview_content_rule_actions = Backend_WebViewContentRuleActions;
+  backend_api_.webview_content_rules_add = Backend_WebViewContentRulesAdd;
+  backend_api_.webview_content_rules_remove = Backend_WebViewContentRulesRemove;
+  backend_api_.webview_content_rules_set = Backend_WebViewContentRulesSet;
+  backend_api_.webview_content_rules_set_partition =
+      Backend_WebViewContentRulesSetPartition;
+  backend_api_.webview_content_rules_allow_sites =
+      Backend_WebViewContentRulesAllowSites;
+  backend_api_.webview_content_rules_blocked_count =
+      Backend_WebViewContentRulesBlockedCount;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.clipboard_capabilities = Backend_ClipboardCapabilities;
   backend_api_.read_clipboard_html = Backend_ReadClipboardHtml;

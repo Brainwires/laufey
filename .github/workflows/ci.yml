@@ -288,6 +288,17 @@ jobs:
             backend-common/src/shortcuts.cc \
             -pthread -o "$RUNNER_TEMP/webview_clear_test"
           "$RUNNER_TEMP/webview_clear_test"
+      # Content blocking (API 66): rule lists parsed and evaluated by laufey's
+      # own matcher (WebView2, CEF), the url-filter subset, the registry.
+      - name: backend-common content_rules_test
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror \
+            -Ibackend-common/include -Icapi/include \
+            backend-common/tests/content_rules_test.cc \
+            backend-common/src/content_rules.cc backend-common/src/webview.cc \
+            backend-common/src/shortcuts.cc \
+            -pthread -o "$RUNNER_TEMP/content_rules_test"
+          "$RUNNER_TEMP/content_rules_test"
       # Page-triggered downloads: the file name the save dialog proposes, the
       # origins a window may download from, the prompt budget.
       - name: backend-common downloads_test

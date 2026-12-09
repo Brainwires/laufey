@@ -63,10 +63,11 @@ if(PLATFORM_IOS)
     # iOS doesn't link backend-common; pull in just the value marshalling.
     ${CMAKE_CURRENT_SOURCE_DIR}/../backend-common/src/laufey_value.cc
     # The child web view rules runtime_loader.cc checks (no OS API; the
-    # clear-data arguments too), and the accelerator parser their
-    # "forwardKeys" use.
+    # clear-data and content-rules arguments too), and the accelerator
+    # parser their "forwardKeys" use.
     ${CMAKE_CURRENT_SOURCE_DIR}/../backend-common/src/webview.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../backend-common/src/webview_clear.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../backend-common/src/content_rules.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../backend-common/src/shortcuts.cc
   )
 elseif(PLATFORM_MACOS)

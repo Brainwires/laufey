@@ -164,6 +164,16 @@ The pointers group into:
   Settings > Default apps opened at the app, `xdg-settings` on Linux). The
   WebView and CEF backends on macOS, Windows and Linux; `NULL` on Winit and iOS.
   What the package must declare is in [default-browser.md](default-browser.md).
+- **Content blocking** (API ≥ 66) — `webview_content_rule_actions`,
+  `webview_content_rules_add` / `_remove` (Safari content-blocker JSON, compiled
+  off the caller's thread, answered once through a
+  `laufey_webview_content_rules_fn` with the rule at fault or the actions the
+  engine does not enforce), `webview_content_rules_set` / `_set_partition` (the
+  lists a view or partition applies), `webview_content_rules_allow_sites` and
+  `webview_content_rules_blocked_count` (`LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING`,
+  `LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT`). Native on WKWebView and
+  WebKitGTK, laufey's matcher on WebView2 and CEF; `NULL` on Winit. See
+  [webviews.md](webviews.md#content-blocking).
 - **Menu read-back** (API ≥ 59) — `menu_snapshot` (`LAUFEY_MENU_KIND_*`,
   `LAUFEY_MENU_CAP_SNAPSHOT`): the application menu or the Dock menu as JSON,
   read from the native menu objects. `NULL` on Winit. See [menus.md](menus.md).

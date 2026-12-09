@@ -112,6 +112,12 @@ void ClearData(const laufey_common::WebViewClearRequest& request,
                ICoreWebView2Environment* env, laufey_webview_clear_data_fn done,
                void* user_data);
 
+// API 66 (laufey.h webview_content_rules_*): the LAUFEY_CONTENT_RULE_*
+// actions laufey's matcher enforces here (any thread), and every view's
+// WebResourceRequested filter on while it has rule lists (UI thread).
+uint32_t ContentRuleActions();
+void ApplyContentRules();
+
 // The window resized or changed its scale: lays its views out again.
 void RelayoutForWindow(uint32_t window_id);
 // The window is closing: closes its views (each fires CLOSED; a popup's view

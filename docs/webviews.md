@@ -775,6 +775,145 @@ regardless).
   starts without them) and deleted on a file thread. To clear storage on CEF,
   clear before a view of the partition opens (for example at launch).
 
+## Content blocking
+
+`webview_content_rules_*` (API >= 66, `LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING`)
+block requests, hide elements and upgrade URLs in views' pages with rule lists
+in Safari's content-blocker JSON format
+([Creating a content blocker](https://developer.apple.com/documentation/safariservices/creating-a-content-blocker)).
+An app installs a list under an identifier, then says which lists apply to a
+view or to every view of a partition.
+
+```rust
+let rules = r#"[
+  {"trigger": {"url-filter": "ads\\.example\\.com", "load-type": ["third-party"]},
+   "action": {"type": "block"}},
+  {"trigger": {"url-filter": ".*", "if-domain": ["*news.example"]},
+   "action": {"type": "css-display-none", "selector": ".banner, #promo"}}
+]"#;
+laufey::webview_content_rules_add("ads", rules, |result| match result {
+  Ok(unenforced) if unenforced.is_empty() => {}
+  Ok(unenforced) => eprintln!("not enforced here: {unenforced:?}"),
+  Err(e) => eprintln!("{} (rule {:?}): {}", e.code, e.rule_index, e.message),
+});
+// Every view of the partition, now and later...
+laufey::webview_content_rules_set_partition(Some("browser"), &["ads"])?;
+// ...or one view (None: back to its partition's lists).
+view.set_content_rules(Some(&["ads", "trackers"][..]))?;
+// Sites the user trusts: none of the view's lists act on their pages.
+view.allow_content_rules_sites(&["example.com"])?;
+let blocked = view.content_blocked_count(); // None on WebKit
+```
+
+- `webview_content_rules_add(identifier, json, done, user_data)` compiles a list
+  and installs it as `identifier` (1..64 characters of `[A-Za-z0-9._:-]`, the
+  first alphanumeric), replacing the list of that name (the views and partitions
+  using it switch to the new one). `done` fires exactly once, on any thread:
+  `OK` with `unenforced_actions` (the actions the list uses that this engine
+  does not enforce: those rules are kept but have no effect), `INVALID` with
+  `rule_index` (the rule at fault, or -1 when the fault is the whole list or
+  WebKit's compiler gave no index) and a message, `LIMIT` (64 lists installed
+  already) or `FAILED`. Lists live until removed or the process ends: install
+  them at each launch.
+- `webview_content_rules_remove(identifier, done, user_data)` takes a list off
+  every view and partition and drops it.
+- `webview_content_rules_set(webview_id, identifiers, count)`: the lists a view
+  applies, in order (`count` 0: none), instead of its partition's; `identifiers`
+  `NULL` with `count` 0 makes it follow its partition again.
+  `webview_content_rules_set_partition(partition, identifiers, count)`: the
+  lists every view of the partition applies unless it has its own, including
+  views created later. A popup view (`"allowPopups": "window"`) starts with its
+  opener's own lists and allowed sites. At most 16 lists apply to a view or
+  partition.
+- `webview_content_rules_allow_sites(webview_id, hosts, count)`: on a page whose
+  top-level document's host is one of `hosts` or a subdomain of one, none of the
+  view's lists act (no block, block-cookies, css-display-none or make-https);
+  `count` 0 clears it. Hosts are ASCII domains (punycode for an IDN), at
+  most 1024.
+- `webview_content_rules_blocked_count(webview_id)`: the requests the view's
+  lists blocked since its last top-level navigation started (the blocked
+  navigation itself included), or -1 where
+  `LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT` is not reported.
+- `webview_content_rule_actions()`: the `LAUFEY_CONTENT_RULE_*` actions this
+  engine enforces (`BLOCK`, `BLOCK_COOKIES`, `CSS_DISPLAY_NONE`,
+  `IGNORE_PREVIOUS_RULES`, `MAKE_HTTPS`).
+
+A change of lists or allowed sites reaches the view's next requests and
+documents; a page already loaded keeps its style sheet and the outcome of
+requests it made until it reloads.
+
+### The format laufey accepts
+
+Every engine parses a list with laufey's own parser first, so a list is accepted
+or refused the same way everywhere, with the index of the rule at fault:
+
+- The JSON is an array of at most 150,000 rules in at most 32 MiB. Each rule is
+  `{"trigger": {...}, "action": {...}}` and nothing else.
+- `trigger`: `url-filter` (required), `url-filter-is-case-sensitive` (default
+  false: ASCII letters match in either case), at most one of `if-domain` /
+  `unless-domain` (the top-level document's host: lower-case ASCII, a leading
+  `*` takes subdomains too) and `if-top-url` / `unless-top-url` (url-filter
+  patterns matched against the top-level document's URL), `resource-type`
+  (`document`, `image`, `style-sheet`, `script`, `font`, `raw`, `svg-document`,
+  `media`, `popup`, `ping`, `fetch`, `websocket`, `other`) and `load-type`
+  (`first-party`, `third-party`). `load-context`, `if-frame-url`,
+  `unless-frame-url`, `request-method` and unknown fields are refused, never
+  ignored: laufey's matcher can't honour them, and a condition dropped silently
+  would block more than the list says.
+- `action.type`: `block`, `block-cookies`, `css-display-none` (with a
+  `selector`: no `{`, `}`, comment or control character, at most 8 KiB),
+  `ignore-previous-rules` or `make-https`. `notify`, `redirect`,
+  `modify-headers` and unknown types are refused.
+- `url-filter` is Safari's regular expression subset, at most 4 KiB of printable
+  ASCII: literal characters, `\` before a non-alphanumeric character, `.`,
+  character sets (`[a-z]`, `[^/]`), groups `(...)` (and `(?:...)`), the
+  quantifiers `*`, `+` and `?`, `^` only first and `$` only last. No `|`, no
+  `{n,m}`, no `\d` / `\w` / `\s` / `\b`, no lookarounds or backreferences.
+
+The rules of a list apply in order: a matching `ignore-previous-rules` drops the
+actions of the rules before it in that list (never another list's).
+`css-display-none` rules are matched against the document's URL and ignore
+`resource-type`.
+
+### Engines
+
+| Engine    | How                                                                                                                                                         | Actions enforced                                                                                              | Blocked count |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------- |
+| WKWebView | native: `WKContentRuleListStore` compiles the JSON, each view's `WKUserContentController` holds the lists                                                   | all                                                                                                           | no (-1)       |
+| WebKitGTK | native (2.24+): `WebKitUserContentFilterStore` compiles the JSON, each view's `WebKitUserContentManager` holds the filters                                  | all                                                                                                           | no (-1)       |
+| WebView2  | laufey's matcher on `WebResourceRequested` (every context and source); the main frame's document in `NavigationStarting`                                    | `block`, `make-https`, `css-display-none` (main frame only), `ignore-previous-rules`; **not** `block-cookies` | yes           |
+| CEF       | laufey's matcher in a `CefResourceRequestHandler` per request (`OnBeforeResourceLoad`, `CefCookieAccessFilter`); style sheets at each frame's `OnLoadStart` | all                                                                                                           | yes           |
+
+- **WKWebView** and **WebKitGTK** enforce lists exactly as Safari does, in
+  WebKit's own process. The compiled lists are kept under the app data directory
+  (`ContentRuleLists` / `ContentFilters`; WKWebView's default store or a
+  temporary directory without one) and replaced or removed with their lists.
+  Allowed sites: laufey appends an `ignore-previous-rules` rule with `if-domain`
+  `*<site>` to each list and compiles that variant once per set of sites, off
+  the caller's thread; until it is compiled the view keeps its lists as they
+  were. WebKit reports nothing per blocked request, so there is no count.
+- **WebView2** has no content blocker. A blocked request is answered with a 403
+  of laufey's own; a blocked main-frame navigation is cancelled with LOAD
+  `"failed"` / `"blocked"`; `make-https` rewrites a request's URI (the main
+  frame's navigation starts again over https). css-display-none is a style sheet
+  `ExecuteScript` adds to the main frame's document when its content starts
+  loading, not to frames. `block-cookies` is not enforced: WebView2 adds cookies
+  after `WebResourceRequested`, and shows `Set-Cookie` read-only.
+- **CEF** has no content blocker either. A blocked request is cancelled
+  (`RV_CANCEL`), `make-https` redirects inside the network stack
+  (`CefRequest::SetURL`), `block-cookies` neither sends nor saves cookies, and
+  every frame's document gets its style sheet at `OnLoadStart`. WebSockets never
+  reach the resource handler, so rules for them do not apply.
+
+Limits of laufey's matcher (WebView2, CEF): first- and third-party are decided
+by registrable domain without the Public Suffix List (the last two labels of the
+host, or three after a two-letter country code with a short second-level label
+such as `co.uk`); a URL longer than 64 KiB is matched on its first 64 KiB (and
+`$` never matches it); the injected style sheet lives in the page's own world,
+so the page can remove it (WebKit's is a user style sheet). Matching is linear
+in the URL's length (a Thompson NFA, no backtracking), and rules are prefiltered
+by a literal each must contain.
+
 ## Zoom, find, DevTools, context menu, print and clipboard
 
 Each is behind its `LAUFEY_WEBVIEW_CAP_*` bit; where it is not reported the call
