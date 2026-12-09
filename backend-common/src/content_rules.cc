@@ -1219,7 +1219,10 @@ int32_t ParseContentAllowedSites(const char* const* hosts, size_t count,
   }
   for (size_t i = 0; i < count; ++i) {
     std::string host = hosts[i] ? LowerAscii(hosts[i]) : std::string();
-    if (!host.empty() && (host[0] == '*' || host[0] == '.'))
+    // "*.x" and ".x" name the same site as "x".
+    if (host.rfind("*.", 0) == 0)
+      host.erase(0, 2);
+    else if (!host.empty() && host[0] == '.')
       host.erase(0, 1);
     while (!host.empty() && host.back() == '.')
       host.pop_back();
