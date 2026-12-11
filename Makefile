@@ -68,8 +68,13 @@ CEF_ROOT := $(CEF_DIR)/install
 
 ifeq ($(HOST_OS),macos)
   BREW_PREFIX := $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
-  LLVM_PREFIX := $(BREW_PREFIX)/opt/llvm
-  export LIBCLANG_PATH := $(LLVM_PREFIX)/lib
+  XCODE_DEV := $(shell xcode-select -p 2>/dev/null)
+  LIBCLANG_DYLIB := $(firstword $(wildcard \
+    $(if $(LIBCLANG_PATH),$(LIBCLANG_PATH)/libclang.dylib) \
+    $(BREW_PREFIX)/opt/llvm/lib/libclang.dylib \
+    $(XCODE_DEV)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib \
+    /Library/Developer/CommandLineTools/usr/lib/libclang.dylib))
+  export LIBCLANG_PATH := $(patsubst %/libclang.dylib,%,$(LIBCLANG_DYLIB))
 endif
 
 BUILD_DIR := $(CURDIR)/build
@@ -93,7 +98,7 @@ check-deps: ## Check that required build tools are installed
 	@command -v cmake >/dev/null || (echo "ERROR: cmake not found" && exit 1)
 	@command -v ninja >/dev/null || (echo "ERROR: ninja not found" && exit 1)
 ifeq ($(HOST_OS),macos)
-	@test -d "$(LLVM_PREFIX)" || (echo "ERROR: llvm not found. Run: brew install llvm" && exit 1)
+	@test -f "$(LIBCLANG_PATH)/libclang.dylib" || (echo "ERROR: libclang.dylib not found (install Xcode Command Line Tools or run: brew install llvm)" && exit 1)
 endif
 	@echo "All base dependencies OK."
 

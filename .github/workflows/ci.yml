@@ -705,7 +705,14 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install llvm
+        run: |
+          if [ -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" ] \
+            || [ -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ] \
+            || [ -f "$(brew --prefix 2>/dev/null)/opt/llvm/lib/libclang.dylib" ]; then
+            echo "libclang.dylib already available"
+          else
+            brew install llvm
+          fi
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
@@ -828,7 +835,19 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install llvm ninja
+        run: |
+          missing=()
+          if [ ! -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" ] \
+            && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ] \
+            && [ ! -f "$(brew --prefix 2>/dev/null)/opt/llvm/lib/libclang.dylib" ]; then
+            missing+=(llvm)
+          fi
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          else
+            echo "libclang.dylib and ninja already available"
+          fi
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
@@ -1419,7 +1438,19 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install llvm ninja
+        run: |
+          missing=()
+          if [ ! -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" ] \
+            && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ] \
+            && [ ! -f "$(brew --prefix 2>/dev/null)/opt/llvm/lib/libclang.dylib" ]; then
+            missing+=(llvm)
+          fi
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          else
+            echo "libclang.dylib and ninja already available"
+          fi
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
@@ -1694,7 +1725,19 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install llvm ninja
+        run: |
+          missing=()
+          if [ ! -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" ] \
+            && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ] \
+            && [ ! -f "$(brew --prefix 2>/dev/null)/opt/llvm/lib/libclang.dylib" ]; then
+            missing+=(llvm)
+          fi
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          else
+            echo "libclang.dylib and ninja already available"
+          fi
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
@@ -1796,7 +1839,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies (macOS)
-        run: brew install llvm ninja
+        run: |
+          missing=()
+          if [ ! -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" ] \
+            && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" ] \
+            && [ ! -f "$(brew --prefix 2>/dev/null)/opt/llvm/lib/libclang.dylib" ]; then
+            missing+=(llvm)
+          fi
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          else
+            echo "libclang.dylib and ninja already available"
+          fi
 
       - name: Cache CEF
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
