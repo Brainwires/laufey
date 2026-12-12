@@ -51,13 +51,16 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
+#include <gtk/gtkunixprint.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <webkit2/webkit2.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -165,7 +168,173 @@ struct ChildView {
   // Content blocking (API 66): the filters the content manager holds, as
   // Filters() names with the generation they were added at ("" for none).
   std::string content_rules;
+  // API 69 state.
+  std::string allowed_file_root;
+  bool inspectable = false;
+  bool cert_bypassed = false;
+  std::vector<std::string> last_cert_errors;
+  bool gpc_applied = false;
+  WebKitUserScript* gpc_script = nullptr;
 };
+
+struct PartitionPrivacyState {
+  bool block_third_party_cookies = false;
+  bool global_privacy_control = false;
+};
+
+std::map<std::string, PartitionPrivacyState>& PartitionPrivacy() {
+  static auto* m = new std::map<std::string, PartitionPrivacyState>();
+  return *m;
+}
+
+bool EffectiveGpc(const ChildView& v) {
+  if (v.options.has_global_privacy_control)
+    return v.options.global_privacy_control;
+  auto it = PartitionPrivacy().find(v.options.partition);
+  return it != PartitionPrivacy().end() && it->second.global_privacy_control;
+}
+
+struct PendingCertError {
+  uint64_t id = 0;
+  uint32_t view_id = 0;
+  GTlsCertificate* cert = nullptr;
+  std::string host;
+  std::string url;
+};
+
+std::map<uint64_t, PendingCertError>& PendingCertErrors() {
+  static auto* m = new std::map<uint64_t, PendingCertError>();
+  return *m;
+}
+
+uint64_t NextCertErrorId() {
+  static uint64_t next = 1;
+  return next++;
+}
+
+size_t CountPendingCertErrorsForView(uint32_t view_id) {
+  size_t n = 0;
+  for (const auto& [_, p] : PendingCertErrors()) {
+    if (p.view_id == view_id)
+      ++n;
+  }
+  return n;
+}
+
+void CancelPendingCertErrorsOfView(uint32_t view_id) {
+  std::vector<PendingCertError> to_cancel;
+  auto& m = PendingCertErrors();
+  for (auto it = m.begin(); it != m.end();) {
+    if (it->second.view_id == view_id) {
+      to_cancel.push_back(std::move(it->second));
+      it = m.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& p : to_cancel) {
+    if (p.cert)
+      g_object_unref(p.cert);
+    WebViewSinks::Instance().Emit(view_id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+                                  laufey_common::WebViewCertErrorJson(
+                                      p.id, "cancelled", "", "", true, {}, {}));
+  }
+}
+
+std::vector<std::string> ExtractGtlsChainB64(GTlsCertificate* leaf) {
+  std::vector<std::string> out;
+  for (GTlsCertificate* c = leaf; c != nullptr;
+       c = g_tls_certificate_get_issuer(c)) {
+    GByteArray* der = nullptr;
+    g_object_get(c, "certificate", &der, nullptr);
+    if (der && der->data && der->len > 0) {
+      out.push_back(laufey_common::WebViewBase64Encode(der->data, der->len));
+    }
+    if (der)
+      g_byte_array_unref(der);
+    if (out.size() >= 16)
+      break;
+  }
+  return out;
+}
+
+std::vector<std::string> ClassifyGtlsFlags(GTlsCertificateFlags flags) {
+  std::vector<std::string> errs;
+  if (flags & G_TLS_CERTIFICATE_EXPIRED)
+    errs.push_back("expired");
+  if (flags & G_TLS_CERTIFICATE_NOT_ACTIVATED)
+    errs.push_back("not-yet-valid");
+  if (flags & G_TLS_CERTIFICATE_BAD_IDENTITY)
+    errs.push_back("hostname-mismatch");
+  if (flags & G_TLS_CERTIFICATE_REVOKED)
+    errs.push_back("revoked");
+  if (flags & G_TLS_CERTIFICATE_UNKNOWN_CA)
+    errs.push_back("untrusted-root");
+  if (flags & G_TLS_CERTIFICATE_INSECURE)
+    errs.push_back("weak-algorithm");
+  if ((flags & G_TLS_CERTIFICATE_GENERIC_ERROR) || (flags != 0 && errs.empty()))
+    errs.push_back("invalid");
+  return errs;
+}
+
+std::string HostFromUrl(const std::string& url) {
+  size_t pos = url.find("://");
+  if (pos == std::string::npos)
+    return "";
+  pos += 3;
+  size_t end = url.find_first_of("/?#:@", pos);
+  if (end != std::string::npos && url[end] == '@') {
+    pos = end + 1;
+    end = url.find_first_of("/?:#", pos);
+  }
+  if (pos < url.size() && url[pos] == '[') {
+    size_t close = url.find(']', pos);
+    if (close != std::string::npos)
+      return url.substr(pos, close - pos + 1);
+  }
+  return end == std::string::npos ? url.substr(pos)
+                                  : url.substr(pos, end - pos);
+}
+
+void ApplyGpcTo(ChildView* v) {
+  if (!v || !v->content_manager)
+    return;
+  bool want = EffectiveGpc(*v);
+  if (want == v->gpc_applied)
+    return;
+  if (want) {
+    WebKitUserScript* script = webkit_user_script_new(
+        laufey_common::kWebViewGpcScript, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
+    webkit_user_content_manager_add_script(v->content_manager, script);
+    v->gpc_script = script;
+    v->gpc_applied = true;
+  } else {
+    if (v->gpc_script) {
+      webkit_user_script_unref(v->gpc_script);
+      v->gpc_script = nullptr;
+    }
+    v->gpc_applied = false;
+  }
+}
+
+void ApplyCookiePolicyToContext(WebKitWebContext* ctx, bool block_3p) {
+  if (!ctx)
+    return;
+  WebKitWebsiteDataManager* mgr =
+      webkit_web_context_get_website_data_manager(ctx);
+  if (!mgr)
+    return;
+  WebKitCookieManager* cm = webkit_website_data_manager_get_cookie_manager(mgr);
+  if (cm) {
+    webkit_cookie_manager_set_accept_policy(
+        cm, block_3p ? WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY
+                     : WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
+  }
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  webkit_website_data_manager_set_itp_enabled(mgr, block_3p ? TRUE : FALSE);
+#endif
+}
 
 // GTK thread only.
 std::map<uint32_t, ChildView>& Views() {
@@ -417,6 +586,12 @@ WebKitWebContext* ContextFor(const std::string& partition) {
   WebKitWebContext* context =
       webkit_web_context_new_with_website_data_manager(manager);
   g_object_unref(manager);  // the context keeps its own reference
+  // Guarantee per-view web process isolation (WebKitGTK 2.40+ default).
+  webkit_web_context_set_process_model(
+      context, WEBKIT_PROCESS_MODEL_MULTIPLE_SECONDARY_PROCESSES);
+  auto pit = PartitionPrivacy().find(partition);
+  if (pit != PartitionPrivacy().end())
+    ApplyCookiePolicyToContext(context, pit->second.block_third_party_cookies);
   // No URI scheme is registered on it, and no web extension is loaded.
   g_signal_connect(context, "download-started", G_CALLBACK(OnDownloadStarted),
                    nullptr);
@@ -1511,7 +1686,9 @@ gboolean OnDecidePolicy(WebKitWebView* web_view, WebKitPolicyDecision* decision,
           action ? webkit_navigation_action_get_request(action) : nullptr;
       std::string url =
           Str(request ? webkit_uri_request_get_uri(request) : nullptr);
-      if (!v || !laufey_common::IsAllowedWebViewNavigation(url) ||
+      if (!v ||
+          !laufey_common::IsAllowedWebViewNavigationWithFileRoot(
+              url, v->allowed_file_root) ||
           EmitLinkClick(v, action, url))
         webkit_policy_decision_ignore(decision);
       else
@@ -1587,22 +1764,49 @@ void OnLoadChanged(WebKitWebView* web_view, WebKitLoadEvent event,
       v->committed.LoadStarted();
       // A new main-frame navigation: the old page's requests go away.
       CancelAppPermissions(id);
+      CancelPendingCertErrorsOfView(id);
       v = Find(id);
       if (!v)
         return;
+      v->cert_bypassed = false;
+      v->last_cert_errors.clear();
       SetLoad(v, "loading", CurrentUrl(v));
       break;
     }
     case WEBKIT_LOAD_REDIRECTED:
       break;
-    case WEBKIT_LOAD_COMMITTED:
+    case WEBKIT_LOAD_COMMITTED: {
       // At commit the URI is the committed document's.
-      v->committed.Committed(laufey_common::WebViewOriginOf(CurrentUrl(v)));
-      SetLoad(v, "interactive", CurrentUrl(v));
+      std::string cur_url = CurrentUrl(v);
+      v->committed.Committed(laufey_common::WebViewOriginOf(cur_url));
+      SetLoad(v, "interactive", cur_url);
+      GTlsCertificate* cert = nullptr;
+      GTlsCertificateFlags flags = static_cast<GTlsCertificateFlags>(0);
+      if (cur_url.rfind("https://", 0) == 0 ||
+          cur_url.rfind("HTTPS://", 0) == 0) {
+        webkit_web_view_get_tls_info(web_view, &cert, &flags);
+        std::vector<std::string> errs = ClassifyGtlsFlags(flags);
+        std::vector<std::string> chain = ExtractGtlsChainB64(cert);
+        const char* state =
+            (flags != 0 || v->cert_bypassed) ? "broken" : "secure";
+        Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+             laufey_common::WebViewSecurityInfoJson(
+                 state, "", "", !errs.empty() ? errs : v->last_cert_errors,
+                 chain));
+      } else if (cur_url.rfind("http://", 0) == 0 ||
+                 cur_url.rfind("HTTP://", 0) == 0) {
+        Emit(
+            v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+            laufey_common::WebViewSecurityInfoJson("insecure", "", "", {}, {}));
+      } else {
+        Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+             laufey_common::WebViewSecurityInfoJson("neutral", "", "", {}, {}));
+      }
       // The back-forward list has the entry once the load commits: report
       // the history edges again.
       ScheduleUrlEvent(v->id);
       break;
+    }
     case WEBKIT_LOAD_FINISHED:
       // Also after a failed load: the shown document is still the
       // committed one.
@@ -1644,6 +1848,24 @@ gboolean OnLoadFailedWithTlsErrors(WebKitWebView* web_view, gchar* failing_uri,
     return TRUE;
   v->load_ended = true;
   std::string url = failing_uri ? failing_uri : CurrentUrl(v);
+  std::vector<std::string> err_list = ClassifyGtlsFlags(errors);
+  v->last_cert_errors = err_list;
+  if (certificate && CountPendingCertErrorsForView(v->id) <
+                         LAUFEY_WEBVIEW_MAX_PENDING_CERT_ERRORS) {
+    uint64_t req_id = NextCertErrorId();
+    std::string host = HostFromUrl(url);
+    PendingCertError p;
+    p.id = req_id;
+    p.view_id = v->id;
+    p.cert = G_TLS_CERTIFICATE(g_object_ref(certificate));
+    p.host = host;
+    p.url = url;
+    PendingCertErrors()[req_id] = std::move(p);
+    std::vector<std::string> chain = ExtractGtlsChainB64(certificate);
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+         laufey_common::WebViewCertErrorJson(req_id, "requested", url, host,
+                                             true, err_list, chain));
+  }
   SetLoad(v, "failed", url, "tls", "the site's certificate is not trusted");
   return TRUE;  // handled: no load-failed follows
 }
@@ -1651,10 +1873,41 @@ gboolean OnLoadFailedWithTlsErrors(WebKitWebView* web_view, gchar* failing_uri,
 void OnWebProcessTerminated(WebKitWebView* web_view,
                             WebKitWebProcessTerminationReason reason,
                             gpointer data) {
-  if (ChildView* v = Find(DataId(data)))
+  if (ChildView* v = Find(DataId(data))) {
+    const char* reason_str = "unknown";
+    switch (reason) {
+      case WEBKIT_WEB_PROCESS_CRASHED:
+        reason_str = "crash";
+        break;
+      case WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT:
+        reason_str = "memory";
+        break;
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+      case WEBKIT_WEB_PROCESS_TERMINATED_BY_API:
+        reason_str = "killed";
+        break;
+#endif
+      default:
+        break;
+    }
+    CancelPendingCertErrorsOfView(v->id);
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED,
+         laufey_common::WebViewProcessTerminatedJson(reason_str, false, 0));
     SetLoad(v, "failed", CurrentUrl(v), "failed",
             "the page's web content process ended");
+  }
 }
+
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+void OnIsWebProcessResponsive(GObject* object, GParamSpec*, gpointer data) {
+  if (ChildView* v = Find(DataId(data))) {
+    gboolean responsive =
+        webkit_web_view_get_is_web_process_responsive(WEBKIT_WEB_VIEW(object));
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+         laufey_common::WebViewResponsiveJson(responsive != FALSE));
+  }
+}
+#endif
 
 void OnTitle(GObject* object, GParamSpec*, gpointer data) {
   ChildView* v = Find(DataId(data));
@@ -2103,7 +2356,8 @@ uint32_t Capabilities() {
   caps |= LAUFEY_WEBVIEW_CAP_MENU_ACCELERATORS |
           LAUFEY_WEBVIEW_CAP_FORWARD_KEYS | LAUFEY_WEBVIEW_CAP_UNHANDLED_KEYS |
           LAUFEY_WEBVIEW_CAP_FORWARD_KEYS_BEFORE_MENU |
-          LAUFEY_WEBVIEW_CAP_KEY_UP | LAUFEY_WEBVIEW_CAP_BLUR;
+          LAUFEY_WEBVIEW_CAP_KEY_UP | LAUFEY_WEBVIEW_CAP_BLUR |
+          LAUFEY_WEBVIEW_CAP_DEVTOOLS | LAUFEY_WEBVIEW_CAP_PRINT;
   if (HasPersistentRoot())
     caps |= LAUFEY_WEBVIEW_CAP_PERSISTENT_PARTITIONS;
   // API 59: no LAUFEY_WEBVIEW_CAP_DOWNLOAD_PAUSE (WebKitGTK can't pause or
@@ -2268,9 +2522,12 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   WebKitSettings* settings = webkit_web_view_get_settings(view);
   if (!options.user_agent.empty())
     webkit_settings_set_user_agent(settings, options.user_agent.c_str());
-  // Web Inspector follows the app's own page (LAUFEY_INSPECTABLE).
+  bool initial_inspectable = options.has_inspectable
+                                 ? options.inspectable
+                                 : laufey_common::LaunchInspectable();
+  // Web Inspector follows per-view inspectability or LAUFEY_INSPECTABLE.
   webkit_settings_set_enable_developer_extras(
-      settings, laufey_common::LaunchInspectable() ? TRUE : FALSE);
+      settings, initial_inspectable ? TRUE : FALSE);
   // getUserMedia exists (WebKitGTK leaves it off); who may capture is
   // OnPermissionRequest's decision.
   webkit_settings_set_enable_media_stream(settings, TRUE);
@@ -2288,6 +2545,10 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
                    G_CALLBACK(OnLoadFailedWithTlsErrors), data);
   g_signal_connect(view, "web-process-terminated",
                    G_CALLBACK(OnWebProcessTerminated), data);
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+  g_signal_connect(view, "notify::is-web-process-responsive",
+                   G_CALLBACK(OnIsWebProcessResponsive), data);
+#endif
   g_signal_connect(view, "permission-request", G_CALLBACK(OnPermissionRequest),
                    data);
   g_signal_connect(view, "notify::title", G_CALLBACK(OnTitle), data);
@@ -2312,6 +2573,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   v.options = options;
   v.bounds = options.bounds;
   v.visible = options.visible;
+  v.inspectable = initial_inspectable;
+  v.allowed_file_root = options.read_access_url;
+  if (options.has_block_third_party_cookies) {
+    ApplyCookiePolicyToContext(webkit_web_view_get_context(view),
+                               options.block_third_party_cookies);
+  }
+  ApplyGpcTo(&v);
 
   // Content blocking (API 66): the partition's lists before the first load
   // (a popup's: OpenPopupWindow, which knows its opener).
@@ -2350,7 +2618,9 @@ uint32_t Create(uint32_t window_id, void* overlay_ptr,
     return 0;
   }
   WebKitWebView* view = MakeView(id, window_id, overlay, nullptr, options);
-  webkit_web_view_load_uri(view, options.url.c_str());
+  const std::string& initial_url =
+      !options.file_url.empty() ? options.file_url : options.url;
+  webkit_web_view_load_uri(view, initial_url.c_str());
   *status_out = LAUFEY_WEBVIEW_OK;
   return id;
 }
@@ -2430,6 +2700,7 @@ int32_t Navigate(uint32_t id, const std::string& url) {
   ChildView* v = Find(id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
+  v->allowed_file_root.clear();
   webkit_web_view_load_uri(v->view, url.c_str());
   return LAUFEY_WEBVIEW_OK;
 }
@@ -2540,9 +2811,10 @@ namespace {
 bool CloseView(uint32_t id, bool close_popup_window) {
   if (!Find(id))
     return false;
-  // Its downloads and permission requests end before CLOSED ("cancelled").
+  // Its downloads, permission requests and cert errors end before CLOSED.
   CancelAppDownloadsOf(id);
   CancelAppPermissions(id);
+  CancelPendingCertErrorsOfView(id);
   auto it = Views().find(id);
   if (it == Views().end())
     return false;
@@ -2567,6 +2839,10 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   if (gtk_widget_get_parent(widget) == v.overlay)
     gtk_container_remove(GTK_CONTAINER(v.overlay), widget);
   gtk_widget_destroy(widget);
+  if (v.gpc_script) {
+    webkit_user_script_unref(v.gpc_script);
+    v.gpc_script = nullptr;
+  }
   g_object_unref(v.view);
   g_object_unref(v.content_manager);
   g_object_unref(v.overlay);
@@ -2719,6 +2995,343 @@ bool OwnsPointerEvent(GtkWidget* window, void* event_ptr) {
       return true;
   }
   return false;
+}
+
+// --- API 69 implementations -------------------------------------------------
+
+int32_t OpenDevTools(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->inspectable)
+    return LAUFEY_WEBVIEW_NOT_ALLOWED;
+  WebKitWebInspector* inspector = webkit_web_view_get_inspector(v->view);
+  if (!inspector)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  webkit_web_inspector_show(inspector);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+bool Print(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v || !webkit_web_view_get_uri(v->view))
+    return false;
+  WebKitPrintOperation* op = webkit_print_operation_new(v->view);
+  GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(v->view));
+  GtkWindow* parent = GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
+  webkit_print_operation_run_dialog(op, parent);
+  g_object_unref(op);
+  return true;
+}
+
+uint32_t CapabilitiesEx() {
+  uint32_t caps =
+      LAUFEY_WEBVIEW_CAP_EX_FILE_URL | LAUFEY_WEBVIEW_CAP_EX_TLS_INFO |
+      LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR |
+      LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
+      LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES | LAUFEY_WEBVIEW_CAP_EX_GPC_JS |
+      LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+  caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE;
+#endif
+  return caps;
+}
+
+int32_t LoadFile(uint32_t id, const std::string& file_url,
+                 const std::string& read_access_url) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->allowed_file_root = read_access_url;
+  webkit_web_view_load_uri(v->view, file_url.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t GetSecurityInfo(uint32_t id, laufey_webview_eval_fn callback,
+                        void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string cur_url = CurrentUrl(v);
+  std::string json;
+  if (cur_url.rfind("https://", 0) == 0 || cur_url.rfind("HTTPS://", 0) == 0) {
+    GTlsCertificate* cert = nullptr;
+    GTlsCertificateFlags flags = static_cast<GTlsCertificateFlags>(0);
+    webkit_web_view_get_tls_info(v->view, &cert, &flags);
+    std::vector<std::string> errs = ClassifyGtlsFlags(flags);
+    std::vector<std::string> chain = ExtractGtlsChainB64(cert);
+    const char* state = (flags != 0 || v->cert_bypassed) ? "broken" : "secure";
+    json = laufey_common::WebViewSecurityInfoJson(
+        state, "", "", !errs.empty() ? errs : v->last_cert_errors, chain);
+  } else if (cur_url.rfind("http://", 0) == 0 ||
+             cur_url.rfind("HTTP://", 0) == 0) {
+    json = laufey_common::WebViewSecurityInfoJson("insecure", "", "", {}, {});
+  } else {
+    json = laufey_common::WebViewSecurityInfoJson("neutral", "", "", {}, {});
+  }
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  auto& m = PendingCertErrors();
+  auto it = m.find(request_id);
+  if (it == m.end() || it->second.view_id != id)
+    return LAUFEY_WEBVIEW_INVALID;
+  PendingCertError p = std::move(it->second);
+  m.erase(it);
+  if (allow && p.cert && !p.host.empty()) {
+    WebKitWebContext* ctx = webkit_web_view_get_context(v->view);
+    webkit_web_context_allow_tls_certificate_for_host(ctx, p.cert,
+                                                      p.host.c_str());
+    v->cert_bypassed = true;
+    if (!p.url.empty())
+      webkit_web_view_load_uri(v->view, p.url.c_str());
+  }
+  if (p.cert)
+    g_object_unref(p.cert);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t TerminateProcess(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+#if WEBKIT_CHECK_VERSION(2, 34, 0)
+  webkit_web_view_terminate_web_process(v->view);
+  return LAUFEY_WEBVIEW_OK;
+#else
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+#endif
+}
+
+int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
+                       void* user_data) {
+  if (!Find(id))
+    return LAUFEY_WEBVIEW_CLOSED;
+  // WebKitGTK does not expose per-view web process PIDs via public API.
+  std::string json = laufey_common::WebViewProcessInfoJson(false, 0, false, 0);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetPrivacyPolicy(const std::string& partition,
+                         const laufey_common::WebViewPrivacyPolicy& policy,
+                         laufey_webview_eval_fn callback, void* user_data) {
+  auto& state = PartitionPrivacy()[partition];
+  if (policy.has_block_third_party_cookies)
+    state.block_third_party_cookies = policy.block_third_party_cookies;
+  if (policy.has_global_privacy_control)
+    state.global_privacy_control = policy.global_privacy_control;
+
+  auto ctx_it = Contexts().find(partition);
+  if (ctx_it != Contexts().end())
+    ApplyCookiePolicyToContext(ctx_it->second, state.block_third_party_cookies);
+  for (auto& [vid, v] : Views()) {
+    if (v.options.partition == partition)
+      ApplyGpcTo(&v);
+  }
+  callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetInspectable(uint32_t id, bool inspectable) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->inspectable = inspectable;
+  WebKitSettings* settings = webkit_web_view_get_settings(v->view);
+  webkit_settings_set_enable_developer_extras(settings,
+                                              inspectable ? TRUE : FALSE);
+  if (!inspectable) {
+    WebKitWebInspector* inspector = webkit_web_view_get_inspector(v->view);
+    if (inspector)
+      webkit_web_inspector_close(inspector);
+  }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsInspectable(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  return v->inspectable ? 1 : 0;
+}
+
+namespace {
+
+struct ChildPdfData {
+  laufey_webview_capture_fn callback;
+  void* user_data;
+  std::string output_path;
+  bool failed = false;
+  std::string error_msg;
+};
+
+void OnChildPdfFailed(WebKitPrintOperation*, GError* err, gpointer user_data) {
+  auto* d = static_cast<ChildPdfData*>(user_data);
+  d->failed = true;
+  d->error_msg =
+      (err && err->message) ? err->message : "WebKitPrintOperation failed";
+}
+
+void OnChildPdfFinished(WebKitPrintOperation* op, gpointer user_data) {
+  auto* d = static_cast<ChildPdfData*>(user_data);
+  if (d->failed) {
+    d->callback(d->user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                d->error_msg.c_str());
+  } else {
+    std::ifstream ifs(d->output_path, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+    if (bytes.empty()) {
+      d->callback(d->user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                  "PDF output was empty");
+    } else {
+      d->callback(d->user_data, LAUFEY_WEBVIEW_OK, bytes.data(), bytes.size(),
+                  nullptr);
+    }
+  }
+  unlink(d->output_path.c_str());
+  g_object_unref(op);
+  delete d;
+}
+
+struct ChildPdfPrinterSearch {
+  uint32_t view_id;
+  laufey_common::WebViewPdfOptions opts;
+  laufey_webview_capture_fn callback;
+  void* user_data;
+  std::string printer;
+  guint timeout_id = 0;
+  bool settled = false;
+};
+
+void RunChildPdfOnPrinter(uint32_t view_id,
+                          const laufey_common::WebViewPdfOptions& opts,
+                          const std::string& printer,
+                          laufey_webview_capture_fn callback, void* user_data) {
+  ChildView* v = Find(view_id);
+  if (!v || !v->view) {
+    callback(user_data, LAUFEY_WEBVIEW_CLOSED, nullptr, 0, "view closed");
+    return;
+  }
+  if (!webkit_web_view_get_uri(v->view)) {
+    callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+             "nothing has been loaded in the view yet");
+    return;
+  }
+  gchar* tmp_path = nullptr;
+  GError* tmp_err = nullptr;
+  int fd = g_file_open_tmp("laufey-wv-pdf-XXXXXX", &tmp_path, &tmp_err);
+  if (fd < 0) {
+    callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+             (tmp_err && tmp_err->message) ? tmp_err->message
+                                           : "failed to create temp file");
+    if (tmp_err)
+      g_error_free(tmp_err);
+    return;
+  }
+  close(fd);
+  gchar* uri = g_filename_to_uri(tmp_path, nullptr, nullptr);
+  std::string path_str = tmp_path;
+  g_free(tmp_path);
+  if (!uri) {
+    unlink(path_str.c_str());
+    callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+             "invalid temp file path");
+    return;
+  }
+
+  GtkPrintSettings* settings = gtk_print_settings_new();
+  gtk_print_settings_set_printer(settings, printer.c_str());
+  gtk_print_settings_set(settings, GTK_PRINT_SETTINGS_OUTPUT_URI, uri);
+  gtk_print_settings_set(settings, GTK_PRINT_SETTINGS_OUTPUT_FILE_FORMAT,
+                         "pdf");
+  gtk_print_settings_set_scale(settings, opts.scale * 100.0);
+  g_free(uri);
+
+  GtkPageSetup* setup = gtk_page_setup_new();
+  gtk_page_setup_set_orientation(setup, opts.landscape
+                                            ? GTK_PAGE_ORIENTATION_LANDSCAPE
+                                            : GTK_PAGE_ORIENTATION_PORTRAIT);
+  GtkPaperSize* paper =
+      gtk_paper_size_new_custom("custom", "custom", opts.paper_width_in,
+                                opts.paper_height_in, GTK_UNIT_INCH);
+  gtk_page_setup_set_paper_size(setup, paper);
+  gtk_paper_size_free(paper);
+  gtk_page_setup_set_top_margin(setup, opts.margin_top_in, GTK_UNIT_INCH);
+  gtk_page_setup_set_bottom_margin(setup, opts.margin_bottom_in, GTK_UNIT_INCH);
+  gtk_page_setup_set_left_margin(setup, opts.margin_left_in, GTK_UNIT_INCH);
+  gtk_page_setup_set_right_margin(setup, opts.margin_right_in, GTK_UNIT_INCH);
+
+  auto* d = new ChildPdfData{callback, user_data, path_str, false, ""};
+  WebKitPrintOperation* op = webkit_print_operation_new(v->view);
+  webkit_print_operation_set_print_settings(op, settings);
+  webkit_print_operation_set_page_setup(op, setup);
+  g_object_unref(settings);
+  g_object_unref(setup);
+  g_signal_connect(op, "failed", G_CALLBACK(OnChildPdfFailed), d);
+  g_signal_connect(op, "finished", G_CALLBACK(OnChildPdfFinished), d);
+  webkit_print_operation_print(op);
+}
+
+gboolean FindChildPdfPrinter(GtkPrinter* printer, gpointer data) {
+  auto* s = static_cast<ChildPdfPrinterSearch*>(data);
+  if (gtk_printer_accepts_pdf(printer) &&
+      g_strcmp0(gtk_printer_get_name(printer), "Print to File") == 0) {
+    s->printer = gtk_printer_get_name(printer);
+    return TRUE;
+  }
+  if (s->printer.empty() && gtk_printer_accepts_pdf(printer)) {
+    const char* name = gtk_printer_get_name(printer);
+    if (name)
+      s->printer = name;
+  }
+  return FALSE;
+}
+
+void ChildPdfSearchDone(gpointer data) {
+  auto* s = static_cast<ChildPdfPrinterSearch*>(data);
+  if (s->timeout_id) {
+    g_source_remove(s->timeout_id);
+    s->timeout_id = 0;
+  }
+  if (!s->settled) {
+    s->settled = true;
+    std::string p = s->printer.empty() ? "Print to File" : s->printer;
+    RunChildPdfOnPrinter(s->view_id, s->opts, p, s->callback, s->user_data);
+  }
+  delete s;
+}
+
+gboolean ChildPdfSearchTimeout(gpointer data) {
+  auto* s = static_cast<ChildPdfPrinterSearch*>(data);
+  s->timeout_id = 0;
+  if (!s->settled) {
+    s->settled = true;
+    std::string p = s->printer.empty() ? "Print to File" : s->printer;
+    RunChildPdfOnPrinter(s->view_id, s->opts, p, s->callback, s->user_data);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+}  // namespace
+
+int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
+                   laufey_webview_capture_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!webkit_web_view_get_uri(v->view))
+    return LAUFEY_WEBVIEW_FAILED;
+  auto* s = new ChildPdfPrinterSearch{id, opts, callback, user_data, ""};
+  s->timeout_id = g_timeout_add(5000, ChildPdfSearchTimeout, s);
+  gtk_enumerate_printers(FindChildPdfPrinter, s, ChildPdfSearchDone, FALSE);
+  return LAUFEY_WEBVIEW_OK;
 }
 
 }  // namespace laufey_child_webview_linux

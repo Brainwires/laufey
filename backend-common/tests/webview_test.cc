@@ -1057,6 +1057,137 @@ static void TestPopupRegistry() {
   r.ResetForTest();
 }
 
+static void TestApi69FileUrls() {
+  EXPECT(IsAllowedWebViewFileUrl("file:///Users/a/doc.html",
+                                 "file:///Users/a/doc.html"));
+  EXPECT(IsAllowedWebViewFileUrl("file:///Users/a/sub/index.html",
+                                 "file:///Users/a"));
+  EXPECT(IsAllowedWebViewFileUrl("file:///Users/a/sub/index.html",
+                                 "file:///Users/a/"));
+  EXPECT(IsAllowedWebViewFileUrl("file://localhost/Users/a/index.html",
+                                 "file:///Users/a"));
+  // Sibling prefix collision must be rejected.
+  EXPECT(!IsAllowedWebViewFileUrl("file:///Users/alice/index.html",
+                                  "file:///Users/a"));
+  // Traversal, null byte, backslash, non-file schemes must be rejected.
+  EXPECT(!IsAllowedWebViewFileUrl("file:///Users/a/../b/index.html",
+                                  "file:///Users/a"));
+  EXPECT(!IsAllowedWebViewFileUrl("file:///Users/a/%2e%2e/b/index.html",
+                                  "file:///Users/a"));
+  EXPECT(!IsAllowedWebViewFileUrl("file:///Users/a/foo%00bar.html",
+                                  "file:///Users/a"));
+  EXPECT(
+      !IsAllowedWebViewFileUrl("file:///Users/a\\b.html", "file:///Users/a"));
+  EXPECT(!IsAllowedWebViewFileUrl("https://example.com/a.html",
+                                  "file:///Users/a"));
+  EXPECT(!IsAllowedWebViewFileUrl("file:///Users/a/index.html", ""));
+  // Remote host in file:// URL rejected.
+  EXPECT(!IsAllowedWebViewFileUrl("file://evil.example/share/a.html",
+                                  "file://evil.example/share"));
+  // Navigation with file root allows http(s), about:blank, and confined
+  // file://.
+  EXPECT(IsAllowedWebViewNavigationWithFileRoot("https://example.com/", ""));
+  EXPECT(!IsAllowedWebViewNavigationWithFileRoot("file:///Users/a/b.html", ""));
+  EXPECT(IsAllowedWebViewNavigationWithFileRoot("file:///Users/a/b.html",
+                                                "file:///Users/a"));
+  EXPECT(!IsAllowedWebViewNavigationWithFileRoot("file:///Users/other/b.html",
+                                                 "file:///Users/a"));
+  EXPECT(
+      IsAllowedWebViewNavigationWithFileRoot("about:blank", "file:///Users/a"));
+}
+
+static void TestApi69OptionsAndParsers() {
+  WebViewOptions o;
+  std::string error;
+  // fileUrl requires readAccessUrl and containment.
+  EXPECT(
+      Parse(
+          R"({"x":0,"y":0,"width":10,"height":10,"fileUrl":"file:///tmp/a.html"})",
+          &o, &error) == LAUFEY_WEBVIEW_INVALID);
+  EXPECT(
+      Parse(
+          R"({"x":0,"y":0,"width":10,"height":10,"fileUrl":"file:///tmp/a.html","readAccessUrl":"file:///var"})",
+          &o, &error) == LAUFEY_WEBVIEW_NOT_ALLOWED_URL);
+  EXPECT(
+      Parse(
+          R"({"x":0,"y":0,"width":10,"height":10,"fileUrl":"file:///tmp/a.html","readAccessUrl":"file:///tmp","inspectable":true,"blockThirdPartyCookies":true,"globalPrivacyControl":true})",
+          &o, &error) == LAUFEY_WEBVIEW_OK);
+  EXPECT(o.file_url == "file:///tmp/a.html");
+  EXPECT(o.read_access_url == "file:///tmp");
+  EXPECT(o.has_inspectable && o.inspectable);
+  EXPECT(o.has_block_third_party_cookies && o.block_third_party_cookies);
+  EXPECT(o.has_global_privacy_control && o.global_privacy_control);
+
+  // Privacy policy parser.
+  WebViewPrivacyPolicy p;
+  EXPECT(ParseWebViewPrivacyPolicy(
+             R"({"blockThirdPartyCookies":true,"globalPrivacyControl":false})",
+             &p, &error) == LAUFEY_WEBVIEW_OK);
+  EXPECT(p.has_block_third_party_cookies && p.block_third_party_cookies);
+  EXPECT(p.has_global_privacy_control && !p.global_privacy_control);
+  EXPECT(ParseWebViewPrivacyPolicy(R"({"blockThirdPartyCookies":"yes"})", &p,
+                                   &error) == LAUFEY_WEBVIEW_INVALID);
+  EXPECT(ParseWebViewPrivacyPolicy("not json", &p, &error) ==
+         LAUFEY_WEBVIEW_INVALID);
+
+  // PDF options parser.
+  WebViewPdfOptions pdf;
+  EXPECT(ParseWebViewPdfOptions("", &pdf, &error) == LAUFEY_WEBVIEW_OK);
+  EXPECT(!pdf.landscape && pdf.print_background && pdf.scale == 1.0);
+  EXPECT(
+      ParseWebViewPdfOptions(
+          R"({"landscape":true,"printBackground":false,"scale":1.5,"paperWidthIn":8.27,"paperHeightIn":11.69,"marginTopIn":0.5,"marginBottomIn":0.5,"marginLeftIn":0.25,"marginRightIn":0.25,"pageRanges":"1-3,5"})",
+          &pdf, &error) == LAUFEY_WEBVIEW_OK);
+  EXPECT(pdf.landscape && !pdf.print_background && pdf.scale == 1.5);
+  EXPECT(pdf.page_ranges == "1-3,5");
+  EXPECT(ParseWebViewPdfOptions(R"({"scale":0.05})", &pdf, &error) ==
+         LAUFEY_WEBVIEW_INVALID);
+  EXPECT(ParseWebViewPdfOptions(R"({"paperWidthIn":0})", &pdf, &error) ==
+         LAUFEY_WEBVIEW_INVALID);
+  EXPECT(ParseWebViewPdfOptions(R"({"marginTopIn":-1})", &pdf, &error) ==
+         LAUFEY_WEBVIEW_INVALID);
+}
+
+static void TestApi69BuildersAndBase64() {
+  const uint8_t bytes[] = {'H', 'e', 'l', 'l', 'o'};
+  EXPECT(WebViewBase64Encode(bytes, sizeof(bytes)) == "SGVsbG8=");
+  EXPECT(WebViewBase64Encode(nullptr, 0).empty());
+
+  EXPECT(WebViewProcessTerminatedJson("crash", true, -11) ==
+         R"({"reason":"crash","exitCode":-11})");
+  EXPECT(WebViewProcessTerminatedJson("memory", false, 0) ==
+         R"({"reason":"memory"})");
+  EXPECT(WebViewResponsiveJson(true) == R"({"responsive":true})");
+  EXPECT(WebViewResponsiveJson(false) == R"({"responsive":false})");
+  EXPECT(WebViewProcessInfoJson(true, 4242, true, 1048576) ==
+         R"({"pid":4242,"memoryBytes":1048576})");
+  EXPECT(WebViewProcessInfoJson(false, 0, false, 0) == "{}");
+
+  std::string sec = WebViewSecurityInfoJson(
+      "secure", "TLS 1.3", "TLS_AES_256_GCM_SHA384", {}, {"AQID"});
+  EXPECT(sec.find(R"("state":"secure")") != std::string::npos);
+  EXPECT(sec.find(R"("protocol":"TLS 1.3")") != std::string::npos);
+  EXPECT(sec.find(R"("chainDerB64":["AQID"])") != std::string::npos);
+
+  std::string ce =
+      WebViewCertErrorJson(7, "requested", "https://bad.test/", "bad.test",
+                           true, {"expired", "untrusted"}, {"AQID"});
+  EXPECT(ce.find(R"("id":7)") != std::string::npos);
+  EXPECT(ce.find(R"("state":"requested")") != std::string::npos);
+  EXPECT(ce.find(R"("host":"bad.test")") != std::string::npos);
+  EXPECT(ce.find(R"("isMainFrame":true)") != std::string::npos);
+  EXPECT(ce.find(R"("errors":["expired","untrusted"])") != std::string::npos);
+  std::string ce_cancel =
+      WebViewCertErrorJson(7, "cancelled", "", "", false, {}, {});
+  EXPECT(ce_cancel == R"({"id":7,"state":"cancelled"})");
+
+  EXPECT(LAUFEY_API_VERSION == 69);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED == 13);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_RESPONSIVE == 14);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED == 15);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_CERT_ERROR == 16);
+}
+
 int main() {
   TestAbiNumbers();
   TestMenuSnapshotJson();
@@ -1085,6 +1216,9 @@ int main() {
   TestPopupWindowJson();
   TestChromiumLinkClicks();
   TestPopupRegistry();
+  TestApi69FileUrls();
+  TestApi69OptionsAndParsers();
+  TestApi69BuildersAndBase64();
   std::printf("webview_test: ok\n");
   return 0;
 }

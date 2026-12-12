@@ -51,8 +51,12 @@
 
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
+#import <Security/Security.h>
 #import <WebKit/WebKit.h>
+#import <libproc.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#include <signal.h>
 
 #include "child_webview_mac.h"
 #include "autofill_bridge_mac.h"
@@ -130,7 +134,216 @@ struct ChildView {
   // holds, as RuleLists() names with the generation they were added at
   // ("" for none), so an unchanged view is left alone.
   std::string content_rules;
+  // API 69 state.
+  std::string allowed_file_root;
+  bool inspectable = false;
+  bool terminating = false;
+  bool responsive = true;
+  bool heartbeat_in_flight = false;
+  int missed_heartbeats = 0;
+  NSTimer* heartbeat_timer = nil;
+  bool cert_bypassed = false;
+  std::vector<std::string> last_cert_errors;
+  bool gpc_applied = false;
+  WKUserScript* gpc_script = nil;
 };
+
+struct PartitionPrivacyState {
+  bool block_third_party_cookies = false;
+  bool global_privacy_control = false;
+};
+
+std::map<std::string, PartitionPrivacyState>& PartitionPrivacy() {
+  static auto* m = new std::map<std::string, PartitionPrivacyState>();
+  return *m;
+}
+
+WKContentRuleList* __strong& Internal3pCookiesRuleList() {
+  static WKContentRuleList* list = nil;
+  return list;
+}
+
+std::string Utf8(NSString* s);
+NSString* NS(const std::string& s);
+
+bool EffectiveBlock3pCookies(const ChildView& v) {
+  if (v.options.has_block_third_party_cookies)
+    return v.options.block_third_party_cookies;
+  auto it = PartitionPrivacy().find(v.options.partition);
+  return it != PartitionPrivacy().end() && it->second.block_third_party_cookies;
+}
+
+bool EffectiveGpc(const ChildView& v) {
+  if (v.options.has_global_privacy_control)
+    return v.options.global_privacy_control;
+  auto it = PartitionPrivacy().find(v.options.partition);
+  return it != PartitionPrivacy().end() && it->second.global_privacy_control;
+}
+
+struct PendingCertError {
+  uint64_t id = 0;
+  uint32_t view_id = 0;
+  SecTrustRef trust = nullptr;
+  void (^completion)(NSURLSessionAuthChallengeDisposition,
+                     NSURLCredential*) = nil;
+};
+
+std::map<uint64_t, PendingCertError>& PendingCertErrors() {
+  static auto* m = new std::map<uint64_t, PendingCertError>();
+  return *m;
+}
+
+uint64_t NextCertErrorId() {
+  static uint64_t next = 1;
+  return next++;
+}
+
+size_t CountPendingCertErrorsForView(uint32_t view_id) {
+  size_t n = 0;
+  for (const auto& [_, p] : PendingCertErrors()) {
+    if (p.view_id == view_id)
+      ++n;
+  }
+  return n;
+}
+
+void CancelPendingCertErrorsOfView(uint32_t view_id) {
+  std::vector<PendingCertError> to_cancel;
+  auto& m = PendingCertErrors();
+  for (auto it = m.begin(); it != m.end();) {
+    if (it->second.view_id == view_id) {
+      to_cancel.push_back(std::move(it->second));
+      it = m.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& p : to_cancel) {
+    if (p.completion)
+      p.completion(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    if (p.trust)
+      CFRelease(p.trust);
+    WebViewSinks::Instance().Emit(view_id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+                                  laufey_common::WebViewCertErrorJson(
+                                      p.id, "cancelled", "", "", true, {}, {}));
+  }
+}
+
+std::vector<std::string> ExtractTrustChainB64(SecTrustRef trust) {
+  std::vector<std::string> out;
+  if (!trust)
+    return out;
+  if (@available(macOS 12.0, *)) {
+    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+    if (chain) {
+      CFIndex count = CFArrayGetCount(chain);
+      for (CFIndex i = 0; i < count; ++i) {
+        SecCertificateRef cert =
+            (SecCertificateRef)CFArrayGetValueAtIndex(chain, i);
+        if (!cert)
+          continue;
+        CFDataRef der = SecCertificateCopyData(cert);
+        if (der) {
+          out.push_back(laufey_common::WebViewBase64Encode(
+              CFDataGetBytePtr(der),
+              static_cast<size_t>(CFDataGetLength(der))));
+          CFRelease(der);
+        }
+      }
+      CFRelease(chain);
+    }
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFIndex count = SecTrustGetCertificateCount(trust);
+    for (CFIndex i = 0; i < count; ++i) {
+      SecCertificateRef cert = SecTrustGetCertificateAtIndex(trust, i);
+      if (!cert)
+        continue;
+      CFDataRef der = SecCertificateCopyData(cert);
+      if (der) {
+        out.push_back(laufey_common::WebViewBase64Encode(
+            CFDataGetBytePtr(der), static_cast<size_t>(CFDataGetLength(der))));
+        CFRelease(der);
+      }
+    }
+#pragma clang diagnostic pop
+  }
+  return out;
+}
+
+std::vector<std::string> ClassifyTrustError(CFErrorRef cf_err) {
+  std::vector<std::string> errs;
+  if (!cf_err)
+    return errs;
+  CFIndex code = CFErrorGetCode(cf_err);
+  NSString* desc =
+      ((__bridge NSError*)cf_err).localizedDescription.lowercaseString ?: @"";
+  if ([desc containsString:@"expired"] || code == errSecCertificateExpired)
+    errs.push_back("expired");
+  if ([desc containsString:@"not yet valid"] ||
+      code == errSecCertificateNotValidYet)
+    errs.push_back("not-yet-valid");
+  if ([desc containsString:@"host"] || [desc containsString:@"name"] ||
+      code == errSecHostNameMismatch)
+    errs.push_back("hostname-mismatch");
+  if ([desc containsString:@"revoked"] || code == errSecCertificateRevoked)
+    errs.push_back("revoked");
+  if ([desc containsString:@"self-signed"] ||
+      [desc containsString:@"not trusted"] || code == errSecNotTrusted ||
+      code == errSecCreateChainFailed)
+    errs.push_back("untrusted-root");
+  if (errs.empty())
+    errs.push_back("invalid");
+  return errs;
+}
+
+std::string BuildSecurityJsonForView(ChildView* v) {
+  std::string url = v && v->view ? Utf8(v->view.URL.absoluteString) : "";
+  if (url.rfind("https://", 0) == 0 || url.rfind("HTTPS://", 0) == 0) {
+    SecTrustRef trust = v->view.serverTrust;
+    std::vector<std::string> chain = ExtractTrustChainB64(trust);
+    const char* state = v->cert_bypassed ? "broken" : "secure";
+    return laufey_common::WebViewSecurityInfoJson(
+        state, "", "",
+        v->cert_bypassed ? v->last_cert_errors : std::vector<std::string>{},
+        chain);
+  }
+  if (url.rfind("http://", 0) == 0 || url.rfind("HTTP://", 0) == 0) {
+    return laufey_common::WebViewSecurityInfoJson("insecure", "", "", {}, {});
+  }
+  return laufey_common::WebViewSecurityInfoJson("neutral", "", "", {}, {});
+}
+
+void ApplyGpcTo(ChildView* v) {
+  if (!v || !v->view)
+    return;
+  bool want = EffectiveGpc(*v);
+  if (want == v->gpc_applied)
+    return;
+  WKUserContentController* controller =
+      v->view.configuration.userContentController;
+  if (want) {
+    WKUserScript* script = [[WKUserScript alloc]
+          initWithSource:NS(laufey_common::kWebViewGpcScript)
+           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+        forMainFrameOnly:NO];
+    [controller addUserScript:script];
+    v->gpc_script = script;
+    v->gpc_applied = true;
+  } else {
+    // WKUserContentController has no removeUserScript: — preserve all other
+    // user scripts and re-add them without v->gpc_script.
+    NSArray<WKUserScript*>* existing = [controller.userScripts copy];
+    [controller removeAllUserScripts];
+    for (WKUserScript* s in existing) {
+      if (s != v->gpc_script)
+        [controller addUserScript:s];
+    }
+    v->gpc_script = nil;
+    v->gpc_applied = false;
+  }
+}
 
 // Main thread only.
 std::map<uint32_t, ChildView>& Views() {
@@ -889,6 +1102,12 @@ void ApplyContentRulesTo(ChildView* v) {
   }
   if (!applied.empty())
     applied += std::to_string(g_rules_generation);
+  bool block_3p = EffectiveBlock3pCookies(*v);
+  WKContentRuleList* internal_3p = block_3p ? Internal3pCookiesRuleList() : nil;
+  if (internal_3p) {
+    lists.push_back(internal_3p);
+    applied += "\n__3p";
+  }
   if (applied == v->content_rules)
     return;
   WKUserContentController* controller =
@@ -1448,7 +1667,9 @@ WKWebView* OpenPopupWindow(ChildView* opener,
                     decisionHandler:
                         (void (^)(WKNavigationActionPolicy))decisionHandler {
   std::string url = Utf8(action.request.URL.absoluteString);
-  if (!laufey_common::IsAllowedWebViewNavigation(url)) {
+  ChildView* v_nav = Find(self.viewId);
+  if (!laufey_common::IsAllowedWebViewNavigationWithFileRoot(
+          url, v_nav ? v_nav->allowed_file_root : std::string())) {
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
   }
@@ -1523,8 +1744,11 @@ WKWebView* OpenPopupWindow(ChildView* opener,
   laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId)) {
     // The page that asked is going away: its unanswered permission requests
-    // are refused (API 59).
+    // and cert error decisions are refused.
     CancelAppPermissionsOfView(v->id);
+    CancelPendingCertErrorsOfView(v->id);
+    v->cert_bypassed = false;
+    v->last_cert_errors.clear();
     SetLoad(v, "loading", Utf8(webView.URL.absoluteString));
   }
 }
@@ -1535,10 +1759,64 @@ WKWebView* OpenPopupWindow(ChildView* opener,
   laufey_fedcm_mac::DocumentCommitted((__bridge void*)webView);
   if (ChildView* v = Find(self.viewId)) {
     SetLoad(v, "interactive", Utf8(webView.URL.absoluteString));
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+         BuildSecurityJsonForView(v));
     // The history entry exists once the navigation commits: report the
     // edges again (KVO's burst may have come before canGoBack moved).
     ScheduleUrlEvent(v->id);
   }
+}
+
+- (void)webView:(WKWebView*)webView
+    didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge*)challenge
+                    completionHandler:
+                        (void (^)(NSURLSessionAuthChallengeDisposition,
+                                  NSURLCredential*))completionHandler {
+  if (![challenge.protectionSpace.authenticationMethod
+          isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    return;
+  }
+  SecTrustRef trust = challenge.protectionSpace.serverTrust;
+  if (!trust) {
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    return;
+  }
+  CFErrorRef cf_err = nullptr;
+  bool trusted = SecTrustEvaluateWithError(trust, &cf_err);
+  if (trusted) {
+    if (cf_err)
+      CFRelease(cf_err);
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    return;
+  }
+  std::vector<std::string> errors = ClassifyTrustError(cf_err);
+  if (cf_err)
+    CFRelease(cf_err);
+
+  ChildView* v = Find(self.viewId);
+  if (!v || CountPendingCertErrorsForView(v->id) >=
+                LAUFEY_WEBVIEW_MAX_PENDING_CERT_ERRORS) {
+    completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge,
+                      nil);
+    return;
+  }
+  std::vector<std::string> chain = ExtractTrustChainB64(trust);
+  std::string host = Utf8(challenge.protectionSpace.host);
+  std::string url = Utf8(webView.URL.absoluteString);
+  if (url.empty() && !host.empty())
+    url = "https://" + host + "/";
+  uint64_t req_id = NextCertErrorId();
+  PendingCertError pending;
+  pending.id = req_id;
+  pending.view_id = v->id;
+  pending.trust = (SecTrustRef)CFRetain(trust);
+  pending.completion = [completionHandler copy];
+  PendingCertErrors()[req_id] = std::move(pending);
+  v->last_cert_errors = errors;
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+       laufey_common::WebViewCertErrorJson(req_id, "requested", url, host, true,
+                                           errors, chain));
 }
 
 - (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)nav {
@@ -1581,9 +1859,18 @@ WKWebView* OpenPopupWindow(ChildView* opener,
   laufey_webauthn_mac::DocumentChanging((__bridge void*)webView);
   laufey_autofill_mac::DocumentCommitted((__bridge void*)webView);
   laufey_fedcm_mac::DocumentCommitted((__bridge void*)webView);
-  if (ChildView* v = Find(self.viewId))
+  if (ChildView* v = Find(self.viewId)) {
+    const char* reason = v->terminating ? "killed" : "crash";
+    v->terminating = false;
+    v->responsive = true;
+    v->missed_heartbeats = 0;
+    v->heartbeat_in_flight = false;
+    CancelPendingCertErrorsOfView(v->id);
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED,
+         laufey_common::WebViewProcessTerminatedJson(reason, false, 0));
     SetLoad(v, "failed", Utf8(webView.URL.absoluteString), "failed",
             "the page's web content process ended");
+  }
 }
 
 // --- WKUIDelegate ---
@@ -2034,10 +2321,13 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   // (WebKit's default on macOS lets a page open them at will).
   if (options.popups == laufey_common::WebViewPopups::kWindow)
     config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+  bool initial_inspectable = options.has_inspectable
+                                 ? options.inspectable
+                                 : laufey_common::LaunchInspectable();
   // Web Inspector before macOS 13.3 (`inspectable` below after it), as for
   // the window's page.
   @try {
-    [config.preferences setValue:@(laufey_common::LaunchInspectable())
+    [config.preferences setValue:@(initial_inspectable)
                           forKey:@"developerExtrasEnabled"];
   } @catch (NSException*) {
   }
@@ -2058,9 +2348,9 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   view.UIDelegate = delegate;
   if (!options.user_agent.empty())
     view.customUserAgent = NS(options.user_agent);
-  // Web Inspector follows the app's own page (LAUFEY_INSPECTABLE).
+  // Web Inspector follows per-view inspectability or LAUFEY_INSPECTABLE.
   if (@available(macOS 13.3, *))
-    view.inspectable = laufey_common::LaunchInspectable();
+    view.inspectable = initial_inspectable;
   for (NSString* key in @[ @"title", @"URL", @"canGoBack", @"canGoForward" ])
     [view addObserver:delegate forKeyPath:key options:0 context:nullptr];
 
@@ -2072,11 +2362,67 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   v.options = options;
   v.bounds = options.bounds;
   v.visible = options.visible;
-  // Content blocking (API 66): the partition's lists, or a popup's opener's
-  // own, before the first load.
+  v.inspectable = initial_inspectable;
+  v.allowed_file_root = options.read_access_url;
+  // Content blocking (API 66) & privacy policy (API 69) before the first load.
   laufey_common::ContentRules::Instance().NoteView(id, options.partition,
                                                    opener_id);
+  ApplyGpcTo(&v);
   ApplyContentRulesTo(&v);
+  // Lightweight isolated-world heartbeat for hang detection (API 69).
+  if (@available(macOS 11.0, *)) {
+    uint32_t captured_id = id;
+    v.heartbeat_timer = [NSTimer
+        scheduledTimerWithTimeInterval:5.0
+                               repeats:YES
+                                 block:^(NSTimer* timer) {
+                                   (void)timer;
+                                   ChildView* cv = Find(captured_id);
+                                   if (!cv || !cv->view || !cv->visible)
+                                     return;
+                                   if (cv->heartbeat_in_flight) {
+                                     cv->missed_heartbeats++;
+                                     if (cv->missed_heartbeats >= 2 &&
+                                         cv->responsive) {
+                                       cv->responsive = false;
+                                       Emit(
+                                           captured_id,
+                                           LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+                                           laufey_common::WebViewResponsiveJson(
+                                               false));
+                                     }
+                                     return;
+                                   }
+                                   cv->heartbeat_in_flight = true;
+                                   [cv->view
+                                       evaluateJavaScript:@"1"
+                                                  inFrame:nil
+                                           inContentWorld:
+                                               [WKContentWorld
+                                                   worldWithName:
+                                                       @"laufey-webview-"
+                                                       @"heartbeat"]
+                                        completionHandler:^(::id res,
+                                                            NSError* err) {
+                                          (void)res;
+                                          (void)err;
+                                          ChildView* done_v = Find(captured_id);
+                                          if (!done_v)
+                                            return;
+                                          done_v->heartbeat_in_flight = false;
+                                          done_v->missed_heartbeats = 0;
+                                          if (!done_v->responsive) {
+                                            done_v->responsive = true;
+                                            Emit(
+                                                captured_id,
+                                                LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+                                                laufey_common::
+                                                    WebViewResponsiveJson(
+                                                        true));
+                                          }
+                                        }];
+                                 }];
+  }
   return view;
 }
 
@@ -2225,9 +2571,16 @@ uint32_t Create(uint32_t window_id, void* page_view_ptr,
   @autoreleasepool {
     LaufeyChildWebView* view = MakeView(id, window_id, nil, options, 0);
     AddToPage(Find(id), page_view);
-    NSURL* url = [NSURL URLWithString:NS(options.url)];
-    if (url)
-      [view loadRequest:[NSURLRequest requestWithURL:url]];
+    if (!options.file_url.empty()) {
+      NSURL* file_ns = [NSURL URLWithString:NS(options.file_url)];
+      NSURL* root_ns = [NSURL URLWithString:NS(options.read_access_url)];
+      if (file_ns && root_ns)
+        [view loadFileURL:file_ns allowingReadAccessToURL:root_ns];
+    } else {
+      NSURL* url = [NSURL URLWithString:NS(options.url)];
+      if (url)
+        [view loadRequest:[NSURLRequest requestWithURL:url]];
+    }
   }
   *status_out = LAUFEY_WEBVIEW_OK;
   return id;
@@ -2270,6 +2623,7 @@ int32_t Navigate(uint32_t id, const std::string& url) {
   NSURL* nsurl = [NSURL URLWithString:NS(url)];
   if (!nsurl)
     return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  v->allowed_file_root.clear();
   [v->view loadRequest:[NSURLRequest requestWithURL:nsurl]];
   return LAUFEY_WEBVIEW_OK;
 }
@@ -2555,6 +2909,10 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   ChildView v = it->second;
   Views().erase(it);
   @autoreleasepool {
+    if (v.heartbeat_timer) {
+      [v.heartbeat_timer invalidate];
+      v.heartbeat_timer = nil;
+    }
     for (NSString* key in @[ @"title", @"URL", @"canGoBack", @"canGoForward" ])
       [v.view removeObserver:v.delegate forKeyPath:key];
     [v.view.configuration.userContentController
@@ -2571,9 +2929,10 @@ bool CloseView(uint32_t id, bool close_popup_window) {
       [v.view.window makeFirstResponder:v.view.superview];
     [v.view removeFromSuperview];
   }
-  // API 59: what the app was deciding ends before CLOSED.
+  // API 59 & 69: what the app was deciding ends before CLOSED.
   CancelAppDownloadsOfView(id);
   CancelAppPermissionsOfView(id);
+  CancelPendingCertErrorsOfView(id);
   WebViewSinks::Instance().Close(id);
   // A popup's window goes with it, unless the window is what is closing.
   if (v.options.popup_window && close_popup_window)
@@ -2695,9 +3054,7 @@ int32_t OpenDevTools(uint32_t view_id) {
   ChildView* v = Find(view_id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
-  // The app's DevTools are off (LAUFEY_INSPECTABLE=0 / "inspectable":
-  // false): `inspectable` is off on the view too.
-  if (!laufey_common::LaunchInspectable())
+  if (!v->inspectable)
     return LAUFEY_WEBVIEW_NOT_ALLOWED;
   // What the window's open_devtools does (WKWebViewBackend::OpenDevTools).
   id inspector = InspectorOf(v->view);
@@ -2840,6 +3197,229 @@ bool OwnsEventLocation(void* event_ptr) {
                       : event.locationInWindow;
   NSView* hit = [content hitTest:point];
   return hit && OwnsResponder((__bridge void*)hit);
+}
+
+// --- API 69 implementations -------------------------------------------------
+
+uint32_t CapabilitiesEx() {
+  uint32_t caps =
+      LAUFEY_WEBVIEW_CAP_EX_FILE_URL | LAUFEY_WEBVIEW_CAP_EX_TLS_INFO |
+      LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR |
+      LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
+      LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO |
+      LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES | LAUFEY_WEBVIEW_CAP_EX_GPC_JS |
+      LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE;
+  if (@available(macOS 11.0, *)) {
+    caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
+            LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+  }
+  return caps;
+}
+
+int32_t LoadFile(uint32_t id, const std::string& file_url,
+                 const std::string& read_access_url) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  NSURL* file_ns = [NSURL URLWithString:NS(file_url)];
+  NSURL* root_ns = [NSURL URLWithString:NS(read_access_url)];
+  if (!file_ns || !root_ns || !file_ns.isFileURL || !root_ns.isFileURL)
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  v->allowed_file_root = read_access_url;
+  [v->view loadFileURL:file_ns allowingReadAccessToURL:root_ns];
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t GetSecurityInfo(uint32_t id, laufey_webview_eval_fn callback,
+                        void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string json = BuildSecurityJsonForView(v);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  auto& m = PendingCertErrors();
+  auto it = m.find(request_id);
+  if (it == m.end() || it->second.view_id != id)
+    return LAUFEY_WEBVIEW_INVALID;
+  PendingCertError p = std::move(it->second);
+  m.erase(it);
+  if (allow) {
+    v->cert_bypassed = true;
+    NSURLCredential* cred =
+        p.trust ? [NSURLCredential credentialForTrust:p.trust] : nil;
+    if (p.completion)
+      p.completion(NSURLSessionAuthChallengeUseCredential, cred);
+  } else {
+    if (p.completion)
+      p.completion(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+  }
+  if (p.trust)
+    CFRelease(p.trust);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t TerminateProcess(uint32_t view_id) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->terminating = true;
+  SEL term_sel = NSSelectorFromString(@"_terminateWebContentProcess");
+  if ([v->view respondsToSelector:term_sel]) {
+    ((void (*)(id, SEL))objc_msgSend)(v->view, term_sel);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  SEL pid_sel = NSSelectorFromString(@"_webProcessIdentifier");
+  if ([v->view respondsToSelector:pid_sel]) {
+    pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(v->view, pid_sel);
+    if (pid > 0) {
+      kill(pid, SIGKILL);
+      return LAUFEY_WEBVIEW_OK;
+    }
+  }
+  v->terminating = false;
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t GetProcessInfo(uint32_t view_id, laufey_webview_eval_fn callback,
+                       void* user_data) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  bool has_pid = false;
+  uint32_t pid_out = 0;
+  bool has_mem = false;
+  uint64_t mem_out = 0;
+  SEL pid_sel = NSSelectorFromString(@"_webProcessIdentifier");
+  if ([v->view respondsToSelector:pid_sel]) {
+    pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(v->view, pid_sel);
+    if (pid > 0) {
+      has_pid = true;
+      pid_out = static_cast<uint32_t>(pid);
+      struct rusage_info_v4 ri;
+      std::memset(&ri, 0, sizeof(ri));
+      if (proc_pid_rusage(pid, RUSAGE_INFO_V4,
+                          reinterpret_cast<rusage_info_t*>(&ri)) == 0) {
+        has_mem = true;
+        mem_out = ri.ri_phys_footprint;
+      }
+    }
+  }
+  std::string json =
+      laufey_common::WebViewProcessInfoJson(has_pid, pid_out, has_mem, mem_out);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetPrivacyPolicy(const std::string& partition,
+                         const laufey_common::WebViewPrivacyPolicy& policy,
+                         laufey_webview_eval_fn callback, void* user_data) {
+  auto& state = PartitionPrivacy()[partition];
+  if (policy.has_block_third_party_cookies)
+    state.block_third_party_cookies = policy.block_third_party_cookies;
+  if (policy.has_global_privacy_control)
+    state.global_privacy_control = policy.global_privacy_control;
+
+  auto apply_all_in_partition = [partition]() {
+    for (auto& [vid, v] : Views()) {
+      if (v.options.partition == partition) {
+        ApplyGpcTo(&v);
+        ApplyContentRulesTo(&v);
+      }
+    }
+  };
+
+  if (state.block_third_party_cookies && !Internal3pCookiesRuleList()) {
+    WKContentRuleListStore* store = [WKContentRuleListStore defaultStore];
+    if (!store) {
+      apply_all_in_partition();
+      callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+      return LAUFEY_WEBVIEW_OK;
+    }
+    [store compileContentRuleListForIdentifier:
+               NS(laufey_common::kWebView3pCookiesRuleId)
+                        encodedContentRuleList:
+                            NS(laufey_common::kWebViewBlock3pCookiesRuleJson)
+                             completionHandler:^(WKContentRuleList* list,
+                                                 NSError* error) {
+                               if (list)
+                                 Internal3pCookiesRuleList() = list;
+                               apply_all_in_partition();
+                               if (error && !list) {
+                                 std::string msg =
+                                     Utf8(error.localizedDescription);
+                                 callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                                          msg.c_str());
+                               } else {
+                                 callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+                               }
+                             }];
+    return LAUFEY_WEBVIEW_OK;
+  }
+
+  apply_all_in_partition();
+  callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetInspectable(uint32_t view_id, bool inspectable) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->inspectable = inspectable;
+  @try {
+    [v->view.configuration.preferences setValue:@(inspectable)
+                                         forKey:@"developerExtrasEnabled"];
+  } @catch (NSException*) {
+  }
+  if (@available(macOS 13.3, *))
+    v->view.inspectable = inspectable;
+  if (!inspectable) {
+    id inspector = InspectorOf(v->view);
+    if (inspector && [inspector respondsToSelector:@selector(close)])
+      [inspector performSelector:@selector(close)];
+  }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsInspectable(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  return v->inspectable ? 1 : 0;
+}
+
+int32_t PrintToPdf(uint32_t id,
+                   const laufey_common::WebViewPdfOptions& /*opts*/,
+                   laufey_webview_capture_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (@available(macOS 11.0, *)) {
+    WKPDFConfiguration* config = [[WKPDFConfiguration alloc] init];
+    [v->view createPDFWithConfiguration:config
+                      completionHandler:^(NSData* data, NSError* error) {
+                        if (error || !data) {
+                          std::string msg =
+                              error ? Utf8(error.localizedDescription)
+                                    : "createPDF returned no data";
+                          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                                   msg.c_str());
+                          return;
+                        }
+                        callback(user_data, LAUFEY_WEBVIEW_OK,
+                                 static_cast<const uint8_t*>(data.bytes),
+                                 static_cast<size_t>(data.length), nullptr);
+                      }];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
 }
 
 }  // namespace laufey_child_webview_mac

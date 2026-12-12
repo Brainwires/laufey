@@ -194,6 +194,63 @@ fn webview_capabilities_with(api: &LaufeyBackendApi) -> WebViewCapabilities {
   }
 }
 
+/// Extended web view capabilities (API >= 69, [`webview_capabilities_ex`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebViewCapabilitiesEx(pub u32);
+
+impl WebViewCapabilitiesEx {
+  fn has(&self, bit: u32) -> bool {
+    self.0 & bit != 0
+  }
+  pub fn file_url(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_FILE_URL)
+  }
+  pub fn tls_info(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_TLS_INFO)
+  }
+  pub fn cert_error(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR)
+  }
+  pub fn process_lifecycle(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE)
+  }
+  pub fn process_responsive(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE)
+  }
+  pub fn process_info(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO)
+  }
+  pub fn third_party_cookies(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES)
+  }
+  pub fn gpc_js(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_GPC_JS)
+  }
+  pub fn gpc_header(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER)
+  }
+  pub fn inspectable(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE)
+  }
+  pub fn print_to_pdf(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF)
+  }
+}
+
+/// Extended capabilities for child web views (API >= 69). Any thread.
+pub fn webview_capabilities_ex() -> WebViewCapabilitiesEx {
+  webview_capabilities_ex_with(api())
+}
+
+fn webview_capabilities_ex_with(
+  api: &LaufeyBackendApi,
+) -> WebViewCapabilitiesEx {
+  match api.webview_capabilities_ex {
+    Some(f) => WebViewCapabilitiesEx(unsafe { f(api.backend_data) }),
+    None => WebViewCapabilitiesEx(0),
+  }
+}
+
 /// A web view's rectangle: CSS pixels relative to the top-left corner of the
 /// window's page area.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -244,6 +301,18 @@ pub struct WebViewOptions {
   /// where [`WebViewCapabilities::key_up`]). A leading `!` (`"!CmdOrCtrl+W"`)
   /// matches the entry before the app menu's accelerators.
   pub forward_keys: Option<Vec<String>>,
+  /// Runtime per-view DevTools / Web Inspector availability (API >= 69).
+  pub inspectable: Option<bool>,
+  /// Optional local `file://` URL to load at creation time (API >= 69).
+  /// Requires `read_access_url` to be set.
+  pub file_url: Option<String>,
+  /// Read-access scope (`file://` URL equal to `file_url` or an ancestor
+  /// directory) for `file_url` (API >= 69).
+  pub read_access_url: Option<String>,
+  /// Per-view initial third-party cookie blocking override (API >= 69).
+  pub block_third_party_cookies: Option<bool>,
+  /// Per-view initial Global Privacy Control override (API >= 69).
+  pub global_privacy_control: Option<bool>,
 }
 
 /// A JSON array of strings.
@@ -293,6 +362,8 @@ impl WebViewOptions {
       ("permissions", &self.permissions),
       ("userAgent", &self.user_agent),
       ("contextMenu", &self.context_menu),
+      ("fileUrl", &self.file_url),
+      ("readAccessUrl", &self.read_access_url),
     ];
     for (key, value) in strings {
       if let Some(v) = value {
@@ -303,6 +374,9 @@ impl WebViewOptions {
       ("visible", self.visible),
       ("clipboardRead", self.clipboard_read),
       ("clipboardWrite", self.clipboard_write),
+      ("inspectable", self.inspectable),
+      ("blockThirdPartyCookies", self.block_third_party_cookies),
+      ("globalPrivacyControl", self.global_privacy_control),
     ] {
       if let Some(v) = value {
         parts.push(format!("\"{key}\":{v}"));
@@ -333,6 +407,15 @@ pub enum WebViewEventKind {
   /// A permission request of a view created with `permissions: "app"`
   /// (API 59).
   PermissionRequest,
+  /// The view's web content / renderer process terminated (API 69).
+  ProcessTerminated,
+  /// The view's web content / renderer process became unresponsive or
+  /// recovered (API 69).
+  Responsive,
+  /// The view's TLS / security state changed (API 69).
+  SecurityChanged,
+  /// An interceptable certificate error occurred (API 69).
+  CertError,
 }
 
 impl WebViewEventKind {
@@ -352,13 +435,22 @@ impl WebViewEventKind {
       ffi::LAUFEY_WEBVIEW_EVENT_PERMISSION_REQUEST => {
         WebViewEventKind::PermissionRequest
       }
+      ffi::LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED => {
+        WebViewEventKind::ProcessTerminated
+      }
+      ffi::LAUFEY_WEBVIEW_EVENT_RESPONSIVE => WebViewEventKind::Responsive,
+      ffi::LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED => {
+        WebViewEventKind::SecurityChanged
+      }
+      ffi::LAUFEY_WEBVIEW_EVENT_CERT_ERROR => WebViewEventKind::CertError,
       _ => return None,
     })
   }
 
   /// `"title"`, `"url"`, `"load"`, `"console"`, `"focus-change"`,
   /// `"new-window"`, `"closed"`, `"find-result"`, `"context-menu"`,
-  /// `"key"`, `"download"` or `"permission-request"`.
+  /// `"key"`, `"download"`, `"permission-request"`, `"process-terminated"`,
+  /// `"responsive"`, `"security-changed"` or `"certificate-error"`.
   pub fn name(&self) -> &'static str {
     match self {
       WebViewEventKind::Title => "title",
@@ -373,6 +465,10 @@ impl WebViewEventKind {
       WebViewEventKind::Key => "key",
       WebViewEventKind::Download => "download",
       WebViewEventKind::PermissionRequest => "permission-request",
+      WebViewEventKind::ProcessTerminated => "process-terminated",
+      WebViewEventKind::Responsive => "responsive",
+      WebViewEventKind::SecurityChanged => "security-changed",
+      WebViewEventKind::CertError => "certificate-error",
     }
   }
 }
@@ -862,6 +958,193 @@ impl WebView {
     capture_with(api(), self.id, format, quality, scale, callback)
   }
 
+  /// Load a local `file://` URL with read access restricted to
+  /// `read_access_url` (API >= 69).
+  pub fn load_file(
+    &self,
+    file_url: &str,
+    read_access_url: &str,
+  ) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_load_file else {
+      return Err(WebViewError::Unsupported);
+    };
+    let (Ok(file_c), Ok(root_c)) =
+      (CString::new(file_url), CString::new(read_access_url))
+    else {
+      return Err(WebViewError::Invalid);
+    };
+    let status =
+      unsafe { f(api.backend_data, self.id, file_c.as_ptr(), root_c.as_ptr()) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
+  /// Query the view's current TLS / security state as JSON (API >= 69).
+  pub fn security_info<F>(&self, callback: F)
+  where
+    F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_get_security_info else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not expose web view security info".into(),
+      }));
+      return;
+    };
+    let boxed: Box<EvalCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status =
+      unsafe { f(api.backend_data, self.id, Some(eval_trampoline), ud) };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_get_security_info refused".into(),
+      }));
+    }
+  }
+
+  /// Answer a pending [`WebViewEventKind::CertError`] event (API >= 69).
+  pub fn cert_error_respond(
+    &self,
+    request_id: u64,
+    allow: bool,
+  ) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_cert_error_respond else {
+      return Err(WebViewError::Unsupported);
+    };
+    let status = unsafe {
+      f(
+        api.backend_data,
+        self.id,
+        request_id,
+        if allow { 1 } else { 0 },
+      )
+    };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
+  /// Terminate the view's web content / renderer process (API >= 69).
+  pub fn terminate_process(&self) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_terminate_process else {
+      return Err(WebViewError::Unsupported);
+    };
+    let status = unsafe { f(api.backend_data, self.id) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
+  /// Query the view's renderer process info (PID / memory bytes) as JSON
+  /// (API >= 69).
+  pub fn process_info<F>(&self, callback: F)
+  where
+    F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_get_process_info else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not expose web view process info".into(),
+      }));
+      return;
+    };
+    let boxed: Box<EvalCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status =
+      unsafe { f(api.backend_data, self.id, Some(eval_trampoline), ud) };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_get_process_info refused".into(),
+      }));
+    }
+  }
+
+  /// Toggle runtime DevTools / Web Inspector inspectability for this view
+  /// (API >= 69).
+  pub fn set_inspectable(&self, inspectable: bool) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_set_inspectable else {
+      return Err(WebViewError::Unsupported);
+    };
+    let status =
+      unsafe { f(api.backend_data, self.id, if inspectable { 1 } else { 0 }) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
+  /// Whether this view is currently inspectable (API >= 69).
+  pub fn is_inspectable(&self) -> Result<bool, WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_is_inspectable else {
+      return Err(WebViewError::Unsupported);
+    };
+    let res = unsafe { f(api.backend_data, self.id) };
+    if res < 0 {
+      Err(WebViewError::Closed)
+    } else {
+      Ok(res != 0)
+    }
+  }
+
+  /// Render this view's current page to PDF bytes (API >= 69).
+  pub fn print_to_pdf<F>(&self, options_json: Option<&str>, callback: F)
+  where
+    F: FnOnce(Result<Vec<u8>, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_print_to_pdf else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend cannot render web views to PDF".into(),
+      }));
+      return;
+    };
+    let Ok(opts) = CString::new(options_json.unwrap_or("{}")) else {
+      callback(Err(WebViewFailure {
+        code: "invalid",
+        message: "options contain a NUL byte".into(),
+      }));
+      return;
+    };
+    let boxed: Box<CaptureCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status = unsafe {
+      f(
+        api.backend_data,
+        self.id,
+        opts.as_ptr(),
+        Some(capture_trampoline),
+        ud,
+      )
+    };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut CaptureCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_print_to_pdf refused".into(),
+      }));
+    }
+  }
+
   /// Close it ([`WebViewEventKind::Closed`] follows). False when already
   /// closed.
   pub fn close(&self) -> bool {
@@ -1122,6 +1405,56 @@ unsafe extern "C" fn clear_trampoline(
       code: failure_code(status),
       message: reason.unwrap_or_default(),
     })),
+  }
+}
+
+/// Sets the privacy policy (`{"blockThirdPartyCookies"?: bool,
+/// "globalPrivacyControl"?: bool}`) for web view partition `partition`
+/// (`None`: `"webview:default"`) (API >= 69).
+pub fn webview_set_privacy_policy<F>(
+  partition: Option<&str>,
+  policy_json: &str,
+  done: F,
+) where
+  F: FnOnce(Result<(), WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_set_privacy_policy else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support web view privacy policies".into(),
+    }));
+    return;
+  };
+  let (Ok(part_c), Ok(pol_c)) = (
+    CString::new(partition.unwrap_or("")),
+    CString::new(policy_json),
+  ) else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition or policy contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> = Box::new(Box::new(move |res| {
+    done(res.map(|_| ()));
+  }));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      part_c.as_ptr(),
+      pol_c.as_ptr(),
+      Some(eval_trampoline),
+      ud,
+    )
+  };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_set_privacy_policy refused".into(),
+    }));
   }
 }
 
@@ -1625,6 +1958,7 @@ mod tests {
       clipboard_read: Some(true),
       clipboard_write: None,
       forward_keys: Some(vec!["CmdOrCtrl+1".into(), "Meta+\"".into()]),
+      ..Default::default()
     };
     assert_eq!(
       opts.to_json(),
@@ -2502,5 +2836,77 @@ mod tests {
     );
     assert_eq!(content_blocked_count_with(&api, 7), Some(12));
     assert_eq!(content_blocked_count_with(&api, 8), None);
+  }
+
+  #[test]
+  fn api69_capabilities_events_and_options() {
+    let none: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    let empty = webview_capabilities_ex_with(&none);
+    assert!(!empty.file_url() && !empty.tls_info() && !empty.print_to_pdf());
+
+    let all = WebViewCapabilitiesEx(
+      ffi::LAUFEY_WEBVIEW_CAP_EX_FILE_URL
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_TLS_INFO
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_GPC_JS
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF,
+    );
+    assert!(all.file_url());
+    assert!(all.tls_info());
+    assert!(all.cert_error());
+    assert!(all.process_lifecycle());
+    assert!(all.process_responsive());
+    assert!(all.process_info());
+    assert!(all.third_party_cookies());
+    assert!(all.gpc_js());
+    assert!(all.gpc_header());
+    assert!(all.inspectable());
+    assert!(all.print_to_pdf());
+
+    assert_eq!(
+      WebViewEventKind::from_raw(
+        ffi::LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED as i32
+      )
+      .map(|k| k.name()),
+      Some("process-terminated")
+    );
+    assert_eq!(
+      WebViewEventKind::from_raw(ffi::LAUFEY_WEBVIEW_EVENT_RESPONSIVE as i32)
+        .map(|k| k.name()),
+      Some("responsive")
+    );
+    assert_eq!(
+      WebViewEventKind::from_raw(
+        ffi::LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED as i32
+      )
+      .map(|k| k.name()),
+      Some("security-changed")
+    );
+    assert_eq!(
+      WebViewEventKind::from_raw(ffi::LAUFEY_WEBVIEW_EVENT_CERT_ERROR as i32)
+        .map(|k| k.name()),
+      Some("certificate-error")
+    );
+
+    let opts = WebViewOptions {
+      file_url: Some("file:///tmp/index.html".into()),
+      read_access_url: Some("file:///tmp".into()),
+      inspectable: Some(true),
+      block_third_party_cookies: Some(true),
+      global_privacy_control: Some(false),
+      ..Default::default()
+    };
+    let json = opts.to_json();
+    assert!(json.contains(r#""fileUrl":"file:///tmp/index.html""#));
+    assert!(json.contains(r#""readAccessUrl":"file:///tmp""#));
+    assert!(json.contains(r#""inspectable":true"#));
+    assert!(json.contains(r#""blockThirdPartyCookies":true"#));
+    assert!(json.contains(r#""globalPrivacyControl":false"#));
   }
 }

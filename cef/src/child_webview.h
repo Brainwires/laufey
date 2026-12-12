@@ -109,6 +109,24 @@ void MacAppDeactivated();
 void MacNoteMousePress(void* ns_window, bool middle, bool command, bool shift);
 #endif
 
+// API 69: extended browser capabilities.
+uint32_t CapabilitiesEx();
+int32_t LoadFile(uint32_t id, const std::string& file_url,
+                 const std::string& read_access_url);
+int32_t GetSecurityInfo(uint32_t id, laufey_webview_eval_fn callback,
+                        void* user_data);
+int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow);
+int32_t TerminateProcess(uint32_t id);
+int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
+                       void* user_data);
+int32_t SetPrivacyPolicy(const std::string& partition,
+                         const laufey_common::WebViewPrivacyPolicy& policy,
+                         laufey_webview_eval_fn callback, void* user_data);
+int32_t SetInspectable(uint32_t id, bool inspectable);
+int32_t IsInspectable(uint32_t id);
+int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
+                   laufey_webview_capture_fn callback, void* user_data);
+
 }  // namespace laufey_cef_child_webview
 
 // Shows a message dialog for window `window_id` (runtime_loader.cc's

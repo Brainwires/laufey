@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 68;
+pub const LAUFEY_API_VERSION: u32 = 69;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1276,6 +1276,43 @@ pub struct LaufeyBackendApi {
   pub fedcm_respond:
     Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> i32>,
   pub fedcm_capabilities: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+  // --- Browser WebView capabilities (API >= 69); NULL on Winit.
+  pub webview_capabilities_ex: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+  pub webview_load_file: Option<
+    unsafe extern "C" fn(*mut c_void, u32, *const c_char, *const c_char) -> i32,
+  >,
+  pub webview_get_security_info: Option<
+    unsafe extern "C" fn(*mut c_void, u32, WebViewEvalFn, *mut c_void) -> i32,
+  >,
+  pub webview_cert_error_respond:
+    Option<unsafe extern "C" fn(*mut c_void, u32, u64, i32) -> i32>,
+  pub webview_terminate_process:
+    Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+  pub webview_get_process_info: Option<
+    unsafe extern "C" fn(*mut c_void, u32, WebViewEvalFn, *mut c_void) -> i32,
+  >,
+  pub webview_set_privacy_policy: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_set_inspectable:
+    Option<unsafe extern "C" fn(*mut c_void, u32, i32) -> i32>,
+  pub webview_is_inspectable:
+    Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+  pub webview_print_to_pdf: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      u32,
+      *const c_char,
+      WebViewCaptureFn,
+      *mut c_void,
+    ) -> i32,
+  >,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2330,6 +2367,16 @@ pub fn create_api_base() -> LaufeyBackendApi {
     set_fedcm_handler: None,
     fedcm_respond: None,
     fedcm_capabilities: None,
+    webview_capabilities_ex: None,
+    webview_load_file: None,
+    webview_get_security_info: None,
+    webview_cert_error_respond: None,
+    webview_terminate_process: None,
+    webview_get_process_info: None,
+    webview_set_privacy_policy: None,
+    webview_set_inspectable: None,
+    webview_is_inspectable: None,
+    webview_print_to_pdf: None,
   }
 }
 

@@ -19,6 +19,7 @@
 #include "laufey_js_calls.h"
 #include "laufey_sync_call.h"
 #include "laufey_content_rules.h"
+#include "laufey_webview.h"
 #include "laufey_webview_clear.h"
 #include "scheme_exchange.h"
 #include "webview_value.h"
@@ -1046,6 +1047,52 @@ class LaufeyBackend {
     answer->Ok();
   }
   virtual void WebViewContentRulesApply() {}
+  // API 69: extended browser web view capabilities (file://, TLS/cert,
+  // process lifecycle/info, privacy policy, runtime inspectability, PDF).
+  virtual uint32_t WebViewCapabilitiesEx() {
+    return 0;
+  }
+  virtual int32_t WebViewLoadFile(uint32_t /*webview_id*/,
+                                  const std::string& /*file_url*/,
+                                  const std::string& /*read_access_url*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewGetSecurityInfo(uint32_t /*webview_id*/,
+                                         laufey_webview_eval_fn /*callback*/,
+                                         void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewCertErrorRespond(uint32_t /*webview_id*/,
+                                          uint64_t /*request_id*/,
+                                          bool /*allow*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewTerminateProcess(uint32_t /*webview_id*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewGetProcessInfo(uint32_t /*webview_id*/,
+                                        laufey_webview_eval_fn /*callback*/,
+                                        void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewSetPrivacyPolicy(
+      const std::string& /*partition*/,
+      const laufey_common::WebViewPrivacyPolicy& /*policy*/,
+      laufey_webview_eval_fn /*callback*/, void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewSetInspectable(uint32_t /*webview_id*/,
+                                        bool /*inspectable*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewIsInspectable(uint32_t /*webview_id*/) {
+    return -1;
+  }
+  virtual int32_t WebViewPrintToPdf(
+      uint32_t /*webview_id*/, const laufey_common::WebViewPdfOptions& /*opts*/,
+      laufey_webview_capture_fn /*callback*/, void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.
   virtual std::string MenuSnapshot(int32_t /*kind*/, uint32_t /*id*/) {

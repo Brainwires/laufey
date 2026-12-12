@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 68
+#define LAUFEY_API_VERSION 69
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1528,6 +1528,33 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 #define LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 3
 #define LAUFEY_WEBVIEW_ENGINE_WEBKITGTK 4
 
+// Extended web view capabilities (API >= 69, webview_capabilities_ex).
+// Native file:// loading with explicit read-access scope (webview_load_file).
+#define LAUFEY_WEBVIEW_CAP_EX_FILE_URL (1u << 0)
+// Live TLS / certificate chain reporting (SECURITY_CHANGED +
+// webview_get_security_info).
+#define LAUFEY_WEBVIEW_CAP_EX_TLS_INFO (1u << 1)
+// Interceptable certificate error events (CERT_ERROR +
+// webview_cert_error_respond).
+#define LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR (1u << 2)
+// Structured process termination events (PROCESS_TERMINATED) and
+// webview_terminate_process.
+#define LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE (1u << 3)
+// Hung / recovered process state events (RESPONSIVE).
+#define LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE (1u << 4)
+// Per-view process info (PID and/or memory via webview_get_process_info).
+#define LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO (1u << 5)
+// Per-partition third-party cookie blocking (webview_set_privacy_policy).
+#define LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES (1u << 6)
+// Per-partition navigator.globalPrivacyControl JS signal.
+#define LAUFEY_WEBVIEW_CAP_EX_GPC_JS (1u << 7)
+// Per-partition Sec-GPC: 1 HTTP request header injection.
+#define LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER (1u << 8)
+// Runtime per-view DevTools / Web Inspector toggle (webview_set_inspectable).
+#define LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE (1u << 9)
+// Save page as PDF bytes (webview_print_to_pdf).
+#define LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF (1u << 10)
+
 // Statuses: create_webview's *status_out, webview_navigate's return value,
 // and the result callbacks' `status`.
 #define LAUFEY_WEBVIEW_OK 0
@@ -1675,9 +1702,25 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 //               more is refused without an event.
 #define LAUFEY_WEBVIEW_EVENT_DOWNLOAD 11
 #define LAUFEY_WEBVIEW_EVENT_PERMISSION_REQUEST 12
+//   PROCESS_TERMINATED (API >= 69) {"reason": "crash" | "memory" | "killed" |
+//                      "unknown", "exitCode"?: number}
+//   RESPONSIVE         (API >= 69) {"responsive": bool}
+//   SECURITY_CHANGED   (API >= 69) {"state": "secure" | "insecure" | "broken" |
+//                      "neutral", "protocol"?: string, "cipher"?: string,
+//                      "errors"?: [string], "chainDerB64"?: [string]}
+//   CERT_ERROR         (API >= 69) {"id": number, "state": "requested" |
+//                      "cancelled", "url"?: string, "host"?: string,
+//                      "isMainFrame"?: bool, "errors"?: [string],
+//                      "chainDerB64"?: [string]}. Fail-closed until
+//                      webview_cert_error_respond answers it.
+#define LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED 13
+#define LAUFEY_WEBVIEW_EVENT_RESPONSIVE 14
+#define LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED 15
+#define LAUFEY_WEBVIEW_EVENT_CERT_ERROR 16
 
 #define LAUFEY_WEBVIEW_MAX_PENDING_DOWNLOADS 16
 #define LAUFEY_WEBVIEW_MAX_PENDING_PERMISSIONS 16
+#define LAUFEY_WEBVIEW_MAX_PENDING_CERT_ERRORS 16
 
 // Actions for webview_download_control.
 //   SAVE     answer a "requested" download: write it to `path` (absolute; an
@@ -4218,6 +4261,80 @@ struct laufey_backend_api {
   // Where FedCM runs here: LAUFEY_FEDCM_UNSUPPORTED, _ISOLATED or
   // _MAIN_WORLD. Any thread. NULL means unsupported.
   uint32_t (*fedcm_capabilities)(void* backend_data);
+
+  // --- Browser WebView capabilities (API >= 69) ------------------------------
+  //
+  // Extended capability bits (LAUFEY_WEBVIEW_CAP_EX_*). Any thread. NULL means
+  // 0 (none supported).
+  uint32_t (*webview_capabilities_ex)(void* backend_data);
+
+  // Loads a local file:// URL into web view `webview_id`, restricting file://
+  // access to `read_access_url` (which must be a file:// URL equal to
+  // `file_url` or an ancestor directory of it). Navigating away to http(s)
+  // clears the file:// scope. LAUFEY_WEBVIEW_OK, CLOSED, INVALID,
+  // NOT_ALLOWED_URL or UNSUPPORTED.
+  int32_t (*webview_load_file)(void* backend_data, uint32_t webview_id,
+                               const char* file_url,
+                               const char* read_access_url);
+
+  // Queries the current security / TLS state of web view `webview_id`.
+  // `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and JSON matching
+  // SECURITY_CHANGED, or an error status.
+  int32_t (*webview_get_security_info)(void* backend_data, uint32_t webview_id,
+                                       laufey_webview_eval_fn callback,
+                                       void* user_data);
+
+  // Answers a pending CERT_ERROR "requested" event `request_id` on
+  // `webview_id`: `allow != 0` permits the load (for this host/certificate),
+  // `allow == 0` cancels it. Fail-closed on close/navigation/timeout.
+  // LAUFEY_WEBVIEW_OK, CLOSED, INVALID or UNSUPPORTED.
+  int32_t (*webview_cert_error_respond)(void* backend_data, uint32_t webview_id,
+                                        uint64_t request_id, int32_t allow);
+
+  // Terminates the web content / renderer process of web view `webview_id`
+  // (for hung-process "Kill page" recovery). Emits PROCESS_TERMINATED with
+  // reason "killed" when the engine notifies termination. LAUFEY_WEBVIEW_OK,
+  // CLOSED, FAILED or UNSUPPORTED.
+  int32_t (*webview_terminate_process)(void* backend_data, uint32_t webview_id);
+
+  // Queries process info (PID / resident memory bytes) for web view
+  // `webview_id`. `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and
+  // JSON {"pid"?: number, "memoryBytes"?: number}, or an error status.
+  int32_t (*webview_get_process_info)(void* backend_data, uint32_t webview_id,
+                                      laufey_webview_eval_fn callback,
+                                      void* user_data);
+
+  // Sets the privacy policy for partition `partition` (NULL or "" is
+  // "webview:default"). `policy_json`: {"blockThirdPartyCookies"?: bool,
+  // "globalPrivacyControl"?: bool}. Applied to existing and future views in
+  // the partition. `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and
+  // "{}" (or an error status).
+  int32_t (*webview_set_privacy_policy)(void* backend_data,
+                                        const char* partition,
+                                        const char* policy_json,
+                                        laufey_webview_eval_fn callback,
+                                        void* user_data);
+
+  // Toggles runtime DevTools / Web Inspector availability on web view
+  // `webview_id` independently of the app shell's launch inspectability.
+  // LAUFEY_WEBVIEW_OK, CLOSED or UNSUPPORTED.
+  int32_t (*webview_set_inspectable)(void* backend_data, uint32_t webview_id,
+                                     int32_t inspectable);
+
+  // Returns 1 if web view `webview_id` is currently inspectable, 0 if not, or
+  // -1 if the view is closed / unknown / unsupported.
+  int32_t (*webview_is_inspectable)(void* backend_data, uint32_t webview_id);
+
+  // Renders web view `webview_id`'s current page to PDF bytes. `options_json`
+  // (may be NULL or "{}"): {"landscape"?: bool, "printBackground"?: bool,
+  // "scale"?: number, "paperWidthIn"?: number, "paperHeightIn"?: number,
+  // "marginTopIn"?: number, "marginBottomIn"?: number,
+  // "marginLeftIn"?: number, "marginRightIn"?: number, "pageRanges"?: string}.
+  // `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and raw PDF bytes.
+  int32_t (*webview_print_to_pdf)(void* backend_data, uint32_t webview_id,
+                                  const char* options_json,
+                                  laufey_webview_capture_fn callback,
+                                  void* user_data);
 };
 
 #ifdef __cplusplus
