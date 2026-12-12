@@ -83,6 +83,7 @@
 #include "child_webview_win.h"
 #include "webauthn_bridge_win.h"
 
+#include <psapi.h>
 #include <shellapi.h>
 #include <wrl.h>
 
@@ -237,7 +238,212 @@ struct ChildView {
   bool content_filter = false;
   bool content_filter_kinds = false;
   std::string navigating_url;
+  // API 69 state.
+  std::string allowed_file_root;
+  bool inspectable = false;
+  bool responsive = true;
+  bool cert_bypassed = false;
+  std::vector<std::string> last_cert_errors;
+  std::vector<std::string> last_cert_chain_b64;
+  std::wstring gpc_script_id;
+  bool gpc_applied = false;
 };
+
+struct PartitionPrivacyState {
+  bool block_third_party_cookies = false;
+  bool global_privacy_control = false;
+};
+
+std::map<std::string, PartitionPrivacyState>& PartitionPrivacy() {
+  static auto* m = new std::map<std::string, PartitionPrivacyState>();
+  return *m;
+}
+
+bool EffectiveBlock3pCookies(const ChildView& v) {
+  if (v.options.has_block_third_party_cookies)
+    return v.options.block_third_party_cookies;
+  auto it = PartitionPrivacy().find(v.options.partition);
+  return it != PartitionPrivacy().end() && it->second.block_third_party_cookies;
+}
+
+bool EffectiveGpc(const ChildView& v) {
+  if (v.options.has_global_privacy_control)
+    return v.options.global_privacy_control;
+  auto it = PartitionPrivacy().find(v.options.partition);
+  return it != PartitionPrivacy().end() && it->second.global_privacy_control;
+}
+
+struct PendingCertError {
+  uint64_t id = 0;
+  uint32_t view_id = 0;
+  ComPtr<ICoreWebView2ServerCertificateErrorDetectedEventArgs> args;
+  ComPtr<ICoreWebView2Deferral> deferral;
+};
+
+std::map<uint64_t, PendingCertError>& PendingCertErrors() {
+  static auto* m = new std::map<uint64_t, PendingCertError>();
+  return *m;
+}
+
+uint64_t NextCertErrorId() {
+  static uint64_t next = 1;
+  return next++;
+}
+
+size_t CountPendingCertErrorsForView(uint32_t view_id) {
+  size_t n = 0;
+  for (const auto& [_, p] : PendingCertErrors()) {
+    if (p.view_id == view_id)
+      ++n;
+  }
+  return n;
+}
+
+void CancelPendingCertErrorsOfView(uint32_t view_id) {
+  std::vector<PendingCertError> to_cancel;
+  auto& m = PendingCertErrors();
+  for (auto it = m.begin(); it != m.end();) {
+    if (it->second.view_id == view_id) {
+      to_cancel.push_back(std::move(it->second));
+      it = m.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& p : to_cancel) {
+    if (p.args)
+      p.args->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+    if (p.deferral)
+      p.deferral->Complete();
+    WebViewSinks::Instance().Emit(view_id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+                                  laufey_common::WebViewCertErrorJson(
+                                      p.id, "cancelled", "", "", true, {}, {}));
+  }
+}
+
+std::string StripPemToB64(const std::string& pem) {
+  std::string out;
+  out.reserve(pem.size());
+  size_t pos = 0;
+  while (pos < pem.size()) {
+    size_t nl = pem.find('\n', pos);
+    std::string line =
+        nl == std::string::npos ? pem.substr(pos) : pem.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (!line.empty() && line.rfind("-----", 0) != 0)
+      out += line;
+    if (nl == std::string::npos)
+      break;
+    pos = nl + 1;
+  }
+  return out;
+}
+
+std::vector<std::string> ExtractWinCertChainB64(
+    ICoreWebView2Certificate* cert) {
+  std::vector<std::string> out;
+  if (!cert)
+    return out;
+  LPWSTR pem_raw = nullptr;
+  if (SUCCEEDED(cert->ToPemEncoding(&pem_raw)) && pem_raw) {
+    std::string b64 = StripPemToB64(laufey_common::WideToUtf8(pem_raw));
+    if (!b64.empty())
+      out.push_back(std::move(b64));
+    CoTaskMemFree(pem_raw);
+  }
+  ComPtr<ICoreWebView2StringCollection> chain;
+  if (SUCCEEDED(cert->get_PemEncodedIssuerCertificateChain(&chain)) && chain) {
+    UINT32 count = 0;
+    if (SUCCEEDED(chain->get_Count(&count))) {
+      for (UINT32 i = 0; i < count && out.size() < 16; ++i) {
+        LPWSTR item = nullptr;
+        if (SUCCEEDED(chain->GetValueAtIndex(i, &item)) && item) {
+          std::string b64 = StripPemToB64(laufey_common::WideToUtf8(item));
+          if (!b64.empty())
+            out.push_back(std::move(b64));
+          CoTaskMemFree(item);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> ClassifyWinTlsStatus(COREWEBVIEW2_WEB_ERROR_STATUS s) {
+  switch (s) {
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED:
+      return {"expired"};
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT:
+      return {"hostname-mismatch"};
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
+      return {"revoked"};
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID:
+      return {"invalid"};
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS:
+    default:
+      return {"untrusted-root"};
+  }
+}
+
+std::string HostFromUrlWin(const std::string& url) {
+  size_t pos = url.find("://");
+  if (pos == std::string::npos)
+    return "";
+  pos += 3;
+  size_t end = url.find_first_of("/?#:@", pos);
+  if (end != std::string::npos && url[end] == '@') {
+    pos = end + 1;
+    end = url.find_first_of("/?:#", pos);
+  }
+  return end == std::string::npos ? url.substr(pos)
+                                  : url.substr(pos, end - pos);
+}
+
+void ApplyPrivacyToView(ChildView* v) {
+  if (!v || !v->webview)
+    return;
+  bool block_3p = EffectiveBlock3pCookies(*v);
+  ComPtr<ICoreWebView2_13> w13;
+  if (SUCCEEDED(v->webview.As(&w13)) && w13) {
+    ComPtr<ICoreWebView2Profile> profile;
+    if (SUCCEEDED(w13->get_Profile(&profile)) && profile) {
+      ComPtr<ICoreWebView2Profile3> profile3;
+      if (SUCCEEDED(profile.As(&profile3)) && profile3) {
+        profile3->put_PreferredTrackingPreventionLevel(
+            block_3p ? COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT
+                     : COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED);
+      }
+    }
+  }
+  bool want_gpc = EffectiveGpc(*v);
+  if (want_gpc != v->gpc_applied) {
+    if (want_gpc) {
+      uint32_t vid = v->id;
+      std::wstring script =
+          laufey_common::Utf8ToWide(laufey_common::kWebViewGpcScript);
+      v->webview->AddScriptToExecuteOnDocumentCreated(
+          script.c_str(),
+          Callback<
+              ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+              [vid](HRESULT hr, LPCWSTR script_id) -> HRESULT {
+                ChildView* cv = Find(vid);
+                if (cv && SUCCEEDED(hr) && script_id)
+                  cv->gpc_script_id = script_id;
+                return S_OK;
+              })
+              .Get());
+      v->gpc_applied = true;
+    } else {
+      if (!v->gpc_script_id.empty()) {
+        v->webview->RemoveScriptToExecuteOnDocumentCreated(
+            v->gpc_script_id.c_str());
+        v->gpc_script_id.clear();
+      }
+      v->gpc_applied = false;
+    }
+  }
+}
 
 // UI thread only.
 std::map<uint32_t, std::unique_ptr<ChildView>>& Views() {
@@ -1922,7 +2128,8 @@ uint32_t ContentTypesOf(COREWEBVIEW2_WEB_RESOURCE_CONTEXT context) {
 void ApplyContentRulesTo(ChildView* v) {
   if (!v->webview)
     return;  // Configure applies them once it exists
-  bool want = laufey_common::ContentRules::Instance().AnyFor(v->id);
+  bool want =
+      laufey_common::ContentRules::Instance().AnyFor(v->id) || EffectiveGpc(*v);
   if (want == v->content_filter)
     return;
   ComPtr<ICoreWebView2_22> w22;
@@ -2004,9 +2211,8 @@ void Configure(ChildView* view) {
   if (SUCCEEDED(webview->get_Settings(&settings)) && settings) {
     settings->put_IsWebMessageEnabled(FALSE);
     settings->put_AreHostObjectsAllowed(FALSE);
-    // DevTools follow the app's own page (LAUFEY_INSPECTABLE).
-    settings->put_AreDevToolsEnabled(
-        laufey_common::LaunchInspectable() ? TRUE : FALSE);
+    // DevTools follow per-view inspectability or LAUFEY_INSPECTABLE.
+    settings->put_AreDevToolsEnabled(view->inspectable ? TRUE : FALSE);
     ComPtr<ICoreWebView2Settings2> settings2;
     if (!view->options.user_agent.empty() &&
         SUCCEEDED(settings.As(&settings2)) && settings2) {
@@ -2032,7 +2238,8 @@ void Configure(ChildView* view) {
               CoTaskMemFree(raw);
             ChildView* v = Find(id);
             // file:, data:, javascript:, the app's schemes, mailto: ...
-            if (!v || !laufey_common::IsAllowedWebViewNavigation(url)) {
+            if (!v || !laufey_common::IsAllowedWebViewNavigationWithFileRoot(
+                          url, v->allowed_file_root)) {
               args->put_Cancel(TRUE);
               return S_OK;
             }
@@ -2074,30 +2281,101 @@ void Configure(ChildView* view) {
             v->navigation = navigation;
             if (!redirected) {
               v->download_started = false;
+              v->cert_bypassed = false;
+              v->last_cert_errors.clear();
+              v->last_cert_chain_b64.clear();
               SetLoad(v, "loading", url);
               // The page goes away: its requests still waiting are refused.
-              if (ChildView* still = Find(id))
+              if (ChildView* still = Find(id)) {
                 CancelPermissions(still);
+                CancelPendingCertErrorsOfView(id);
+              }
             }
             return S_OK;
           })
           .Get(),
       nullptr);
 
-  // Content blocking (API 66): requests come only while the view has rule
-  // lists (ApplyContentRulesTo adds the filter).
+  // Content blocking (API 66) & GPC Sec-GPC: 1 header (API 69).
   webview->add_WebResourceRequested(
       Callback<ICoreWebView2WebResourceRequestedEventHandler>(
           [id](ICoreWebView2*,
                ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
             ChildView* v = Find(id);
-            if (v && v->content_filter && args)
+            if (!v || !args)
+              return S_OK;
+            if (EffectiveGpc(*v)) {
+              ComPtr<ICoreWebView2WebResourceRequest> req;
+              ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+              if (SUCCEEDED(args->get_Request(&req)) && req &&
+                  SUCCEEDED(req->get_Headers(&headers)) && headers) {
+                headers->SetHeader(L"Sec-GPC", L"1");
+              }
+            }
+            if (laufey_common::ContentRules::Instance().AnyFor(v->id))
               OnContentRequest(v, args);
             return S_OK;
           })
           .Get(),
       nullptr);
+  ApplyPrivacyToView(view);
   ApplyContentRulesTo(view);
+
+  // API 69: interceptable server certificate error events (ICoreWebView2_14).
+  ComPtr<ICoreWebView2_14> webview14;
+  if (SUCCEEDED(view->webview.As(&webview14)) && webview14) {
+    webview14->add_ServerCertificateErrorDetected(
+        Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>(
+            [id](ICoreWebView2*,
+                 ICoreWebView2ServerCertificateErrorDetectedEventArgs* args)
+                -> HRESULT {
+              ChildView* v = Find(id);
+              if (!v || !args ||
+                  CountPendingCertErrorsForView(id) >=
+                      LAUFEY_WEBVIEW_MAX_PENDING_CERT_ERRORS) {
+                if (args)
+                  args->put_Action(
+                      COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+                return S_OK;
+              }
+              ComPtr<ICoreWebView2Deferral> deferral;
+              if (FAILED(args->GetDeferral(&deferral)) || !deferral) {
+                args->put_Action(
+                    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+                return S_OK;
+              }
+              LPWSTR uri_raw = nullptr;
+              std::string url;
+              if (SUCCEEDED(args->get_RequestUri(&uri_raw)) && uri_raw) {
+                url = Utf8(uri_raw);
+                CoTaskMemFree(uri_raw);
+              }
+              COREWEBVIEW2_WEB_ERROR_STATUS status =
+                  COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID;
+              args->get_ErrorStatus(&status);
+              ComPtr<ICoreWebView2Certificate> cert;
+              args->get_ServerCertificate(&cert);
+              std::vector<std::string> chain =
+                  ExtractWinCertChainB64(cert.Get());
+              std::vector<std::string> errors = ClassifyWinTlsStatus(status);
+              std::string host = HostFromUrlWin(url);
+              uint64_t req_id = NextCertErrorId();
+              PendingCertError p;
+              p.id = req_id;
+              p.view_id = id;
+              p.args = args;
+              p.deferral = deferral;
+              PendingCertErrors()[req_id] = std::move(p);
+              v->last_cert_errors = errors;
+              v->last_cert_chain_b64 = chain;
+              Emit(id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+                   laufey_common::WebViewCertErrorJson(
+                       req_id, "requested", url, host, true, errors, chain));
+              return S_OK;
+            })
+            .Get(),
+        nullptr);
+  }
 
   webview->add_ContentLoading(
       Callback<ICoreWebView2ContentLoadingEventHandler>(
@@ -2129,7 +2407,31 @@ void Configure(ChildView* view) {
                 v->webview->ExecuteScript(wide.c_str(), nullptr);
               }
             }
-            SetLoad(v, "interactive", CurrentUrl(v));
+            if (!v->responsive) {
+              v->responsive = true;
+              Emit(v->id, LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+                   laufey_common::WebViewResponsiveJson(true));
+            }
+            std::string cur_url = CurrentUrl(v);
+            SetLoad(v, "interactive", cur_url);
+            if (cur_url.rfind("https://", 0) == 0 ||
+                cur_url.rfind("HTTPS://", 0) == 0) {
+              Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+                   laufey_common::WebViewSecurityInfoJson(
+                       v->cert_bypassed ? "broken" : "secure", "", "",
+                       v->cert_bypassed ? v->last_cert_errors
+                                        : std::vector<std::string>{},
+                       v->last_cert_chain_b64));
+            } else if (cur_url.rfind("http://", 0) == 0 ||
+                       cur_url.rfind("HTTP://", 0) == 0) {
+              Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+                   laufey_common::WebViewSecurityInfoJson("insecure", "", "",
+                                                          {}, {}));
+            } else {
+              Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED,
+                   laufey_common::WebViewSecurityInfoJson("neutral", "", "", {},
+                                                          {}));
+            }
             MaybeSendUrl(v);
             return S_OK;
           })
@@ -2367,13 +2669,59 @@ void Configure(ChildView* view) {
                 COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
             if (!v || FAILED(args->get_ProcessFailedKind(&kind)))
               return S_OK;
-            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)
-              SetLoad(v, "failed", CurrentUrl(v), "failed",
-                      "the page's renderer process ended");
-            else if (kind ==
-                     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
-              SetLoad(v, "failed", CurrentUrl(v), "failed",
-                      "the browser process ended");
+            if (kind ==
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE) {
+              if (v->responsive) {
+                v->responsive = false;
+                Emit(v->id, LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+                     laufey_common::WebViewResponsiveJson(false));
+              }
+              return S_OK;
+            }
+            if (kind ==
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+                kind ==
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+              const char* reason = "crash";
+              bool has_exit = false;
+              int32_t exit_code = 0;
+              ComPtr<ICoreWebView2ProcessFailedEventArgs2> args2;
+              if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&args2))) &&
+                  args2) {
+                COREWEBVIEW2_PROCESS_FAILED_REASON r =
+                    COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+                if (SUCCEEDED(args2->get_Reason(&r))) {
+                  switch (r) {
+                    case COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED:
+                      reason = "crash";
+                      break;
+                    case COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY:
+                      reason = "memory";
+                      break;
+                    case COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED:
+                      reason = "killed";
+                      break;
+                    default:
+                      reason = "unknown";
+                      break;
+                  }
+                }
+                int code = 0;
+                if (SUCCEEDED(args2->get_ExitCode(&code))) {
+                  has_exit = true;
+                  exit_code = static_cast<int32_t>(code);
+                }
+              }
+              CancelPendingCertErrorsOfView(v->id);
+              Emit(v->id, LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED,
+                   laufey_common::WebViewProcessTerminatedJson(reason, has_exit,
+                                                               exit_code));
+              SetLoad(
+                  v, "failed", CurrentUrl(v), "failed",
+                  kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                      ? "the page's renderer process ended"
+                      : "the browser process ended");
+            }
             return S_OK;
           })
           .Get(),
@@ -2517,6 +2865,7 @@ uint32_t Capabilities() {
          // each blocked request.
          LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKING |
          LAUFEY_WEBVIEW_CAP_CONTENT_BLOCKED_COUNT |
+         LAUFEY_WEBVIEW_CAP_DEVTOOLS | LAUFEY_WEBVIEW_CAP_PRINT |
          (LAUFEY_WEBVIEW_ENGINE_WEBVIEW2 << LAUFEY_WEBVIEW_ENGINE_SHIFT);
 }
 
@@ -2588,7 +2937,10 @@ ChildView* RegisterView(uint32_t id, uint32_t window_id, HWND parent,
   v->options = options;
   v->bounds = options.bounds;
   v->visible = options.visible;
-  v->pending_url = options.url;
+  v->pending_url = !options.file_url.empty() ? options.file_url : options.url;
+  v->allowed_file_root = options.read_access_url;
+  v->inspectable = options.has_inspectable ? options.inspectable
+                                           : laufey_common::LaunchInspectable();
   ChildView* raw = v.get();
   Views()[id] = std::move(v);
   // Content blocking (API 66): the partition's lists, or a popup's opener's
@@ -2796,6 +3148,7 @@ int32_t Navigate(uint32_t id, const std::string& url) {
   ChildView* v = Find(id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
+  v->allowed_file_root.clear();
   if (!v->webview || !v->first_load) {
     v->pending_url = url;  // loaded once the controller is ready
     return LAUFEY_WEBVIEW_OK;
@@ -3047,9 +3400,9 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   AnswerNewWindow(v.get(), nullptr);
   // Every pending evaluate / capture answers now (CLOSED: the view is gone).
   FailPending(v.get(), "the web view is closed");
-  // Its downloads are cancelled and its permission requests refused, each
-  // with its "cancelled" before CLOSED (late engine callbacks find no view).
+  // Its downloads, permission requests and cert errors end before CLOSED.
   EndDownloadsAndPermissions(v.get());
+  CancelPendingCertErrorsOfView(id);
   if (v->console_receiver)
     v->console_receiver->remove_DevToolsProtocolEventReceived(v->console_token);
   if (v->exception_receiver)
@@ -3198,6 +3551,256 @@ void CloseAllForWindow(uint32_t window_id) {
   }
   for (uint32_t id : ids)
     CloseView(id, false);
+}
+
+// --- API 69 implementations -------------------------------------------------
+
+int32_t OpenDevTools(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->inspectable && !laufey_common::LaunchInspectable())
+    return LAUFEY_WEBVIEW_NOT_ALLOWED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  return SUCCEEDED(v->webview->OpenDevToolsWindow()) ? LAUFEY_WEBVIEW_OK
+                                                     : LAUFEY_WEBVIEW_FAILED;
+}
+
+bool Print(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v || !v->webview)
+    return false;
+  ComPtr<ICoreWebView2_16> w16;
+  if (SUCCEEDED(v->webview.As(&w16)) && w16) {
+    if (SUCCEEDED(w16->ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM)))
+      return true;
+  }
+  return SUCCEEDED(v->webview->ExecuteScript(L"window.print()", nullptr));
+}
+
+uint32_t CapabilitiesEx() {
+  if (Capabilities() == 0)
+    return 0;
+  return LAUFEY_WEBVIEW_CAP_EX_FILE_URL | LAUFEY_WEBVIEW_CAP_EX_TLS_INFO |
+         LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR |
+         LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
+         LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
+         LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO |
+         LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES |
+         LAUFEY_WEBVIEW_CAP_EX_GPC_JS | LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER |
+         LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+}
+
+int32_t LoadFile(uint32_t id, const std::string& file_url,
+                 const std::string& read_access_url) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->allowed_file_root = read_access_url;
+  if (!v->webview || !v->first_load) {
+    v->pending_url = file_url;
+    return LAUFEY_WEBVIEW_OK;
+  }
+  std::wstring wurl = Wide(file_url);
+  if (FAILED(v->webview->Navigate(wurl.c_str())))
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t GetSecurityInfo(uint32_t id, laufey_webview_eval_fn callback,
+                        void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string cur_url = CurrentUrl(v);
+  std::string json;
+  if (cur_url.rfind("https://", 0) == 0 || cur_url.rfind("HTTPS://", 0) == 0) {
+    json = laufey_common::WebViewSecurityInfoJson(
+        v->cert_bypassed ? "broken" : "secure", "", "",
+        v->cert_bypassed ? v->last_cert_errors : std::vector<std::string>{},
+        v->last_cert_chain_b64);
+  } else if (cur_url.rfind("http://", 0) == 0 ||
+             cur_url.rfind("HTTP://", 0) == 0) {
+    json = laufey_common::WebViewSecurityInfoJson("insecure", "", "", {}, {});
+  } else {
+    json = laufey_common::WebViewSecurityInfoJson("neutral", "", "", {}, {});
+  }
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  auto& m = PendingCertErrors();
+  auto it = m.find(request_id);
+  if (it == m.end() || it->second.view_id != id)
+    return LAUFEY_WEBVIEW_INVALID;
+  PendingCertError p = std::move(it->second);
+  m.erase(it);
+  if (allow) {
+    v->cert_bypassed = true;
+    if (p.args)
+      p.args->put_Action(
+          COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW);
+  } else {
+    if (p.args)
+      p.args->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+  }
+  if (p.deferral)
+    p.deferral->Complete();
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t TerminateProcess(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  HRESULT hr =
+      v->webview->CallDevToolsProtocolMethod(L"Page.crash", L"{}", nullptr);
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
+                       void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  bool has_pid = false;
+  uint32_t pid_out = 0;
+  bool has_mem = false;
+  uint64_t mem_out = 0;
+  if (v->webview) {
+    UINT32 pid = 0;
+    if (SUCCEEDED(v->webview->get_BrowserProcessId(&pid)) && pid > 0) {
+      has_pid = true;
+      pid_out = pid;
+      HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+      if (proc) {
+        PROCESS_MEMORY_COUNTERS pmc;
+        std::memset(&pmc, 0, sizeof(pmc));
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(proc, &pmc, sizeof(pmc))) {
+          has_mem = true;
+          mem_out = static_cast<uint64_t>(pmc.WorkingSetSize);
+        }
+        CloseHandle(proc);
+      }
+    }
+  }
+  std::string json =
+      laufey_common::WebViewProcessInfoJson(has_pid, pid_out, has_mem, mem_out);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetPrivacyPolicy(const std::string& partition,
+                         const laufey_common::WebViewPrivacyPolicy& policy,
+                         laufey_webview_eval_fn callback, void* user_data) {
+  auto& state = PartitionPrivacy()[partition];
+  if (policy.has_block_third_party_cookies)
+    state.block_third_party_cookies = policy.block_third_party_cookies;
+  if (policy.has_global_privacy_control)
+    state.global_privacy_control = policy.global_privacy_control;
+  for (auto& [vid, v] : Views()) {
+    if (v->options.partition == partition) {
+      ApplyPrivacyToView(v.get());
+      ApplyContentRulesTo(v.get());
+    }
+  }
+  callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetInspectable(uint32_t id, bool inspectable) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->inspectable = inspectable;
+  if (v->webview) {
+    ComPtr<ICoreWebView2Settings> settings;
+    if (SUCCEEDED(v->webview->get_Settings(&settings)) && settings)
+      settings->put_AreDevToolsEnabled(inspectable ? TRUE : FALSE);
+  }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsInspectable(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  return v->inspectable ? 1 : 0;
+}
+
+int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
+                   laufey_webview_capture_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  ComPtr<ICoreWebView2_16> w16;
+  if (FAILED(v->webview.As(&w16)) || !w16)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  ComPtr<ICoreWebView2PrintSettings> ps;
+  if (v->env) {
+    ComPtr<ICoreWebView2Environment6> env6;
+    if (SUCCEEDED(v->env.As(&env6)) && env6 &&
+        SUCCEEDED(env6->CreatePrintSettings(&ps)) && ps) {
+      ps->put_Orientation(opts.landscape
+                              ? COREWEBVIEW2_PRINT_ORIENTATION_LANDSCAPE
+                              : COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT);
+      ps->put_ScaleFactor(opts.scale);
+      ps->put_PageWidth(opts.paper_width_in);
+      ps->put_PageHeight(opts.paper_height_in);
+      ps->put_MarginTop(opts.margin_top_in);
+      ps->put_MarginBottom(opts.margin_bottom_in);
+      ps->put_MarginLeft(opts.margin_left_in);
+      ps->put_MarginRight(opts.margin_right_in);
+      ps->put_ShouldPrintBackgrounds(opts.print_background ? TRUE : FALSE);
+      if (!opts.page_ranges.empty()) {
+        ComPtr<ICoreWebView2PrintSettings2> ps2;
+        if (SUCCEEDED(ps.As(&ps2)) && ps2) {
+          std::wstring r = Wide(opts.page_ranges);
+          ps2->put_PageRanges(r.c_str());
+        }
+      }
+    }
+  }
+  HRESULT hr = w16->PrintToPdfStream(
+      ps.Get(),
+      Callback<ICoreWebView2PrintToPdfStreamCompletedHandler>(
+          [callback, user_data](HRESULT error_code,
+                                IStream* pdf_stream) -> HRESULT {
+            if (FAILED(error_code) || !pdf_stream) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                       "PrintToPdfStream failed");
+              return S_OK;
+            }
+            std::vector<uint8_t> buf;
+            uint8_t chunk[65536];
+            ULONG read = 0;
+            for (;;) {
+              HRESULT rhr = pdf_stream->Read(chunk, sizeof(chunk), &read);
+              if (FAILED(rhr)) {
+                callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                         "failed to read PDF stream");
+                return S_OK;
+              }
+              if (read == 0)
+                break;
+              buf.insert(buf.end(), chunk, chunk + read);
+            }
+            callback(user_data, LAUFEY_WEBVIEW_OK,
+                     buf.empty() ? nullptr : buf.data(), buf.size(), nullptr);
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
 }
 
 }  // namespace laufey_child_webview_win

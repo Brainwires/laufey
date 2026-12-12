@@ -93,6 +93,15 @@ struct WebViewOptions {
   // the page's window.close() closes the window, and closing the view closes
   // the window.
   bool popup_window = false;
+  // API 69 creation-time options.
+  bool has_inspectable = false;
+  bool inspectable = false;
+  std::string file_url;
+  std::string read_access_url;
+  bool has_block_third_party_cookies = false;
+  bool block_third_party_cookies = false;
+  bool has_global_privacy_control = false;
+  bool global_privacy_control = false;
 };
 
 // "forwardKeys" limits: entries, and characters per entry.
@@ -150,6 +159,70 @@ bool IsAllowedWebViewUrl(const std::string& url);
 // (file:, data:, javascript:, the app's custom schemes, mailto:) is
 // cancelled.
 bool IsAllowedWebViewNavigation(const std::string& url);
+
+// API 69: validates a file:// URL and checks it is contained within
+// `read_access_url` (which must itself be a valid file:// URL equal to
+// `file_url` or an ancestor directory of it). Rejects control chars, `..`
+// traversal segments, and non-file schemes.
+bool IsAllowedWebViewFileUrl(const std::string& file_url,
+                             const std::string& read_access_url);
+
+// API 69: IsAllowedWebViewNavigation, plus file:// URLs strictly inside
+// `read_access_url` when non-empty.
+bool IsAllowedWebViewNavigationWithFileRoot(const std::string& url,
+                                            const std::string& read_access_url);
+
+// API 69: per-partition privacy policy.
+struct WebViewPrivacyPolicy {
+  bool has_block_third_party_cookies = false;
+  bool block_third_party_cookies = false;
+  bool has_global_privacy_control = false;
+  bool global_privacy_control = false;
+};
+int32_t ParseWebViewPrivacyPolicy(const std::string& json,
+                                  WebViewPrivacyPolicy* out,
+                                  std::string* error);
+
+// API 69: PDF export options for webview_print_to_pdf.
+struct WebViewPdfOptions {
+  bool landscape = false;
+  bool print_background = true;
+  double scale = 1.0;
+  double paper_width_in = 8.5;
+  double paper_height_in = 11.0;
+  double margin_top_in = 0.4;
+  double margin_bottom_in = 0.4;
+  double margin_left_in = 0.4;
+  double margin_right_in = 0.4;
+  std::string page_ranges;
+};
+int32_t ParseWebViewPdfOptions(const std::string& json, WebViewPdfOptions* out,
+                               std::string* error);
+
+// API 69: shared helpers and JSON builders.
+std::string WebViewBase64Encode(const uint8_t* data, size_t len);
+std::string WebViewProcessTerminatedJson(const char* reason, bool has_exit_code,
+                                         int32_t exit_code);
+std::string WebViewResponsiveJson(bool responsive);
+std::string WebViewSecurityInfoJson(
+    const char* state, const std::string& protocol, const std::string& cipher,
+    const std::vector<std::string>& errors,
+    const std::vector<std::string>& chain_der_b64);
+std::string WebViewCertErrorJson(uint64_t id, const char* state,
+                                 const std::string& url,
+                                 const std::string& host, bool is_main_frame,
+                                 const std::vector<std::string>& errors,
+                                 const std::vector<std::string>& chain_der_b64);
+std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
+                                   bool has_memory_bytes,
+                                   uint64_t memory_bytes);
+
+// Document-start JS setting navigator.globalPrivacyControl = true.
+extern const char kWebViewGpcScript[];
+// WebKit content-blocker rule list JSON blocking third-party cookies.
+extern const char kWebViewBlock3pCookiesRuleJson[];
+// Reserved internal identifier for WKWebView/WebKitGTK 3P cookie rule list.
+constexpr const char* kWebView3pCookiesRuleId = "__laufey_3p_cookies";
 
 // 1..64 characters of [A-Za-z0-9._:-], the first alphanumeric.
 bool IsValidPartitionName(const std::string& name);

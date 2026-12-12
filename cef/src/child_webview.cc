@@ -231,7 +231,220 @@ struct ChildView {
   int popup_id = 0;
   CefRefPtr<CefWindow> popup_window;
   bool window_closing = false;
+  // API 69 state.
+  std::string allowed_file_root;
+  bool inspectable = false;
+  bool cert_bypassed = false;
+  std::vector<std::string> last_cert_errors;
+  std::vector<std::string> last_cert_chain_b64;
 };
+
+struct PartitionPrivacyState {
+  bool block_third_party_cookies = false;
+  bool global_privacy_control = false;
+};
+
+std::mutex& PrivacyMutex() {
+  static auto* m = new std::mutex();
+  return *m;
+}
+
+std::map<std::string, PartitionPrivacyState>& PartitionPrivacyMap() {
+  static auto* m = new std::map<std::string, PartitionPrivacyState>();
+  return *m;
+}
+
+std::map<uint32_t, std::string>& ViewPartitionsMap() {
+  static auto* m = new std::map<uint32_t, std::string>();
+  return *m;
+}
+
+struct ViewPrivacyOverride {
+  bool has_3p = false;
+  bool block_3p = false;
+  bool has_gpc = false;
+  bool gpc = false;
+};
+
+std::map<uint32_t, ViewPrivacyOverride>& ViewPrivacyOverrides() {
+  static auto* m = new std::map<uint32_t, ViewPrivacyOverride>();
+  return *m;
+}
+
+PartitionPrivacyState EffectivePrivacyForView(uint32_t view_id) {
+  std::lock_guard<std::mutex> lock(PrivacyMutex());
+  PartitionPrivacyState res;
+  auto pit = ViewPartitionsMap().find(view_id);
+  if (pit != ViewPartitionsMap().end()) {
+    auto sit = PartitionPrivacyMap().find(pit->second);
+    if (sit != PartitionPrivacyMap().end())
+      res = sit->second;
+  }
+  auto oit = ViewPrivacyOverrides().find(view_id);
+  if (oit != ViewPrivacyOverrides().end()) {
+    if (oit->second.has_3p)
+      res.block_third_party_cookies = oit->second.block_3p;
+    if (oit->second.has_gpc)
+      res.global_privacy_control = oit->second.gpc;
+  }
+  return res;
+}
+
+struct PendingCertError {
+  uint64_t id = 0;
+  uint32_t view_id = 0;
+  CefRefPtr<CefCallback> callback;
+};
+
+std::map<uint64_t, PendingCertError>& PendingCertErrors() {
+  static auto* m = new std::map<uint64_t, PendingCertError>();
+  return *m;
+}
+
+uint64_t NextCertErrorId() {
+  static uint64_t next = 1;
+  return next++;
+}
+
+size_t CountPendingCertErrorsForView(uint32_t view_id) {
+  size_t n = 0;
+  for (const auto& [_, p] : PendingCertErrors()) {
+    if (p.view_id == view_id)
+      ++n;
+  }
+  return n;
+}
+
+void CancelPendingCertErrorsOfView(uint32_t view_id) {
+  std::vector<PendingCertError> to_cancel;
+  auto& m = PendingCertErrors();
+  for (auto it = m.begin(); it != m.end();) {
+    if (it->second.view_id == view_id) {
+      to_cancel.push_back(std::move(it->second));
+      it = m.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto& p : to_cancel) {
+    if (p.callback)
+      p.callback->Cancel();
+    WebViewSinks::Instance().Emit(view_id, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+                                  laufey_common::WebViewCertErrorJson(
+                                      p.id, "cancelled", "", "", true, {}, {}));
+  }
+}
+
+std::vector<std::string> ExtractCefCertChainB64(
+    CefRefPtr<CefX509Certificate> cert) {
+  std::vector<std::string> out;
+  if (!cert)
+    return out;
+  CefX509Certificate::IssuerChainBinaryList chain;
+  cert->GetDEREncodedIssuerChain(chain);
+  auto push_bin = [&out](CefRefPtr<CefBinaryValue> bin) {
+    if (!bin || bin->GetSize() == 0)
+      return;
+    std::vector<uint8_t> buf(bin->GetSize());
+    size_t got = bin->GetData(buf.data(), buf.size(), 0);
+    if (got > 0)
+      out.push_back(laufey_common::WebViewBase64Encode(buf.data(), got));
+  };
+  push_bin(cert->GetDEREncoded());
+  for (const auto& b : chain) {
+    if (out.size() >= 16)
+      break;
+    push_bin(b);
+  }
+  return out;
+}
+
+std::vector<std::string> ClassifyCefCertStatus(cef_cert_status_t status) {
+  std::vector<std::string> errs;
+  if (status & CERT_STATUS_COMMON_NAME_INVALID)
+    errs.push_back("hostname-mismatch");
+  if (status & CERT_STATUS_DATE_INVALID)
+    errs.push_back("expired");
+  if (status & CERT_STATUS_AUTHORITY_INVALID)
+    errs.push_back("untrusted-root");
+  if (status & CERT_STATUS_REVOKED)
+    errs.push_back("revoked");
+  if (status & CERT_STATUS_WEAK_SIGNATURE_ALGORITHM)
+    errs.push_back("weak-algorithm");
+  if ((status & CERT_STATUS_INVALID) || (status != 0 && errs.empty()))
+    errs.push_back("invalid");
+  return errs;
+}
+
+std::string CefSslVersionName(cef_ssl_version_t v) {
+  switch (v) {
+    case SSL_CONNECTION_VERSION_TLS1:
+      return "TLS 1.0";
+    case SSL_CONNECTION_VERSION_TLS1_1:
+      return "TLS 1.1";
+    case SSL_CONNECTION_VERSION_TLS1_2:
+      return "TLS 1.2";
+    case SSL_CONNECTION_VERSION_TLS1_3:
+      return "TLS 1.3";
+    case SSL_CONNECTION_VERSION_QUIC:
+      return "QUIC";
+    default:
+      return "";
+  }
+}
+
+std::string HostFromUrlCef(const std::string& url) {
+  size_t pos = url.find("://");
+  if (pos == std::string::npos)
+    return "";
+  pos += 3;
+  size_t end = url.find_first_of("/?#:@", pos);
+  if (end != std::string::npos && url[end] == '@') {
+    pos = end + 1;
+    end = url.find_first_of("/?:#", pos);
+  }
+  return end == std::string::npos ? url.substr(pos)
+                                  : url.substr(pos, end - pos);
+}
+
+bool HostsSameSite(const std::string& a, const std::string& b) {
+  if (a.empty() || b.empty())
+    return true;
+  if (a == b)
+    return true;
+  if (a.size() > b.size() && a[a.size() - b.size() - 1] == '.' &&
+      a.compare(a.size() - b.size(), b.size(), b) == 0)
+    return true;
+  if (b.size() > a.size() && b[b.size() - a.size() - 1] == '.' &&
+      b.compare(b.size() - a.size(), a.size(), a) == 0)
+    return true;
+  return false;
+}
+
+std::string BuildCefSecurityJson(ChildView* v) {
+  if (!v || !v->browser || !v->browser->GetMainFrame())
+    return laufey_common::WebViewSecurityInfoJson("neutral", "", "", {}, {});
+  std::string url = v->browser->GetMainFrame()->GetURL().ToString();
+  if (url.rfind("https://", 0) == 0 || url.rfind("HTTPS://", 0) == 0) {
+    CefRefPtr<CefNavigationEntry> entry =
+        v->browser->GetHost()->GetVisibleNavigationEntry();
+    CefRefPtr<CefSSLStatus> ssl = entry ? entry->GetSSLStatus() : nullptr;
+    std::string proto =
+        ssl ? CefSslVersionName(ssl->GetSSLVersion()) : std::string();
+    cef_cert_status_t st = ssl ? ssl->GetCertStatus() : CERT_STATUS_NONE;
+    std::vector<std::string> errs = ClassifyCefCertStatus(st);
+    std::vector<std::string> chain =
+        ssl ? ExtractCefCertChainB64(ssl->GetX509Certificate())
+            : v->last_cert_chain_b64;
+    const char* state =
+        (!errs.empty() || v->cert_bypassed) ? "broken" : "secure";
+    return laufey_common::WebViewSecurityInfoJson(
+        state, proto, "", !errs.empty() ? errs : v->last_cert_errors, chain);
+  }
+  if (url.rfind("http://", 0) == 0 || url.rfind("HTTP://", 0) == 0)
+    return laufey_common::WebViewSecurityInfoJson("insecure", "", "", {}, {});
+  return laufey_common::WebViewSecurityInfoJson("neutral", "", "", {}, {});
+}
 
 // UI thread only.
 std::map<uint32_t, std::unique_ptr<ChildView>>& Views() {
@@ -1033,6 +1246,12 @@ void EndAppRequests(uint32_t view_id) {
     EndAppDownload(view_id, v->downloads.begin()->first, nullptr);
   }
   CancelAppPermissions(view_id);
+  CancelPendingCertErrorsOfView(view_id);
+  {
+    std::lock_guard<std::mutex> lock(PrivacyMutex());
+    ViewPartitionsMap().erase(view_id);
+    ViewPrivacyOverrides().erase(view_id);
+  }
 }
 
 // Sends a request to the app: false (refuse it at once, no event) when the
@@ -1192,19 +1411,29 @@ laufey_common::ContentVerdict EvaluateContentRequest(
 class ContentRequestHandler : public CefResourceRequestHandler,
                               public CefCookieAccessFilter {
  public:
-  ContentRequestHandler(uint32_t view_id, bool block_cookies)
-      : view_id_(view_id), block_cookies_(block_cookies) {}
+  ContentRequestHandler(uint32_t view_id, bool block_cookies,
+                        bool block_3p_cookies, bool send_gpc,
+                        bool has_content_rules)
+      : view_id_(view_id),
+        block_cookies_(block_cookies),
+        block_3p_cookies_(block_3p_cookies),
+        send_gpc_(send_gpc),
+        has_content_rules_(has_content_rules) {}
 
   CefRefPtr<CefCookieAccessFilter> GetCookieAccessFilter(
       CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
       CefRefPtr<CefRequest>) override {
-    return block_cookies_ ? this : nullptr;
+    return (block_cookies_ || block_3p_cookies_) ? this : nullptr;
   }
 
   ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
                                    CefRefPtr<CefFrame>,
                                    CefRefPtr<CefRequest> request,
                                    CefRefPtr<CefCallback>) override {
+    if (send_gpc_ && request)
+      request->SetHeaderByName("Sec-GPC", "1", true);
+    if (!has_content_rules_)
+      return RV_CONTINUE;
     // Again for each redirect, with its URL.
     laufey_common::ContentVerdict verdict =
         EvaluateContentRequest(view_id_, browser, request);
@@ -1221,20 +1450,44 @@ class ContentRequestHandler : public CefResourceRequestHandler,
     return RV_CONTINUE;
   }
 
-  // block-cookies: none sent, none saved.
-  bool CanSendCookie(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
-                     CefRefPtr<CefRequest>, const CefCookie&) override {
-    return false;
+  bool CanSendCookie(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+                     CefRefPtr<CefRequest> request, const CefCookie&) override {
+    if (block_cookies_)
+      return false;
+    if (block_3p_cookies_ && request) {
+      std::string req_host = HostFromUrlCef(request->GetURL().ToString());
+      std::string top_host =
+          HostFromUrlCef(request->GetFirstPartyForCookies().ToString());
+      if (top_host.empty() && browser && browser->GetMainFrame())
+        top_host = HostFromUrlCef(browser->GetMainFrame()->GetURL().ToString());
+      if (!HostsSameSite(req_host, top_host))
+        return false;
+    }
+    return true;
   }
-  bool CanSaveCookie(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
-                     CefRefPtr<CefRequest>, CefRefPtr<CefResponse>,
+  bool CanSaveCookie(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+                     CefRefPtr<CefRequest> request, CefRefPtr<CefResponse>,
                      const CefCookie&) override {
-    return false;
+    if (block_cookies_)
+      return false;
+    if (block_3p_cookies_ && request) {
+      std::string req_host = HostFromUrlCef(request->GetURL().ToString());
+      std::string top_host =
+          HostFromUrlCef(request->GetFirstPartyForCookies().ToString());
+      if (top_host.empty() && browser && browser->GetMainFrame())
+        top_host = HostFromUrlCef(browser->GetMainFrame()->GetURL().ToString());
+      if (!HostsSameSite(req_host, top_host))
+        return false;
+    }
+    return true;
   }
 
  private:
   const uint32_t view_id_;
   const bool block_cookies_;
+  const bool block_3p_cookies_;
+  const bool send_gpc_;
+  const bool has_content_rules_;
   IMPLEMENT_REFCOUNTING(ContentRequestHandler);
 };
 
@@ -1334,7 +1587,7 @@ class ChildClient : public CefClient,
     v->devtools = browser->GetHost()->AddDevToolsMessageObserver(this);
     if (v->zoom > 0)
       browser->GetHost()->SetZoomLevel(ZoomLevel(v->zoom));
-    if (v->devtools_on_create && laufey_common::LaunchInspectable())
+    if (v->devtools_on_create && v->inspectable)
       ShowDevToolsFor(browser);
     v->devtools_on_create = false;
     uint32_t id = id_;
@@ -1496,8 +1749,13 @@ class ChildClient : public CefClient,
 
   void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    TransitionType) override {
-    if (Find(id_))
+    if (Find(id_)) {
       InjectContentStyles(id_, browser, frame);  // every frame's document
+      if (frame && EffectivePrivacyForView(id_).global_privacy_control) {
+        frame->ExecuteJavaScript(laufey_common::kWebViewGpcScript,
+                                 frame->GetURL(), 0);
+      }
+    }
     ChildView* v = Find(id_);
     if (!v || !frame || !frame->IsMain() || v->suppress_load_events)
       return;
@@ -1506,6 +1764,7 @@ class ChildClient : public CefClient,
       return;  // the blank page every browser starts on
     ReapplyZoom(v);
     SetLoad(v, "interactive", url);
+    Emit(v->id, LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED, BuildCefSecurityJson(v));
   }
 
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
@@ -1552,16 +1811,21 @@ class ChildClient : public CefClient,
     if (!frame || !frame->IsMain())
       return false;  // frames inside the page load what the page asks
     std::string url = request->GetURL().ToString();
-    if (!laufey_common::IsAllowedWebViewNavigation(url))
+    if (!laufey_common::IsAllowedWebViewNavigationWithFileRoot(
+            url, v->allowed_file_root))
       return true;  // cancel: file:, data:, javascript:, app schemes...
     if (!is_redirect) {
       // A new top-level navigation: the blocked count starts again (API 66).
       laufey_common::ContentRules::Instance().ResetBlocked(id_);
       // A new document: what the old one asked for goes unanswered.
       CancelAppPermissions(id_);
+      CancelPendingCertErrorsOfView(id_);
       v = Find(id_);
       if (!v)
         return true;
+      v->cert_bypassed = false;
+      v->last_cert_errors.clear();
+      v->last_cert_chain_b64.clear();
     }
     if (!is_redirect && url != "about:blank") {
       v->suppress_load_events = false;
@@ -1570,17 +1834,111 @@ class ChildClient : public CefClient,
     return false;
   }
 
-  // Content blocking (API 66; IO thread): a handler for each request while
-  // the view has rule lists (block-cookies decided here, for the cookie
-  // filter), none otherwise.
+  // Content blocking (API 66) & privacy policy (API 69; IO thread).
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
       CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
       CefRefPtr<CefRequest> request, bool, bool, const CefString&,
       bool&) override {
-    if (!request || !laufey_common::ContentRules::Instance().AnyFor(id_))
+    if (!request)
       return nullptr;
-    return new ContentRequestHandler(
-        id_, EvaluateContentRequest(id_, browser, request).block_cookies);
+    bool has_rules = laufey_common::ContentRules::Instance().AnyFor(id_);
+    PartitionPrivacyState priv = EffectivePrivacyForView(id_);
+    if (!has_rules && !priv.block_third_party_cookies &&
+        !priv.global_privacy_control)
+      return nullptr;
+    bool block_cookies =
+        has_rules &&
+        EvaluateContentRequest(id_, browser, request).block_cookies;
+    return new ContentRequestHandler(id_, block_cookies,
+                                     priv.block_third_party_cookies,
+                                     priv.global_privacy_control, has_rules);
+  }
+
+  bool OnCertificateError(CefRefPtr<CefBrowser>, cef_errorcode_t,
+                          const CefString& request_url,
+                          CefRefPtr<CefSSLInfo> ssl_info,
+                          CefRefPtr<CefCallback> callback) override {
+    CEF_REQUIRE_UI_THREAD();
+    ChildView* v = Find(id_);
+    if (!v || !callback ||
+        CountPendingCertErrorsForView(id_) >=
+            LAUFEY_WEBVIEW_MAX_PENDING_CERT_ERRORS) {
+      return false;
+    }
+    std::string url = request_url.ToString();
+    std::string host = HostFromUrlCef(url);
+    std::vector<std::string> errors =
+        ssl_info ? ClassifyCefCertStatus(ssl_info->GetCertStatus())
+                 : std::vector<std::string>{"invalid"};
+    std::vector<std::string> chain =
+        ssl_info ? ExtractCefCertChainB64(ssl_info->GetX509Certificate())
+                 : std::vector<std::string>{};
+    uint64_t req_id = NextCertErrorId();
+    PendingCertError p;
+    p.id = req_id;
+    p.view_id = id_;
+    p.callback = callback;
+    PendingCertErrors()[req_id] = std::move(p);
+    v->last_cert_errors = errors;
+    v->last_cert_chain_b64 = chain;
+    Emit(id_, LAUFEY_WEBVIEW_EVENT_CERT_ERROR,
+         laufey_common::WebViewCertErrorJson(req_id, "requested", url, host,
+                                             true, errors, chain));
+    return true;
+  }
+
+  bool OnRenderProcessUnresponsive(
+      CefRefPtr<CefBrowser>,
+      CefRefPtr<CefUnresponsiveProcessCallback> callback) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (Find(id_)) {
+      Emit(id_, LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+           laufey_common::WebViewResponsiveJson(false));
+      if (callback)
+        callback->Wait();
+      return true;
+    }
+    return false;
+  }
+
+  void OnRenderProcessResponsive(CefRefPtr<CefBrowser>) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (Find(id_)) {
+      Emit(id_, LAUFEY_WEBVIEW_EVENT_RESPONSIVE,
+           laufey_common::WebViewResponsiveJson(true));
+    }
+  }
+
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>,
+                                 TerminationStatus status, int error_code,
+                                 const CefString&) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (ChildView* v = Find(id_)) {
+      const char* reason = "unknown";
+      switch (status) {
+        case TS_ABNORMAL_TERMINATION:
+        case TS_PROCESS_CRASHED:
+          reason = "crash";
+          break;
+        case TS_PROCESS_OOM:
+          reason = "memory";
+          break;
+        case TS_PROCESS_WAS_KILLED:
+          reason = "killed";
+          break;
+        default:
+          break;
+      }
+      CancelPendingCertErrorsOfView(id_);
+      Emit(id_, LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED,
+           laufey_common::WebViewProcessTerminatedJson(reason, true,
+                                                       error_code));
+      SetLoad(v, "failed",
+              v->browser && v->browser->GetMainFrame()
+                  ? v->browser->GetMainFrame()->GetURL().ToString()
+                  : v->pending_url,
+              "failed", "the page's renderer process ended");
+    }
   }
 
   // A link without a target opened in a new tab or window (Ctrl / Cmd, the
@@ -2348,7 +2706,20 @@ uint32_t Create(uint32_t window_id, CefRefPtr<CefWindow> window,
   v->options = options;
   v->bounds = options.bounds;
   v->visible = options.visible;
-  v->pending_url = options.url;
+  v->pending_url = !options.file_url.empty() ? options.file_url : options.url;
+  v->allowed_file_root = options.read_access_url;
+  v->inspectable = options.has_inspectable ? options.inspectable
+                                           : laufey_common::LaunchInspectable();
+  {
+    std::lock_guard<std::mutex> lock(PrivacyMutex());
+    ViewPartitionsMap()[id] = options.partition;
+    ViewPrivacyOverride ov;
+    ov.has_3p = options.has_block_third_party_cookies;
+    ov.block_3p = options.block_third_party_cookies;
+    ov.has_gpc = options.has_global_privacy_control;
+    ov.gpc = options.global_privacy_control;
+    ViewPrivacyOverrides()[id] = ov;
+  }
   v->page_view = page_view;
   v->client = new ChildClient(id);
   ChildView* raw = v.get();
@@ -2414,6 +2785,7 @@ int32_t Navigate(uint32_t id, const std::string& url) {
   ChildView* v = Find(id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
+  v->allowed_file_root.clear();
   if (!v->browser) {
     v->pending_url = url;  // OnAfterCreated loads it
     return LAUFEY_WEBVIEW_OK;
@@ -2872,9 +3244,7 @@ int32_t OpenDevTools(uint32_t id) {
   ChildView* v = Find(id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
-  // The app's DevTools are off (LAUFEY_INSPECTABLE=0 / "inspectable":
-  // false): no view's open either.
-  if (!laufey_common::LaunchInspectable())
+  if (!v->inspectable)
     return LAUFEY_WEBVIEW_NOT_ALLOWED;
   if (!v->browser) {
     v->devtools_on_create = true;  // OnAfterCreated opens them
@@ -3004,6 +3374,166 @@ bool CoversScreenPixel(int x, int y) {
   if (Views().empty())
     return false;
   return ViewAtDip(PixelToDip(x, y)) != nullptr;
+}
+
+// --- API 69 implementations -------------------------------------------------
+
+uint32_t CapabilitiesEx() {
+  return LAUFEY_WEBVIEW_CAP_EX_FILE_URL | LAUFEY_WEBVIEW_CAP_EX_TLS_INFO |
+         LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR |
+         LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
+         LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
+         LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES |
+         LAUFEY_WEBVIEW_CAP_EX_GPC_JS | LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER |
+         LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+}
+
+int32_t LoadFile(uint32_t id, const std::string& file_url,
+                 const std::string& read_access_url) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->allowed_file_root = read_access_url;
+  if (!v->browser) {
+    v->pending_url = file_url;
+    return LAUFEY_WEBVIEW_OK;
+  }
+  v->browser->GetMainFrame()->LoadURL(file_url);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t GetSecurityInfo(uint32_t id, laufey_webview_eval_fn callback,
+                        void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string json = BuildCefSecurityJson(v);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  auto& m = PendingCertErrors();
+  auto it = m.find(request_id);
+  if (it == m.end() || it->second.view_id != id)
+    return LAUFEY_WEBVIEW_INVALID;
+  PendingCertError p = std::move(it->second);
+  m.erase(it);
+  if (allow) {
+    v->cert_bypassed = true;
+    if (p.callback)
+      p.callback->Continue();
+  } else {
+    if (p.callback)
+      p.callback->Cancel();
+  }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t TerminateProcess(uint32_t id) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->browser)
+    return LAUFEY_WEBVIEW_FAILED;
+  v->browser->GetHost()->ExecuteDevToolsMethod(0, "Page.crash", nullptr);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
+                       void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!Find(id))
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string json = laufey_common::WebViewProcessInfoJson(false, 0, false, 0);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetPrivacyPolicy(const std::string& partition,
+                         const laufey_common::WebViewPrivacyPolicy& policy,
+                         laufey_webview_eval_fn callback, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  {
+    std::lock_guard<std::mutex> lock(PrivacyMutex());
+    auto& state = PartitionPrivacyMap()[partition];
+    if (policy.has_block_third_party_cookies)
+      state.block_third_party_cookies = policy.block_third_party_cookies;
+    if (policy.has_global_privacy_control)
+      state.global_privacy_control = policy.global_privacy_control;
+  }
+  callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetInspectable(uint32_t id, bool inspectable) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->inspectable = inspectable;
+  if (!inspectable && v->browser)
+    v->browser->GetHost()->CloseDevTools();
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsInspectable(uint32_t id) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  return v->inspectable ? 1 : 0;
+}
+
+int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
+                   laufey_webview_capture_fn callback, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->browser)
+    return LAUFEY_WEBVIEW_FAILED;
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  params->SetBool("landscape", opts.landscape);
+  params->SetBool("printBackground", opts.print_background);
+  params->SetDouble("scale", opts.scale);
+  params->SetDouble("paperWidth", opts.paper_width_in);
+  params->SetDouble("paperHeight", opts.paper_height_in);
+  params->SetDouble("marginTop", opts.margin_top_in);
+  params->SetDouble("marginBottom", opts.margin_bottom_in);
+  params->SetDouble("marginLeft", opts.margin_left_in);
+  params->SetDouble("marginRight", opts.margin_right_in);
+  if (!opts.page_ranges.empty())
+    params->SetString("pageRanges", opts.page_ranges);
+  SendDevTools(
+      id, "Page.printToPDF", params,
+      [callback, user_data](bool ok, CefRefPtr<CefDictionaryValue> result) {
+        if (!ok || !result || !result->HasKey("data")) {
+          std::string msg = (result && result->HasKey("message"))
+                                ? result->GetString("message").ToString()
+                                : "Page.printToPDF failed";
+          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0, msg.c_str());
+          return;
+        }
+        CefRefPtr<CefBinaryValue> bin =
+            CefBase64Decode(result->GetString("data"));
+        if (!bin || bin->GetSize() == 0) {
+          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                   "PDF decode failed");
+          return;
+        }
+        std::vector<uint8_t> buf(bin->GetSize());
+        size_t got = bin->GetData(buf.data(), buf.size(), 0);
+        callback(user_data, LAUFEY_WEBVIEW_OK, buf.data(), got, nullptr);
+      });
+  return LAUFEY_WEBVIEW_OK;
 }
 
 }  // namespace laufey_cef_child_webview

@@ -1690,6 +1690,32 @@ class WebKitGTKBackend : public LaufeyBackend {
   }
   bool WebViewRestack(uint32_t window_id,
                       const std::vector<uint32_t>& bottom_to_top) override;
+  int32_t WebViewOpenDevTools(uint32_t webview_id) override;
+  bool WebViewPrint(uint32_t webview_id) override;
+  uint32_t WebViewCapabilitiesEx() override {
+    return laufey_child_webview_linux::CapabilitiesEx();
+  }
+  int32_t WebViewLoadFile(uint32_t webview_id, const std::string& file_url,
+                          const std::string& read_access_url) override;
+  int32_t WebViewGetSecurityInfo(uint32_t webview_id,
+                                 laufey_webview_eval_fn callback,
+                                 void* user_data) override;
+  int32_t WebViewCertErrorRespond(uint32_t webview_id, uint64_t request_id,
+                                  bool allow) override;
+  int32_t WebViewTerminateProcess(uint32_t webview_id) override;
+  int32_t WebViewGetProcessInfo(uint32_t webview_id,
+                                laufey_webview_eval_fn callback,
+                                void* user_data) override;
+  int32_t WebViewSetPrivacyPolicy(
+      const std::string& partition,
+      const laufey_common::WebViewPrivacyPolicy& policy,
+      laufey_webview_eval_fn callback, void* user_data) override;
+  int32_t WebViewSetInspectable(uint32_t webview_id, bool inspectable) override;
+  int32_t WebViewIsInspectable(uint32_t webview_id) override;
+  int32_t WebViewPrintToPdf(uint32_t webview_id,
+                            const laufey_common::WebViewPdfOptions& opts,
+                            laufey_webview_capture_fn callback,
+                            void* user_data) override;
 
   void HandleJsMessage(uint32_t window_id, const char* json);
   // The window's committed top-level origin, "" while a navigation is
@@ -2727,6 +2753,110 @@ void WebKitGTKBackend::WebViewClearData(
       [&] { laufey_child_webview_linux::ClearData(request, done, user_data); });
   if (!ran)
     done(user_data, LAUFEY_WEBVIEW_FAILED, 0, "the event loop has ended");
+}
+
+int32_t WebKitGTKBackend::WebViewOpenDevTools(uint32_t webview_id) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync(
+      [&] { status = laufey_child_webview_linux::OpenDevTools(webview_id); });
+  return status;
+}
+
+bool WebKitGTKBackend::WebViewPrint(uint32_t webview_id) {
+  bool ok = false;
+  gtk_invoke_sync([&] { ok = laufey_child_webview_linux::Print(webview_id); });
+  return ok;
+}
+
+int32_t WebKitGTKBackend::WebViewLoadFile(uint32_t webview_id,
+                                          const std::string& file_url,
+                                          const std::string& read_access_url) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::LoadFile(webview_id, file_url,
+                                                  read_access_url);
+  });
+  return status;
+}
+
+int32_t WebKitGTKBackend::WebViewGetSecurityInfo(
+    uint32_t webview_id, laufey_webview_eval_fn callback, void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::GetSecurityInfo(webview_id, callback,
+                                                         user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewCertErrorRespond(uint32_t webview_id,
+                                                  uint64_t request_id,
+                                                  bool allow) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::CertErrorRespond(webview_id,
+                                                          request_id, allow);
+  });
+  return status;
+}
+
+int32_t WebKitGTKBackend::WebViewTerminateProcess(uint32_t webview_id) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::TerminateProcess(webview_id);
+  });
+  return status;
+}
+
+int32_t WebKitGTKBackend::WebViewGetProcessInfo(uint32_t webview_id,
+                                                laufey_webview_eval_fn callback,
+                                                void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::GetProcessInfo(webview_id, callback,
+                                                        user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewSetPrivacyPolicy(
+    const std::string& partition,
+    const laufey_common::WebViewPrivacyPolicy& policy,
+    laufey_webview_eval_fn callback, void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_FAILED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::SetPrivacyPolicy(partition, policy,
+                                                          callback, user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewSetInspectable(uint32_t webview_id,
+                                                bool inspectable) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync([&] {
+    status =
+        laufey_child_webview_linux::SetInspectable(webview_id, inspectable);
+  });
+  return status;
+}
+
+int32_t WebKitGTKBackend::WebViewIsInspectable(uint32_t webview_id) {
+  int32_t res = -1;
+  gtk_invoke_sync(
+      [&] { res = laufey_child_webview_linux::IsInspectable(webview_id); });
+  return res;
+}
+
+int32_t WebKitGTKBackend::WebViewPrintToPdf(
+    uint32_t webview_id, const laufey_common::WebViewPdfOptions& opts,
+    laufey_webview_capture_fn callback, void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::PrintToPdf(webview_id, opts, callback,
+                                                    user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
 }
 
 // API 66: WebKitGTK compiles the JSON laufey validated; the list is

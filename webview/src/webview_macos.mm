@@ -514,6 +514,30 @@ class WKWebViewBackend : public LaufeyBackend {
       laufey_child_webview_mac::ApplyContentRules();
     });
   }
+  uint32_t WebViewCapabilitiesEx() override {
+    return laufey_child_webview_mac::CapabilitiesEx();
+  }
+  int32_t WebViewLoadFile(uint32_t webview_id, const std::string& file_url,
+                          const std::string& read_access_url) override;
+  int32_t WebViewGetSecurityInfo(uint32_t webview_id,
+                                 laufey_webview_eval_fn callback,
+                                 void* user_data) override;
+  int32_t WebViewCertErrorRespond(uint32_t webview_id, uint64_t request_id,
+                                  bool allow) override;
+  int32_t WebViewTerminateProcess(uint32_t webview_id) override;
+  int32_t WebViewGetProcessInfo(uint32_t webview_id,
+                                laufey_webview_eval_fn callback,
+                                void* user_data) override;
+  int32_t WebViewSetPrivacyPolicy(
+      const std::string& partition,
+      const laufey_common::WebViewPrivacyPolicy& policy,
+      laufey_webview_eval_fn callback, void* user_data) override;
+  int32_t WebViewSetInspectable(uint32_t webview_id, bool inspectable) override;
+  int32_t WebViewIsInspectable(uint32_t webview_id) override;
+  int32_t WebViewPrintToPdf(uint32_t webview_id,
+                            const laufey_common::WebViewPdfOptions& opts,
+                            laufey_webview_capture_fn callback,
+                            void* user_data) override;
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -2913,6 +2937,101 @@ void WKWebViewBackend::WebViewContentRulesRemove(
     laufey_child_webview_mac::RemoveContentRules(id,
                                                  [answer] { answer->Ok(); });
   });
+}
+
+int32_t WKWebViewBackend::WebViewLoadFile(uint32_t webview_id,
+                                          const std::string& file_url,
+                                          const std::string& read_access_url) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  std::string f = file_url;
+  std::string r = read_access_url;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::LoadFile(webview_id, f, r);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewGetSecurityInfo(
+    uint32_t webview_id, laufey_webview_eval_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::GetSecurityInfo(webview_id, callback,
+                                                       user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewCertErrorRespond(uint32_t webview_id,
+                                                  uint64_t request_id,
+                                                  bool allow) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::CertErrorRespond(webview_id, request_id,
+                                                        allow);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewTerminateProcess(uint32_t webview_id) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::TerminateProcess(webview_id);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewGetProcessInfo(uint32_t webview_id,
+                                                laufey_webview_eval_fn callback,
+                                                void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::GetProcessInfo(webview_id, callback,
+                                                      user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewSetPrivacyPolicy(
+    const std::string& partition,
+    const laufey_common::WebViewPrivacyPolicy& policy,
+    laufey_webview_eval_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_FAILED;
+  std::string part = partition;
+  laufey_common::WebViewPrivacyPolicy pol = policy;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::SetPrivacyPolicy(part, pol, callback,
+                                                        user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewSetInspectable(uint32_t webview_id,
+                                                bool inspectable) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::SetInspectable(webview_id, inspectable);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewIsInspectable(uint32_t webview_id) {
+  __block int32_t res = -1;
+  laufey_common::RunOnMainSync(^{
+    res = laufey_child_webview_mac::IsInspectable(webview_id);
+  });
+  return res;
+}
+
+int32_t WKWebViewBackend::WebViewPrintToPdf(
+    uint32_t webview_id, const laufey_common::WebViewPdfOptions& opts,
+    laufey_webview_capture_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::WebViewPdfOptions copy = opts;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::PrintToPdf(webview_id, copy, callback,
+                                                  user_data);
+  });
+  return status;
 }
 
 void WKWebViewBackend::OpenExternalURL(const std::string& url) {

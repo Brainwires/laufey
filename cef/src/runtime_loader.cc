@@ -4213,6 +4213,142 @@ static bool Backend_WebViewClose(void* /*data*/, uint32_t webview_id) {
   return ok;
 }
 
+// --- API 69 trampolines -----------------------------------------------------
+
+static uint32_t Backend_WebViewCapabilitiesEx(void* /*data*/) {
+  return laufey_cef_child_webview::CapabilitiesEx();
+}
+
+static int32_t Backend_WebViewLoadFile(void* /*data*/, uint32_t webview_id,
+                                       const char* file_url,
+                                       const char* read_access_url) {
+  if (!file_url || !read_access_url)
+    return LAUFEY_WEBVIEW_INVALID;
+  if (!laufey_common::IsAllowedWebViewFileUrl(file_url, read_access_url))
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  std::string f = file_url;
+  std::string r = read_access_url;
+  cef_invoke_sync(
+      [&] { status = laufey_cef_child_webview::LoadFile(webview_id, f, r); });
+  return status;
+}
+
+static int32_t Backend_WebViewGetSecurityInfo(void* /*data*/,
+                                              uint32_t webview_id,
+                                              laufey_webview_eval_fn callback,
+                                              void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::GetSecurityInfo(webview_id, callback,
+                                                       user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewCertErrorRespond(void* /*data*/,
+                                               uint32_t webview_id,
+                                               uint64_t request_id,
+                                               int32_t allow) {
+  if (request_id == 0)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::CertErrorRespond(webview_id, request_id,
+                                                        allow != 0);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewTerminateProcess(void* /*data*/,
+                                               uint32_t webview_id) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync(
+      [&] { status = laufey_cef_child_webview::TerminateProcess(webview_id); });
+  return status;
+}
+
+static int32_t Backend_WebViewGetProcessInfo(void* /*data*/,
+                                             uint32_t webview_id,
+                                             laufey_webview_eval_fn callback,
+                                             void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::GetProcessInfo(webview_id, callback,
+                                                      user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewSetPrivacyPolicy(void* /*data*/,
+                                               const char* partition,
+                                               const char* policy_json,
+                                               laufey_webview_eval_fn callback,
+                                               void* user_data) {
+  if (!callback || !policy_json)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = (partition && *partition)
+                         ? std::string(partition)
+                         : std::string(laufey_common::kDefaultWebViewPartition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  laufey_common::WebViewPrivacyPolicy policy;
+  std::string err;
+  int32_t st =
+      laufey_common::ParseWebViewPrivacyPolicy(policy_json, &policy, &err);
+  if (st != LAUFEY_WEBVIEW_OK)
+    return st;
+  int32_t status = LAUFEY_WEBVIEW_FAILED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::SetPrivacyPolicy(part, policy, callback,
+                                                        user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewSetInspectable(void* /*data*/,
+                                             uint32_t webview_id,
+                                             int32_t inspectable) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status =
+        laufey_cef_child_webview::SetInspectable(webview_id, inspectable != 0);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewIsInspectable(void* /*data*/,
+                                            uint32_t webview_id) {
+  int32_t res = -1;
+  cef_invoke_sync(
+      [&] { res = laufey_cef_child_webview::IsInspectable(webview_id); });
+  return res;
+}
+
+static int32_t Backend_WebViewPrintToPdf(void* /*data*/, uint32_t webview_id,
+                                         const char* options_json,
+                                         laufey_webview_capture_fn callback,
+                                         void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  laufey_common::WebViewPdfOptions opts;
+  std::string err;
+  int32_t st = laufey_common::ParseWebViewPdfOptions(
+      options_json ? std::string(options_json) : std::string(), &opts, &err);
+  if (st != LAUFEY_WEBVIEW_OK)
+    return st;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::PrintToPdf(webview_id, opts, callback,
+                                                  user_data);
+  });
+  return status;
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* /*data*/,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -4487,6 +4623,17 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.autofill_capabilities = Backend_AutofillCapabilities;
   backend_api_.set_autofill_handler = Backend_SetAutofillHandler;
   backend_api_.autofill_respond = Backend_AutofillRespond;
+  // API 69: browser web view capabilities.
+  backend_api_.webview_capabilities_ex = Backend_WebViewCapabilitiesEx;
+  backend_api_.webview_load_file = Backend_WebViewLoadFile;
+  backend_api_.webview_get_security_info = Backend_WebViewGetSecurityInfo;
+  backend_api_.webview_cert_error_respond = Backend_WebViewCertErrorRespond;
+  backend_api_.webview_terminate_process = Backend_WebViewTerminateProcess;
+  backend_api_.webview_get_process_info = Backend_WebViewGetProcessInfo;
+  backend_api_.webview_set_privacy_policy = Backend_WebViewSetPrivacyPolicy;
+  backend_api_.webview_set_inspectable = Backend_WebViewSetInspectable;
+  backend_api_.webview_is_inspectable = Backend_WebViewIsInspectable;
+  backend_api_.webview_print_to_pdf = Backend_WebViewPrintToPdf;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

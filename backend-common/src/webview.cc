@@ -358,12 +358,16 @@ int32_t ParseWebViewOptions(const std::string& text, WebViewOptions* out,
     return LAUFEY_WEBVIEW_INVALID;
   }
   WebViewOptions o;
-  const JsonValue* url = Field(root, "url");
-  if (!url || url->type != JsonValue::Type::kString) {
+  if (const JsonValue* url = Field(root, "url")) {
+    if (url->type != JsonValue::Type::kString) {
+      *error = "\"url\" must be a string";
+      return LAUFEY_WEBVIEW_INVALID;
+    }
+    o.url = url->string;
+  } else if (!Field(root, "fileUrl")) {
     *error = "\"url\" must be a string";
     return LAUFEY_WEBVIEW_INVALID;
   }
-  o.url = url->string;
   if (!ReadNumber(root, "x", &o.bounds.x, error) ||
       !ReadNumber(root, "y", &o.bounds.y, error) ||
       !ReadNumber(root, "width", &o.bounds.width, error) ||
@@ -486,8 +490,45 @@ int32_t ParseWebViewOptions(const std::string& text, WebViewOptions* out,
     }
   }
 
-  // The URL last: a malformed option is INVALID whatever the URL.
-  if (!IsAllowedWebViewUrl(o.url)) {
+  // API 69 optional fields.
+  for (auto [key, has_field, field] :
+       {std::tuple<const char*, bool*, bool*>{"inspectable", &o.has_inspectable,
+                                              &o.inspectable},
+        {"blockThirdPartyCookies", &o.has_block_third_party_cookies,
+         &o.block_third_party_cookies},
+        {"globalPrivacyControl", &o.has_global_privacy_control,
+         &o.global_privacy_control}}) {
+    if (const JsonValue* v = Field(root, key)) {
+      if (v->type != JsonValue::Type::kNull) {
+        if (v->type != JsonValue::Type::kBool) {
+          *error = std::string("\"") + key + "\" must be a boolean";
+          return LAUFEY_WEBVIEW_INVALID;
+        }
+        *has_field = true;
+        *field = v->boolean;
+      }
+    }
+  }
+  bool has_file_url = false;
+  if (!ReadOptionalString(root, "fileUrl", &o.file_url, &has_file_url, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  bool has_read_access = false;
+  if (!ReadOptionalString(root, "readAccessUrl", &o.read_access_url,
+                          &has_read_access, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  if (has_file_url) {
+    if (!has_read_access || o.read_access_url.empty()) {
+      *error = "\"readAccessUrl\" is required with \"fileUrl\"";
+      return LAUFEY_WEBVIEW_INVALID;
+    }
+    if (!IsAllowedWebViewFileUrl(o.file_url, o.read_access_url)) {
+      *error =
+          "\"fileUrl\" is not a valid file:// URL inside \"readAccessUrl\"";
+      return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+    }
+    if (o.url.empty())
+      o.url = o.file_url;
+  } else if (!IsAllowedWebViewUrl(o.url)) {
     *error = "only http(s) URLs with a host can be loaded";
     return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
   }
@@ -1523,5 +1564,342 @@ void WebViewSinks::ResetForTest() {
   sinks_.clear();
   next_id_ = 1;
 }
+
+// --- API 69: file:// loading, privacy, PDF, TLS/cert, process lifecycle -----
+
+namespace {
+
+int HexDigit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F')
+    return 10 + (c - 'A');
+  return -1;
+}
+
+// Extracts and percent-decodes the path portion of a local `file:///` (or
+// `file://localhost/`) URL, stripping query/fragment and rejecting control
+// characters, NUL bytes, backslashes, or `..` path segments.
+bool NormalizeFileUrlPath(const std::string& url, std::string* out_path) {
+  if (url.size() < 8)
+    return false;
+  for (unsigned char c : url) {
+    if (c < 0x20 || c == 0x7f)
+      return false;
+  }
+  std::string lower_prefix = Lower(url.substr(0, 7));
+  if (lower_prefix != "file://")
+    return false;
+  std::string rest = url.substr(7);
+  // Strip fragment / query before path checks.
+  size_t cut = rest.find_first_of("?#");
+  if (cut != std::string::npos)
+    rest.resize(cut);
+  // Only local host (empty or "localhost").
+  if (StartsWith(Lower(rest), "localhost/")) {
+    rest = rest.substr(9);
+  } else if (rest.empty() || rest[0] != '/') {
+    return false;
+  }
+  // Percent-decode while rejecting encoded NUL or backslash.
+  std::string decoded;
+  decoded.reserve(rest.size());
+  for (size_t i = 0; i < rest.size(); ++i) {
+    if (rest[i] == '%' && i + 2 < rest.size()) {
+      int hi = HexDigit(rest[i + 1]);
+      int lo = HexDigit(rest[i + 2]);
+      if (hi < 0 || lo < 0)
+        return false;
+      unsigned char ch = static_cast<unsigned char>((hi << 4) | lo);
+      if (ch == 0 || ch == '\\' || ch < 0x20 || ch == 0x7f)
+        return false;
+      decoded.push_back(static_cast<char>(ch));
+      i += 2;
+    } else {
+      if (rest[i] == '\\')
+        return false;
+      decoded.push_back(rest[i]);
+    }
+  }
+  // Normalize Windows drive letter `/C:/...` to lowercase drive letter.
+  if (decoded.size() >= 3 && decoded[0] == '/' &&
+      ((decoded[1] >= 'A' && decoded[1] <= 'Z') ||
+       (decoded[1] >= 'a' && decoded[1] <= 'z')) &&
+      decoded[2] == ':') {
+    if (decoded[1] >= 'A' && decoded[1] <= 'Z')
+      decoded[1] = static_cast<char>(decoded[1] - 'A' + 'a');
+  }
+  // Reject `.` / `..` segments and collapse duplicate slashes.
+  std::string clean;
+  clean.reserve(decoded.size());
+  size_t pos = 0;
+  while (pos < decoded.size()) {
+    while (pos < decoded.size() && decoded[pos] == '/')
+      ++pos;
+    if (pos >= decoded.size())
+      break;
+    size_t end = decoded.find('/', pos);
+    if (end == std::string::npos)
+      end = decoded.size();
+    std::string seg = decoded.substr(pos, end - pos);
+    if (seg == "." || seg == "..")
+      return false;
+    clean.push_back('/');
+    clean += seg;
+    pos = end;
+  }
+  if (clean.empty())
+    return false;
+  *out_path = std::move(clean);
+  return true;
+}
+
+std::string JsonStringArray(const std::vector<std::string>& items) {
+  std::string out = "[";
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i > 0)
+      out.push_back(',');
+    out += JsonQuote(items[i]);
+  }
+  out.push_back(']');
+  return out;
+}
+
+}  // namespace
+
+bool IsAllowedWebViewFileUrl(const std::string& file_url,
+                             const std::string& read_access_url) {
+  std::string file_path;
+  std::string root_path;
+  if (!NormalizeFileUrlPath(file_url, &file_path) ||
+      !NormalizeFileUrlPath(read_access_url, &root_path)) {
+    return false;
+  }
+  if (file_path == root_path)
+    return true;
+  if (file_path.size() > root_path.size() &&
+      file_path.compare(0, root_path.size(), root_path) == 0 &&
+      file_path[root_path.size()] == '/') {
+    return true;
+  }
+  return false;
+}
+
+bool IsAllowedWebViewNavigationWithFileRoot(
+    const std::string& url, const std::string& read_access_url) {
+  if (IsAllowedWebViewNavigation(url))
+    return true;
+  if (!read_access_url.empty() && IsAllowedWebViewFileUrl(url, read_access_url))
+    return true;
+  return false;
+}
+
+int32_t ParseWebViewPrivacyPolicy(const std::string& text,
+                                  WebViewPrivacyPolicy* out,
+                                  std::string* error) {
+  JsonValue root;
+  std::string parse_error;
+  JsonReader reader(text);
+  if (!reader.ParseDocument(&root, &parse_error) ||
+      root.type != JsonValue::Type::kObject) {
+    *error = "privacy policy must be a JSON object";
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  WebViewPrivacyPolicy p;
+  if (const JsonValue* v = Field(root, "blockThirdPartyCookies")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"blockThirdPartyCookies\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      p.has_block_third_party_cookies = true;
+      p.block_third_party_cookies = v->boolean;
+    }
+  }
+  if (const JsonValue* v = Field(root, "globalPrivacyControl")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"globalPrivacyControl\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      p.has_global_privacy_control = true;
+      p.global_privacy_control = v->boolean;
+    }
+  }
+  *out = p;
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t ParseWebViewPdfOptions(const std::string& text, WebViewPdfOptions* out,
+                               std::string* error) {
+  WebViewPdfOptions o;
+  if (text.empty()) {
+    *out = o;
+    return LAUFEY_WEBVIEW_OK;
+  }
+  JsonValue root;
+  std::string parse_error;
+  JsonReader reader(text);
+  if (!reader.ParseDocument(&root, &parse_error) ||
+      root.type != JsonValue::Type::kObject) {
+    *error = "PDF options must be a JSON object";
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  if (const JsonValue* v = Field(root, "landscape")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"landscape\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      o.landscape = v->boolean;
+    }
+  }
+  if (const JsonValue* v = Field(root, "printBackground")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"printBackground\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      o.print_background = v->boolean;
+    }
+  }
+  struct NumOpt {
+    const char* name;
+    double* dst;
+    double lo;
+    double hi;
+  };
+  const NumOpt nums[] = {
+      {"scale", &o.scale, 0.1, 2.0},
+      {"paperWidthIn", &o.paper_width_in, 1.0, 100.0},
+      {"paperHeightIn", &o.paper_height_in, 1.0, 100.0},
+      {"marginTopIn", &o.margin_top_in, 0.0, 20.0},
+      {"marginBottomIn", &o.margin_bottom_in, 0.0, 20.0},
+      {"marginLeftIn", &o.margin_left_in, 0.0, 20.0},
+      {"marginRightIn", &o.margin_right_in, 0.0, 20.0},
+  };
+  for (const auto& n : nums) {
+    if (const JsonValue* v = Field(root, n.name)) {
+      if (v->type != JsonValue::Type::kNull) {
+        if (v->type != JsonValue::Type::kNumber || !std::isfinite(v->number) ||
+            v->number < n.lo || v->number > n.hi) {
+          *error = std::string("\"") + n.name + "\" is out of range";
+          return LAUFEY_WEBVIEW_INVALID;
+        }
+        *n.dst = v->number;
+      }
+    }
+  }
+  bool present = false;
+  if (!ReadOptionalString(root, "pageRanges", &o.page_ranges, &present, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  *out = std::move(o);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+std::string WebViewBase64Encode(const uint8_t* data, size_t len) {
+  static constexpr char kTable[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t b0 = data[i];
+    uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+    uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0;
+    uint32_t n = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kTable[(n >> 18) & 0x3f]);
+    out.push_back(kTable[(n >> 12) & 0x3f]);
+    out.push_back((i + 1 < len) ? kTable[(n >> 6) & 0x3f] : '=');
+    out.push_back((i + 2 < len) ? kTable[n & 0x3f] : '=');
+  }
+  return out;
+}
+
+std::string WebViewProcessTerminatedJson(const char* reason, bool has_exit_code,
+                                         int32_t exit_code) {
+  std::string out = std::string("{\"reason\":") +
+                    JsonQuote(reason && *reason ? reason : "unknown");
+  if (has_exit_code)
+    out += ",\"exitCode\":" + std::to_string(exit_code);
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewResponsiveJson(bool responsive) {
+  return std::string("{\"responsive\":") + Bool(responsive) + "}";
+}
+
+std::string WebViewSecurityInfoJson(
+    const char* state, const std::string& protocol, const std::string& cipher,
+    const std::vector<std::string>& errors,
+    const std::vector<std::string>& chain_der_b64) {
+  std::string out = std::string("{\"state\":") +
+                    JsonQuote(state && *state ? state : "neutral");
+  if (!protocol.empty())
+    out += ",\"protocol\":" + JsonQuote(protocol);
+  if (!cipher.empty())
+    out += ",\"cipher\":" + JsonQuote(cipher);
+  if (!errors.empty())
+    out += ",\"errors\":" + JsonStringArray(errors);
+  if (!chain_der_b64.empty())
+    out += ",\"chainDerB64\":" + JsonStringArray(chain_der_b64);
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewCertErrorJson(
+    uint64_t id, const char* state, const std::string& url,
+    const std::string& host, bool is_main_frame,
+    const std::vector<std::string>& errors,
+    const std::vector<std::string>& chain_der_b64) {
+  std::string out = "{\"id\":" + std::to_string(id) + ",\"state\":" +
+                    JsonQuote(state && *state ? state : "requested");
+  if (!url.empty())
+    out += ",\"url\":" + JsonQuote(url);
+  if (!host.empty())
+    out += ",\"host\":" + JsonQuote(host);
+  if (state && std::string(state) == "requested") {
+    out += std::string(",\"isMainFrame\":") + Bool(is_main_frame);
+    if (!errors.empty())
+      out += ",\"errors\":" + JsonStringArray(errors);
+    if (!chain_der_b64.empty())
+      out += ",\"chainDerB64\":" + JsonStringArray(chain_der_b64);
+  }
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
+                                   bool has_memory_bytes,
+                                   uint64_t memory_bytes) {
+  std::string out = "{";
+  bool first = true;
+  if (has_pid) {
+    out += "\"pid\":" + std::to_string(pid);
+    first = false;
+  }
+  if (has_memory_bytes) {
+    if (!first)
+      out.push_back(',');
+    out += "\"memoryBytes\":" + std::to_string(memory_bytes);
+  }
+  out.push_back('}');
+  return out;
+}
+
+const char kWebViewGpcScript[] =
+    "(function(){"
+    "try{"
+    "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{"
+    "get:function(){return true;},configurable:true,enumerable:true"
+    "});"
+    "}catch(_){}"
+    "})();";
+
+const char kWebViewBlock3pCookiesRuleJson[] =
+    "[{\"trigger\":{\"url-filter\":\".*\",\"load-type\":[\"third-party\"]},"
+    "\"action\":{\"type\":\"block-cookies\"}}]";
 
 }  // namespace laufey_common
