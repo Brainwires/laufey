@@ -400,6 +400,8 @@ std::string HostFromUrlWin(const std::string& url) {
                                   : url.substr(pos, end - pos);
 }
 
+ChildView* Find(uint32_t id);
+
 void ApplyPrivacyToView(ChildView* v) {
   if (!v || !v->webview)
     return;
@@ -3559,7 +3561,7 @@ int32_t OpenDevTools(uint32_t id) {
   ChildView* v = Find(id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
-  if (!v->inspectable && !laufey_common::LaunchInspectable())
+  if (!v->inspectable)
     return LAUFEY_WEBVIEW_NOT_ALLOWED;
   if (!v->webview)
     return LAUFEY_WEBVIEW_FAILED;

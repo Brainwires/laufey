@@ -3054,7 +3054,7 @@ int32_t OpenDevTools(uint32_t view_id) {
   ChildView* v = Find(view_id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
-  if (!v->inspectable && !laufey_common::LaunchInspectable())
+  if (!v->inspectable)
     return LAUFEY_WEBVIEW_NOT_ALLOWED;
   // What the window's open_devtools does (WKWebViewBackend::OpenDevTools).
   id inspector = InspectorOf(v->view);

@@ -3003,7 +3003,7 @@ int32_t OpenDevTools(uint32_t id) {
   ChildView* v = Find(id);
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
-  if (!v->inspectable && !laufey_common::LaunchInspectable())
+  if (!v->inspectable)
     return LAUFEY_WEBVIEW_NOT_ALLOWED;
   WebKitWebInspector* inspector = webkit_web_view_get_inspector(v->view);
   if (!inspector)
