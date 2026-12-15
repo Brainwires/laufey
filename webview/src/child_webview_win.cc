@@ -247,7 +247,17 @@ struct ChildView {
   std::vector<std::string> last_cert_chain_b64;
   std::wstring gpc_script_id;
   bool gpc_applied = false;
+  // API 71 Wave 2 & Wave 3 state.
+  bool media_pip = false;
+  std::string last_media_json;
+  struct CdpSub {
+    ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+    EventRegistrationToken token = {};
+  };
+  std::map<std::string, CdpSub> cdp_subs;
 };
+
+void EmitWinMediaState(ChildView* v, bool force = false);
 
 struct PartitionPrivacyState {
   bool block_third_party_cookies = false;
@@ -2379,6 +2389,29 @@ void Configure(ChildView* view) {
         nullptr);
   }
 
+  // API 71 Wave 2: audio playing / muted state events (ICoreWebView2_8).
+  ComPtr<ICoreWebView2_8> webview8;
+  if (SUCCEEDED(view->webview.As(&webview8)) && webview8) {
+    webview8->add_IsDocumentPlayingAudioChanged(
+        Callback<ICoreWebView2IsDocumentPlayingAudioChangedEventHandler>(
+            [id](ICoreWebView2*, IUnknown*) -> HRESULT {
+              if (ChildView* v = Find(id))
+                EmitWinMediaState(v);
+              return S_OK;
+            })
+            .Get(),
+        nullptr);
+    webview8->add_IsMutedChanged(
+        Callback<ICoreWebView2IsMutedChangedEventHandler>([id](ICoreWebView2*,
+                                                               IUnknown*)
+                                                              -> HRESULT {
+          if (ChildView* v = Find(id))
+            EmitWinMediaState(v);
+          return S_OK;
+        }).Get(),
+        nullptr);
+  }
+
   webview->add_ContentLoading(
       Callback<ICoreWebView2ContentLoadingEventHandler>(
           [id](ICoreWebView2*,
@@ -3410,6 +3443,11 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   if (v->exception_receiver)
     v->exception_receiver->remove_DevToolsProtocolEventReceived(
         v->exception_token);
+  for (auto& kv : v->cdp_subs) {
+    if (kv.second.receiver)
+      kv.second.receiver->remove_DevToolsProtocolEventReceived(kv.second.token);
+  }
+  v->cdp_subs.clear();
   ReturnFocus(v.get());
   laufey_webauthn_win::Detach(v->window_id, id);
   if (v->controller)
@@ -3591,7 +3629,12 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO |
          LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES |
          LAUFEY_WEBVIEW_CAP_EX_GPC_JS | LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER |
-         LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+         LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE |
+         LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
+         LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE |
+         LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
+         LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION |
+         LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,
@@ -3799,6 +3842,423 @@ int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
             }
             callback(user_data, LAUFEY_WEBVIEW_OK,
                      buf.empty() ? nullptr : buf.data(), buf.size(), nullptr);
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+// --- API 71 implementations (Wave 2, Wave 3, Wave 4) ------------------------
+
+namespace {
+
+laufey_common::WebViewMediaStateFields BuildWinMediaState(ChildView* v) {
+  laufey_common::WebViewMediaStateFields f;
+  if (!v || !v->webview)
+    return f;
+  ComPtr<ICoreWebView2_8> w8;
+  if (SUCCEEDED(v->webview.As(&w8)) && w8) {
+    BOOL playing = FALSE;
+    BOOL muted = FALSE;
+    w8->get_IsDocumentPlayingAudio(&playing);
+    w8->get_IsMuted(&muted);
+    f.playing = playing != FALSE;
+    f.muted = muted != FALSE;
+    f.audible = f.playing && !f.muted;
+  }
+  f.pip = v->media_pip;
+  f.title = v->title;
+  return f;
+}
+
+void EmitWinMediaState(ChildView* v, bool force) {
+  if (!v)
+    return;
+  std::string json =
+      laufey_common::WebViewMediaStateJson(BuildWinMediaState(v));
+  if (!force && json == v->last_media_json)
+    return;
+  v->last_media_json = json;
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_STATE, json);
+}
+
+ComPtr<ICoreWebView2Profile7> FindProfile7ForPartition(
+    const std::string& partition) {
+  for (auto& kv : Views()) {
+    if (kv.second->options.partition == partition && kv.second->webview) {
+      ComPtr<ICoreWebView2_13> w13;
+      ComPtr<ICoreWebView2Profile> prof;
+      ComPtr<ICoreWebView2Profile7> prof7;
+      if (SUCCEEDED(kv.second->webview.As(&w13)) && w13 &&
+          SUCCEEDED(w13->get_Profile(&prof)) && prof &&
+          SUCCEEDED(prof.As(&prof7)) && prof7) {
+        return prof7;
+      }
+    }
+  }
+  return nullptr;
+}
+
+laufey_common::WebViewExtensionInfoFields ReadWinExtensionInfo(
+    const std::string& partition, const std::string& path,
+    ICoreWebView2BrowserExtension* ext) {
+  laufey_common::WebViewExtensionInfoFields f;
+  f.partition = partition;
+  f.path = path;
+  if (!ext)
+    return f;
+  LPWSTR raw_id = nullptr;
+  if (SUCCEEDED(ext->get_Id(&raw_id)) && raw_id) {
+    f.id = Utf8(raw_id);
+    CoTaskMemFree(raw_id);
+  }
+  LPWSTR raw_name = nullptr;
+  if (SUCCEEDED(ext->get_Name(&raw_name)) && raw_name) {
+    f.name = Utf8(raw_name);
+    CoTaskMemFree(raw_name);
+  }
+  BOOL en = TRUE;
+  if (SUCCEEDED(ext->get_IsEnabled(&en)))
+    f.enabled = en != FALSE;
+  return f;
+}
+
+}  // namespace
+
+int32_t SetMuted(uint32_t id, bool muted) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  ComPtr<ICoreWebView2_8> w8;
+  if (FAILED(v->webview.As(&w8)) || !w8)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  HRESULT hr = w8->put_IsMuted(muted ? TRUE : FALSE);
+  if (FAILED(hr))
+    return LAUFEY_WEBVIEW_FAILED;
+  EmitWinMediaState(v, true);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsMuted(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v || !v->webview)
+    return -1;
+  ComPtr<ICoreWebView2_8> w8;
+  if (FAILED(v->webview.As(&w8)) || !w8)
+    return -1;
+  BOOL muted = FALSE;
+  if (FAILED(w8->get_IsMuted(&muted)))
+    return -1;
+  return muted ? 1 : 0;
+}
+
+int32_t TogglePip(uint32_t id, laufey_webview_eval_fn callback,
+                  void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  static const wchar_t kParams[] =
+      L"{\"expression\":\"(async()=>{if(document.pictureInPictureElement){"
+      L"await document.exitPictureInPicture();return false;}"
+      L"const vs=Array.from(document.querySelectorAll('video'));"
+      L"const v=vs.find(x=>!x.paused&&x.readyState>0)||vs[0];"
+      L"if(!v||!v.requestPictureInPicture)return false;"
+      L"await v.requestPictureInPicture();return true;})()\","
+      L"\"awaitPromise\":true,\"userGesture\":true,\"returnByValue\":true}";
+  HRESULT hr = v->webview->CallDevToolsProtocolMethod(
+      L"Runtime.evaluate", kParams,
+      Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+          [id, callback, user_data](HRESULT error_code,
+                                    LPCWSTR result_json) -> HRESULT {
+            if (FAILED(error_code)) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED, "PiP toggle failed");
+              return S_OK;
+            }
+            std::string raw = result_json ? Utf8(result_json) : "";
+            bool pip = raw.find("\"value\":true") != std::string::npos;
+            if (ChildView* cv = Find(id)) {
+              cv->media_pip = pip;
+              EmitWinMediaState(cv, true);
+            }
+            std::string out =
+                std::string("{\"pip\":") + (pip ? "true}" : "false}");
+            callback(user_data, LAUFEY_WEBVIEW_OK, out.c_str());
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
+                      void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string json =
+      laufey_common::WebViewMediaStateJson(BuildWinMediaState(v));
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CdpSend(uint32_t id, const std::string& method,
+                const std::string& params_json, laufey_webview_eval_fn callback,
+                void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  std::wstring wmethod = Wide(method);
+  std::wstring wparams = Wide(params_json.empty() ? "{}" : params_json);
+  HRESULT hr = v->webview->CallDevToolsProtocolMethod(
+      wmethod.c_str(), wparams.c_str(),
+      Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+          [callback, user_data](HRESULT error_code,
+                                LPCWSTR result_json) -> HRESULT {
+            std::string res = result_json ? Utf8(result_json) : "{}";
+            if (FAILED(error_code)) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                       res.empty() ? "CDP call failed" : res.c_str());
+              return S_OK;
+            }
+            callback(user_data, LAUFEY_WEBVIEW_OK,
+                     res.empty() ? "{}" : res.c_str());
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t CdpSubscribe(uint32_t id, const std::string& event_name) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  if (v->cdp_subs.count(event_name))
+    return LAUFEY_WEBVIEW_OK;
+  ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+  std::wstring wev = Wide(event_name);
+  if (FAILED(v->webview->GetDevToolsProtocolEventReceiver(wev.c_str(),
+                                                          &receiver)) ||
+      !receiver) {
+    return LAUFEY_WEBVIEW_FAILED;
+  }
+  EventRegistrationToken token = {};
+  std::string ev = event_name;
+  HRESULT hr = receiver->add_DevToolsProtocolEventReceived(
+      Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+          [id, ev](ICoreWebView2*,
+                   ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args)
+              -> HRESULT {
+            LPWSTR raw = nullptr;
+            std::string params = "{}";
+            if (args && SUCCEEDED(args->get_ParameterObjectAsJson(&raw)) &&
+                raw) {
+              params = Utf8(raw);
+              CoTaskMemFree(raw);
+            }
+            Emit(id, LAUFEY_WEBVIEW_EVENT_CDP_EVENT,
+                 laufey_common::WebViewCdpEventJson(ev, params));
+            return S_OK;
+          })
+          .Get(),
+      &token);
+  if (FAILED(hr))
+    return LAUFEY_WEBVIEW_FAILED;
+  v->cdp_subs[event_name] = {receiver, token};
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CdpUnsubscribe(uint32_t id, const std::string& event_name) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  auto it = v->cdp_subs.find(event_name);
+  if (it != v->cdp_subs.end()) {
+    if (it->second.receiver)
+      it->second.receiver->remove_DevToolsProtocolEventReceived(
+          it->second.token);
+    v->cdp_subs.erase(it);
+  }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t ExtensionLoad(const std::string& partition, const std::string& path,
+                      laufey_webview_eval_fn callback, void* user_data) {
+  ComPtr<ICoreWebView2Profile7> prof7 = FindProfile7ForPartition(partition);
+  if (!prof7)
+    return LAUFEY_WEBVIEW_FAILED;
+  std::wstring wpath = Wide(path);
+  std::string part = partition;
+  std::string p_copy = path;
+  HRESULT hr = prof7->AddBrowserExtension(
+      wpath.c_str(),
+      Callback<ICoreWebView2ProfileAddBrowserExtensionCompletedHandler>(
+          [part, p_copy, callback, user_data](
+              HRESULT error_code,
+              ICoreWebView2BrowserExtension* ext) -> HRESULT {
+            if (FAILED(error_code) || !ext) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                       "AddBrowserExtension failed");
+              return S_OK;
+            }
+            std::string json = laufey_common::WebViewExtensionInfoJson(
+                ReadWinExtensionInfo(part, p_copy, ext));
+            callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t ExtensionList(const std::string& partition,
+                      laufey_webview_eval_fn callback, void* user_data) {
+  ComPtr<ICoreWebView2Profile7> prof7 = FindProfile7ForPartition(partition);
+  if (!prof7) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "[]");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  std::string part = partition;
+  HRESULT hr = prof7->GetBrowserExtensions(
+      Callback<ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler>(
+          [part, callback, user_data](
+              HRESULT error_code,
+              ICoreWebView2BrowserExtensionList* list) -> HRESULT {
+            if (FAILED(error_code) || !list) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                       "GetBrowserExtensions failed");
+              return S_OK;
+            }
+            UINT count = 0;
+            list->get_Count(&count);
+            std::vector<laufey_common::WebViewExtensionInfoFields> items;
+            for (UINT i = 0; i < count; ++i) {
+              ComPtr<ICoreWebView2BrowserExtension> ext;
+              if (SUCCEEDED(list->GetValueAtIndex(i, &ext)) && ext)
+                items.push_back(ReadWinExtensionInfo(part, "", ext.Get()));
+            }
+            std::string json = laufey_common::WebViewExtensionListJson(items);
+            callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t ExtensionSetEnabled(const std::string& partition,
+                            const std::string& extension_id, bool enabled,
+                            laufey_webview_eval_fn callback, void* user_data) {
+  ComPtr<ICoreWebView2Profile7> prof7 = FindProfile7ForPartition(partition);
+  if (!prof7)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string eid = extension_id;
+  HRESULT hr = prof7->GetBrowserExtensions(
+      Callback<ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler>(
+          [eid, enabled, callback, user_data](
+              HRESULT error_code,
+              ICoreWebView2BrowserExtensionList* list) -> HRESULT {
+            if (FAILED(error_code) || !list) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                       "GetBrowserExtensions failed");
+              return S_OK;
+            }
+            UINT count = 0;
+            list->get_Count(&count);
+            for (UINT i = 0; i < count; ++i) {
+              ComPtr<ICoreWebView2BrowserExtension> ext;
+              if (SUCCEEDED(list->GetValueAtIndex(i, &ext)) && ext) {
+                LPWSTR raw_id = nullptr;
+                std::string cur;
+                if (SUCCEEDED(ext->get_Id(&raw_id)) && raw_id) {
+                  cur = Utf8(raw_id);
+                  CoTaskMemFree(raw_id);
+                }
+                if (cur == eid) {
+                  HRESULT ehr = ext->Enable(
+                      enabled ? TRUE : FALSE,
+                      Callback<
+                          ICoreWebView2BrowserExtensionEnableCompletedHandler>(
+                          [callback, user_data](HRESULT hr2) -> HRESULT {
+                            if (FAILED(hr2)) {
+                              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                                       "Enable extension failed");
+                            } else {
+                              callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+                            }
+                            return S_OK;
+                          })
+                          .Get());
+                  if (FAILED(ehr)) {
+                    callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                             "Enable extension failed");
+                  }
+                  return S_OK;
+                }
+              }
+            }
+            callback(user_data, LAUFEY_WEBVIEW_INVALID, "extension not found");
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t ExtensionRemove(const std::string& partition,
+                        const std::string& extension_id,
+                        laufey_webview_eval_fn callback, void* user_data) {
+  ComPtr<ICoreWebView2Profile7> prof7 = FindProfile7ForPartition(partition);
+  if (!prof7)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string eid = extension_id;
+  HRESULT hr = prof7->GetBrowserExtensions(
+      Callback<ICoreWebView2ProfileGetBrowserExtensionsCompletedHandler>(
+          [eid, callback, user_data](
+              HRESULT error_code,
+              ICoreWebView2BrowserExtensionList* list) -> HRESULT {
+            if (FAILED(error_code) || !list) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                       "GetBrowserExtensions failed");
+              return S_OK;
+            }
+            UINT count = 0;
+            list->get_Count(&count);
+            for (UINT i = 0; i < count; ++i) {
+              ComPtr<ICoreWebView2BrowserExtension> ext;
+              if (SUCCEEDED(list->GetValueAtIndex(i, &ext)) && ext) {
+                LPWSTR raw_id = nullptr;
+                std::string cur;
+                if (SUCCEEDED(ext->get_Id(&raw_id)) && raw_id) {
+                  cur = Utf8(raw_id);
+                  CoTaskMemFree(raw_id);
+                }
+                if (cur == eid) {
+                  HRESULT rhr = ext->Remove(
+                      Callback<
+                          ICoreWebView2BrowserExtensionRemoveCompletedHandler>(
+                          [callback, user_data](HRESULT hr2) -> HRESULT {
+                            if (FAILED(hr2)) {
+                              callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                                       "Remove extension failed");
+                            } else {
+                              callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+                            }
+                            return S_OK;
+                          })
+                          .Get());
+                  if (FAILED(rhr)) {
+                    callback(user_data, LAUFEY_WEBVIEW_FAILED,
+                             "Remove extension failed");
+                  }
+                  return S_OK;
+                }
+              }
+            }
+            callback(user_data, LAUFEY_WEBVIEW_INVALID, "extension not found");
             return S_OK;
           })
           .Get());

@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 70
+#define LAUFEY_API_VERSION 71
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -265,6 +265,9 @@ extern "C" {
 // both work (API 70: macOS AppKit, Windows Win32, Linux GTK on X11; false on
 // Wayland where clients cannot position windows).
 #define LAUFEY_WINDOW_CAP_CHILD_WINDOW (1u << 29)
+// speech_recognition_start / stop / locales_json work (API 71: macOS
+// SFSpeechRecognizer, Windows WinRT SpeechRecognizer; false on Linux).
+#define LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION (1u << 30)
 
 // --- Drag and drop (API >= 39) ----------------------------------------------
 //
@@ -832,6 +835,14 @@ typedef void (*laufey_tray_event_fn)(void* user_data,
 // `message` (UTF-8, never NULL) is valid only during the call.
 typedef void (*laufey_speech_fn)(void* user_data, uint32_t utterance_id,
                                  int32_t status, const char* message);
+
+// Streaming callback for speech_recognition_start (API >= 71). Fires on any
+// thread with UTF-8 JSON (valid only during the call):
+//   {"type":"result","transcript":string,"isFinal":bool,"confidence"?:number}
+//   {"type":"end"}
+//   {"type":"error","code":string,"message":string}
+typedef void (*laufey_speech_recognition_event_fn)(void* user_data,
+                                                   const char* event_json);
 
 typedef struct laufey_backend_api laufey_backend_api_t;
 
@@ -1559,6 +1570,20 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 #define LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE (1u << 9)
 // Save page as PDF bytes (webview_print_to_pdf).
 #define LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF (1u << 10)
+// Picture-in-Picture toggle (webview_toggle_pip, API >= 71).
+#define LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE (1u << 11)
+// Per-view audio mute & playback state (webview_set_muted / is_muted /
+// MEDIA_STATE, API >= 71).
+#define LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS (1u << 12)
+// OS Now Playing / hardware media keys integration (API >= 71: macOS
+// MPNowPlayingInfoCenter/MPRemoteCommandCenter, Windows SMTC).
+#define LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION (1u << 13)
+// Native Chrome DevTools Protocol passthrough (webview_cdp_send / subscribe,
+// API >= 71: WebView2 and CEF).
+#define LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE (1u << 14)
+// Browser extensions per partition (webview_extension_*, API >= 71: macOS
+// 15.4+ WKWebExtensionController, Windows WebView2 ICoreWebView2Profile7).
+#define LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS (1u << 15)
 
 // Statuses: create_webview's *status_out, webview_navigate's return value,
 // and the result callbacks' `status`.
@@ -1722,6 +1747,19 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 #define LAUFEY_WEBVIEW_EVENT_RESPONSIVE 14
 #define LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED 15
 #define LAUFEY_WEBVIEW_EVENT_CERT_ERROR 16
+//   MEDIA_STATE        (API >= 71) {"playing": bool, "audible": bool,
+//                      "muted": bool, "pip": bool, "title"?: string,
+//                      "artist"?: string, "artwork"?: string}
+//   CDP_EVENT          (API >= 71) {"method": string, "params": object}
+//   EXTENSION_EVENT    (API >= 71) {"type": "action_updated" |
+//                      "permission_prompt", "partition": string,
+//                      "extensionId": string, "badgeText"?: string,
+//                      "badgeColor"?: string, "iconDataUrl"?: string,
+//                      "requestId"?: number, "permissions"?: [string],
+//                      "origins"?: [string]}
+#define LAUFEY_WEBVIEW_EVENT_MEDIA_STATE 17
+#define LAUFEY_WEBVIEW_EVENT_CDP_EVENT 18
+#define LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT 19
 
 #define LAUFEY_WEBVIEW_MAX_PENDING_DOWNLOADS 16
 #define LAUFEY_WEBVIEW_MAX_PENDING_PERMISSIONS 16
@@ -4351,6 +4389,99 @@ struct laufey_backend_api {
   // this backend.
   uint32_t (*create_child_window)(void* backend_data, uint32_t parent_window_id,
                                   uint32_t flags);
+
+  // --- WebView media, PiP & Now Playing (API >= 71) --------------------------
+  //
+  // Mutes or unmutes audio in web view `webview_id`. LAUFEY_WEBVIEW_OK, CLOSED,
+  // or UNSUPPORTED.
+  int32_t (*webview_set_muted)(void* backend_data, uint32_t webview_id,
+                               int32_t muted);
+  // Returns 1 if muted, 0 if unmuted, -1 if closed / unknown / unsupported.
+  int32_t (*webview_is_muted)(void* backend_data, uint32_t webview_id);
+  // Toggles Picture-in-Picture on web view `webview_id`. `callback` fires
+  // EXACTLY ONCE with LAUFEY_WEBVIEW_OK and JSON {"pip": bool}, or an error
+  // status.
+  int32_t (*webview_toggle_pip)(void* backend_data, uint32_t webview_id,
+                                laufey_webview_eval_fn callback,
+                                void* user_data);
+  // Queries current media state of web view `webview_id`. `callback` fires
+  // EXACTLY ONCE with LAUFEY_WEBVIEW_OK and JSON matching MEDIA_STATE, or an
+  // error status.
+  int32_t (*webview_get_media_state)(void* backend_data, uint32_t webview_id,
+                                     laufey_webview_eval_fn callback,
+                                     void* user_data);
+
+  // --- Native CDP passthrough (API >= 71) ------------------------------------
+  //
+  // Sends a Chrome DevTools Protocol command `method` with `params_json` (may
+  // be NULL or "{}") to web view `webview_id` (WebView2 / CEF). `callback`
+  // fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and result JSON (or error status
+  // and error JSON/message).
+  int32_t (*webview_cdp_send)(void* backend_data, uint32_t webview_id,
+                              const char* method, const char* params_json,
+                              laufey_webview_eval_fn callback, void* user_data);
+  // Subscribes web view `webview_id` to native CDP event `event_name` (emits
+  // LAUFEY_WEBVIEW_EVENT_CDP_EVENT). LAUFEY_WEBVIEW_OK, CLOSED, INVALID or
+  // UNSUPPORTED.
+  int32_t (*webview_cdp_subscribe)(void* backend_data, uint32_t webview_id,
+                                   const char* event_name);
+  // Unsubscribes web view `webview_id` from native CDP event `event_name`.
+  int32_t (*webview_cdp_unsubscribe)(void* backend_data, uint32_t webview_id,
+                                     const char* event_name);
+
+  // --- Browser extensions per partition (API >= 71) --------------------------
+  //
+  // Loads an unpacked WebExtension directory at `path` into `partition` (NULL
+  // or "" is "webview:default"). `callback` fires EXACTLY ONCE with
+  // LAUFEY_WEBVIEW_OK and WebViewExtensionInfo JSON, or an error status.
+  int32_t (*webview_extension_load)(void* backend_data, const char* partition,
+                                    const char* path,
+                                    laufey_webview_eval_fn callback,
+                                    void* user_data);
+  // Lists loaded extensions for `partition`. `callback` fires EXACTLY ONCE with
+  // LAUFEY_WEBVIEW_OK and JSON array of WebViewExtensionInfo.
+  int32_t (*webview_extension_list)(void* backend_data, const char* partition,
+                                    laufey_webview_eval_fn callback,
+                                    void* user_data);
+  // Enables (`enabled != 0`) or disables an extension by `extension_id` in
+  // `partition`. `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and "{}".
+  int32_t (*webview_extension_set_enabled)(
+      void* backend_data, const char* partition, const char* extension_id,
+      int32_t enabled, laufey_webview_eval_fn callback, void* user_data);
+  // Removes an extension by `extension_id` from `partition`. `callback` fires
+  // EXACTLY ONCE with LAUFEY_WEBVIEW_OK and "{}".
+  int32_t (*webview_extension_remove)(void* backend_data, const char* partition,
+                                      const char* extension_id,
+                                      laufey_webview_eval_fn callback,
+                                      void* user_data);
+  // Opens the action popup for `extension_id` anchored to `webview_id`.
+  // LAUFEY_WEBVIEW_OK, CLOSED, INVALID or UNSUPPORTED.
+  int32_t (*webview_extension_open_popup)(void* backend_data,
+                                          const char* partition,
+                                          const char* extension_id,
+                                          uint32_t webview_id);
+  // Answers a pending extension permission prompt `request_id`.
+  int32_t (*webview_extension_respond_permission)(void* backend_data,
+                                                  uint64_t request_id,
+                                                  int32_t allow);
+
+  // --- Native OS speech recognition (API >= 71) ------------------------------
+  //
+  // Starts live speech-to-text recognition. `lang` (BCP-47, may be NULL for
+  // system default), `on_device_only != 0` requires on-device recognition,
+  // `interim_results != 0` streams partial transcripts. Returns
+  // LAUFEY_SPEECH_DONE (0) if started, LAUFEY_SPEECH_UNSUPPORTED or
+  // LAUFEY_SPEECH_FAILED on immediate refusal. `callback` receives streaming
+  // JSON events until stopped or ended.
+  int32_t (*speech_recognition_start)(
+      void* backend_data, const char* lang, int32_t on_device_only,
+      int32_t interim_results, laufey_speech_recognition_event_fn callback,
+      void* user_data);
+  // Stops any active speech recognition session (no-op if none).
+  void (*speech_recognition_stop)(void* backend_data);
+  // Returns a heap-allocated UTF-8 JSON array of supported BCP-47 locale
+  // strings (caller frees via free_string), or NULL if unsupported.
+  char* (*speech_recognition_locales_json)(void* backend_data);
 };
 
 #ifdef __cplusplus

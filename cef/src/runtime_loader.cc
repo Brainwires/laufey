@@ -37,6 +37,7 @@
 #include "laufey_system.h"
 #include "laufey_overlay.h"
 #include "laufey_window.h"
+#include "laufey_speech_recognition.h"
 #include "scheme_handler.h"
 
 #ifndef _WIN32
@@ -3323,6 +3324,8 @@ static uint32_t Backend_WindowCapabilities(void* /*data*/) {
   // Message dialogs (API 54): NSAlert / TaskDialog / GtkMessageDialog, app-
   // modal with no window (on Linux always: Chromium's windows aren't GTK's).
   caps |= LAUFEY_WINDOW_CAP_MESSAGE_DIALOGS;
+  if (laufey_common::SpeechRecognitionSupported())
+    caps |= LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION;
 #if defined(__APPLE__)
   caps |= LAUFEY_WINDOW_CAP_FILE_DROP |
           LAUFEY_WINDOW_CAP_FILE_DROP_ENTER_PATHS |
@@ -4349,6 +4352,77 @@ static int32_t Backend_WebViewPrintToPdf(void* /*data*/, uint32_t webview_id,
   return status;
 }
 
+// --- API 71 trampolines -----------------------------------------------------
+
+static int32_t Backend_WebViewSetMuted(void* /*data*/, uint32_t webview_id,
+                                       int32_t muted) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::SetMuted(webview_id, muted != 0);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewIsMuted(void* /*data*/, uint32_t webview_id) {
+  int32_t res = -1;
+  cef_invoke_sync([&] { res = laufey_cef_child_webview::IsMuted(webview_id); });
+  return res;
+}
+
+static int32_t Backend_WebViewGetMediaState(void* /*data*/, uint32_t webview_id,
+                                            laufey_webview_eval_fn callback,
+                                            void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::GetMediaState(webview_id, callback,
+                                                     user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewCdpSend(void* /*data*/, uint32_t webview_id,
+                                      const char* method,
+                                      const char* params_json,
+                                      laufey_webview_eval_fn callback,
+                                      void* user_data) {
+  if (!callback || !method || !*method)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  std::string m = method;
+  std::string p = params_json ? std::string(params_json) : "{}";
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::CdpSend(webview_id, m, p, callback,
+                                               user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewCdpSubscribe(void* /*data*/, uint32_t webview_id,
+                                           const char* event_name) {
+  if (!event_name || !*event_name)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  std::string ev = event_name;
+  cef_invoke_sync(
+      [&] { status = laufey_cef_child_webview::CdpSubscribe(webview_id, ev); });
+  return status;
+}
+
+static int32_t Backend_WebViewCdpUnsubscribe(void* /*data*/,
+                                             uint32_t webview_id,
+                                             const char* event_name) {
+  if (!event_name || !*event_name)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  std::string ev = event_name;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::CdpUnsubscribe(webview_id, ev);
+  });
+  return status;
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* /*data*/,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -4637,6 +4711,27 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_set_inspectable = Backend_WebViewSetInspectable;
   backend_api_.webview_is_inspectable = Backend_WebViewIsInspectable;
   backend_api_.webview_print_to_pdf = Backend_WebViewPrintToPdf;
+  // API 71: Wave 2 mute, Wave 3 native CDP, Speech Recognition.
+  backend_api_.webview_set_muted = Backend_WebViewSetMuted;
+  backend_api_.webview_is_muted = Backend_WebViewIsMuted;
+  backend_api_.webview_get_media_state = Backend_WebViewGetMediaState;
+  backend_api_.webview_cdp_send = Backend_WebViewCdpSend;
+  backend_api_.webview_cdp_subscribe = Backend_WebViewCdpSubscribe;
+  backend_api_.webview_cdp_unsubscribe = Backend_WebViewCdpUnsubscribe;
+  backend_api_.speech_recognition_start =
+      [](void*, const char* lang, int32_t on_device_only,
+         int32_t interim_results, laufey_speech_recognition_event_fn callback,
+         void* user_data) {
+        return laufey_common::SpeechRecognitionStart(lang, on_device_only != 0,
+                                                     interim_results != 0,
+                                                     callback, user_data);
+      };
+  backend_api_.speech_recognition_stop = [](void*) {
+    laufey_common::SpeechRecognitionStop();
+  };
+  backend_api_.speech_recognition_locales_json = [](void*) {
+    return laufey_common::SpeechRecognitionLocalesJson();
+  };
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

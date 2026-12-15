@@ -217,6 +217,43 @@ std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
                                    bool has_memory_bytes,
                                    uint64_t memory_bytes);
 
+// API 71: media state (Wave 2), CDP event (Wave 3), and extension info/events
+// (Wave 4).
+struct WebViewMediaStateFields {
+  bool playing = false;
+  bool audible = false;
+  bool muted = false;
+  bool pip = false;
+  std::string title;
+  std::string artist;
+  std::string artwork;
+};
+std::string WebViewMediaStateJson(const WebViewMediaStateFields& f);
+std::string WebViewCdpEventJson(const std::string& method,
+                                const std::string& params_json);
+struct WebViewExtensionInfoFields {
+  std::string id;
+  std::string name;
+  std::string version;
+  bool enabled = true;
+  std::string partition;
+  std::string path;
+  bool has_popup = false;
+};
+std::string WebViewExtensionInfoJson(const WebViewExtensionInfoFields& f);
+std::string WebViewExtensionListJson(
+    const std::vector<WebViewExtensionInfoFields>& items);
+std::string WebViewExtensionActionEventJson(const std::string& partition,
+                                            const std::string& extension_id,
+                                            const std::string& badge_text,
+                                            const std::string& title,
+                                            bool enabled);
+std::string WebViewExtensionPermissionEventJson(
+    uint64_t request_id, const std::string& partition,
+    const std::string& extension_id,
+    const std::vector<std::string>& permissions,
+    const std::vector<std::string>& origins);
+
 // Document-start JS setting navigator.globalPrivacyControl = true.
 extern const char kWebViewGpcScript[];
 // WebKit content-blocker rule list JSON blocking third-party cookies.

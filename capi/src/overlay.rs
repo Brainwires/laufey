@@ -532,6 +532,106 @@ pub fn speech_voices_json() -> String {
     .unwrap_or_else(|| "[]".into())
 }
 
+// --- Native OS speech recognition (API >= 71) -------------------------------
+
+type SpeechRecognitionHandler =
+  std::sync::Arc<dyn Fn(String) + Send + Sync + 'static>;
+
+fn speech_recognition_handler(
+) -> &'static Mutex<Option<SpeechRecognitionHandler>> {
+  static STORE: std::sync::OnceLock<Mutex<Option<SpeechRecognitionHandler>>> =
+    std::sync::OnceLock::new();
+  STORE.get_or_init(|| Mutex::new(None))
+}
+
+unsafe extern "C" fn speech_recognition_trampoline(
+  _user_data: *mut c_void,
+  event_json: *const c_char,
+) {
+  let json = if event_json.is_null() {
+    String::new()
+  } else {
+    unsafe { std::ffi::CStr::from_ptr(event_json) }
+      .to_string_lossy()
+      .into_owned()
+  };
+  let handler = speech_recognition_handler().lock().unwrap().clone();
+  if let Some(h) = handler {
+    h(json);
+  }
+}
+
+/// Start native OS speech-to-text recognition (API 71). Streams UTF-8 JSON
+/// events to `on_event` until stopped or ended. Returns `Ok(())` if started,
+/// or `Err(SpeechOutcome::Unsupported | SpeechOutcome::Failed(_))`.
+pub fn speech_recognition_start<F>(
+  lang: Option<&str>,
+  on_device_only: bool,
+  interim_results: bool,
+  on_event: F,
+) -> Result<(), SpeechOutcome>
+where
+  F: Fn(String) + Send + Sync + 'static,
+{
+  let api = api();
+  let Some(f) = api.speech_recognition_start else {
+    return Err(SpeechOutcome::Unsupported);
+  };
+  let lang_c = match lang {
+    Some(l) if !l.is_empty() => match CString::new(l) {
+      Ok(c) => Some(c),
+      Err(_) => return Err(SpeechOutcome::Failed("lang contains NUL".into())),
+    },
+    _ => None,
+  };
+  *speech_recognition_handler().lock().unwrap() =
+    Some(std::sync::Arc::new(on_event));
+  let lang_ptr = lang_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+  let status = unsafe {
+    f(
+      api.backend_data,
+      lang_ptr,
+      if on_device_only { 1 } else { 0 },
+      if interim_results { 1 } else { 0 },
+      Some(speech_recognition_trampoline),
+      std::ptr::null_mut(),
+    )
+  };
+  match status as u32 {
+    ffi::LAUFEY_SPEECH_DONE => Ok(()),
+    ffi::LAUFEY_SPEECH_UNSUPPORTED => {
+      *speech_recognition_handler().lock().unwrap() = None;
+      Err(SpeechOutcome::Unsupported)
+    }
+    _ => {
+      *speech_recognition_handler().lock().unwrap() = None;
+      Err(SpeechOutcome::Failed(
+        "failed to start speech recognition".into(),
+      ))
+    }
+  }
+}
+
+/// Stop any active speech recognition session (API 71).
+pub fn speech_recognition_stop() {
+  let api = api();
+  if let Some(f) = api.speech_recognition_stop {
+    unsafe { f(api.backend_data) };
+  }
+  *speech_recognition_handler().lock().unwrap() = None;
+}
+
+/// Supported speech recognition BCP-47 locales as a JSON array (API 71);
+/// `"[]"` when unsupported.
+pub fn speech_recognition_locales_json() -> String {
+  let api = api();
+  let Some(f) = api.speech_recognition_locales_json else {
+    return "[]".into();
+  };
+  unsafe { take_backend_string(api, f(api.backend_data)) }
+    .unwrap_or_else(|| "[]".into())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

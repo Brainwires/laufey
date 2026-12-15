@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 70;
+pub const LAUFEY_API_VERSION: u32 = 71;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1316,6 +1316,87 @@ pub struct LaufeyBackendApi {
   // --- OS-attached child windows (API >= 70) ---
   pub create_child_window:
     Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> u32>,
+  // --- WebView media, PiP & Now Playing (API >= 71) ---
+  pub webview_set_muted:
+    Option<unsafe extern "C" fn(*mut c_void, u32, i32) -> i32>,
+  pub webview_is_muted: Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+  pub webview_toggle_pip: Option<
+    unsafe extern "C" fn(*mut c_void, u32, WebViewEvalFn, *mut c_void) -> i32,
+  >,
+  pub webview_get_media_state: Option<
+    unsafe extern "C" fn(*mut c_void, u32, WebViewEvalFn, *mut c_void) -> i32,
+  >,
+  // --- Native CDP passthrough (API >= 71) ---
+  pub webview_cdp_send: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      u32,
+      *const c_char,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_cdp_subscribe:
+    Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char) -> i32>,
+  pub webview_cdp_unsubscribe:
+    Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char) -> i32>,
+  // --- Browser extensions per partition (API >= 71) ---
+  pub webview_extension_load: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_extension_list: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_extension_set_enabled: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      i32,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_extension_remove: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_extension_open_popup: Option<
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32) -> i32,
+  >,
+  pub webview_extension_respond_permission:
+    Option<unsafe extern "C" fn(*mut c_void, u64, i32) -> i32>,
+  // --- Native OS speech recognition (API >= 71) ---
+  pub speech_recognition_start: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      i32,
+      i32,
+      Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub speech_recognition_stop: Option<unsafe extern "C" fn(*mut c_void)>,
+  pub speech_recognition_locales_json:
+    Option<unsafe extern "C" fn(*mut c_void) -> *mut c_char>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2382,6 +2463,23 @@ pub fn create_api_base() -> LaufeyBackendApi {
     webview_print_to_pdf: None,
     // API 70: Winit does not attach child windows.
     create_child_window: None,
+    // API 71: Winit does not implement webview media, CDP, extensions or STT.
+    webview_set_muted: None,
+    webview_is_muted: None,
+    webview_toggle_pip: None,
+    webview_get_media_state: None,
+    webview_cdp_send: None,
+    webview_cdp_subscribe: None,
+    webview_cdp_unsubscribe: None,
+    webview_extension_load: None,
+    webview_extension_list: None,
+    webview_extension_set_enabled: None,
+    webview_extension_remove: None,
+    webview_extension_open_popup: None,
+    webview_extension_respond_permission: None,
+    speech_recognition_start: None,
+    speech_recognition_stop: None,
+    speech_recognition_locales_json: None,
   }
 }
 

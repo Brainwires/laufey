@@ -33,6 +33,7 @@
 #include "laufey_ui_tasks.h"
 #include "laufey_system.h"
 #include "laufey_window.h"
+#include "laufey_speech_recognition.h"
 #include "child_webview_mac.h"
 #include "autofill_bridge_mac.h"
 #include "fedcm_bridge_mac.h"
@@ -545,6 +546,34 @@ class WKWebViewBackend : public LaufeyBackend {
                             const laufey_common::WebViewPdfOptions& opts,
                             laufey_webview_capture_fn callback,
                             void* user_data) override;
+  int32_t WebViewSetMuted(uint32_t webview_id, bool muted) override;
+  int32_t WebViewIsMuted(uint32_t webview_id) override;
+  int32_t WebViewTogglePip(uint32_t webview_id, laufey_webview_eval_fn callback,
+                           void* user_data) override;
+  int32_t WebViewGetMediaState(uint32_t webview_id,
+                               laufey_webview_eval_fn callback,
+                               void* user_data) override;
+  int32_t WebViewExtensionLoad(const std::string& partition,
+                               const std::string& path,
+                               laufey_webview_eval_fn callback,
+                               void* user_data) override;
+  int32_t WebViewExtensionList(const std::string& partition,
+                               laufey_webview_eval_fn callback,
+                               void* user_data) override;
+  int32_t WebViewExtensionSetEnabled(const std::string& partition,
+                                     const std::string& extension_id,
+                                     bool enabled,
+                                     laufey_webview_eval_fn callback,
+                                     void* user_data) override;
+  int32_t WebViewExtensionRemove(const std::string& partition,
+                                 const std::string& extension_id,
+                                 laufey_webview_eval_fn callback,
+                                 void* user_data) override;
+  int32_t WebViewExtensionOpenPopup(const std::string& partition,
+                                    const std::string& extension_id,
+                                    uint32_t webview_id) override;
+  int32_t WebViewExtensionRespondPermission(uint64_t request_id,
+                                            bool allow) override;
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -3174,6 +3203,118 @@ int32_t WKWebViewBackend::WebViewPrintToPdf(
   return status;
 }
 
+int32_t WKWebViewBackend::WebViewSetMuted(uint32_t webview_id, bool muted) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::SetMuted(webview_id, muted);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewIsMuted(uint32_t webview_id) {
+  __block int32_t res = -1;
+  laufey_common::RunOnMainSync(^{
+    res = laufey_child_webview_mac::IsMuted(webview_id);
+  });
+  return res;
+}
+
+int32_t WKWebViewBackend::WebViewTogglePip(uint32_t webview_id,
+                                           laufey_webview_eval_fn callback,
+                                           void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status =
+        laufey_child_webview_mac::TogglePip(webview_id, callback, user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewGetMediaState(uint32_t webview_id,
+                                               laufey_webview_eval_fn callback,
+                                               void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::GetMediaState(webview_id, callback,
+                                                     user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewExtensionLoad(const std::string& partition,
+                                               const std::string& path,
+                                               laufey_webview_eval_fn callback,
+                                               void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  std::string ext_path = path;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::ExtensionLoad(part, ext_path, callback,
+                                                     user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewExtensionList(const std::string& partition,
+                                               laufey_webview_eval_fn callback,
+                                               void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::ExtensionList(part, callback, user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewExtensionSetEnabled(
+    const std::string& partition, const std::string& extension_id, bool enabled,
+    laufey_webview_eval_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  std::string eid = extension_id;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::ExtensionSetEnabled(part, eid, enabled,
+                                                           callback, user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewExtensionRemove(
+    const std::string& partition, const std::string& extension_id,
+    laufey_webview_eval_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  std::string eid = extension_id;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::ExtensionRemove(part, eid, callback,
+                                                       user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewExtensionOpenPopup(
+    const std::string& partition, const std::string& extension_id,
+    uint32_t webview_id) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  std::string eid = extension_id;
+  laufey_common::RunOnMainSync(^{
+    status =
+        laufey_child_webview_mac::ExtensionOpenPopup(part, eid, webview_id);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewExtensionRespondPermission(uint64_t request_id,
+                                                            bool allow) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  laufey_common::RunOnMainSync(^{
+    status =
+        laufey_child_webview_mac::ExtensionRespondPermission(request_id, allow);
+  });
+  return status;
+}
+
 void WKWebViewBackend::OpenExternalURL(const std::string& url) {
   if (laufey_common::ExternalOpenCapture::Instance().Capture(url))
     return;
@@ -4776,7 +4917,11 @@ uint32_t WKWebViewBackend::WindowCapabilities() {
               ? LAUFEY_WINDOW_CAP_TOOLBAR_STYLE
               : 0u) |
          // API 70: NSWindow addChildWindow:ordered:NSWindowAbove.
-         LAUFEY_WINDOW_CAP_CHILD_WINDOW;
+         LAUFEY_WINDOW_CAP_CHILD_WINDOW |
+         // API 71: SFSpeechRecognizer on-device/live speech recognition.
+         (laufey_common::SpeechRecognitionSupported()
+              ? LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION
+              : 0u);
 }
 
 void WKWebViewBackend::SetWindowState(uint32_t window_id, int action) {

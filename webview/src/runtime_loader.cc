@@ -22,6 +22,7 @@
 #include "laufey_ui_tasks.h"
 #include "laufey_webview.h"
 #include "laufey_window.h"
+#include "laufey_speech_recognition.h"
 
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -2007,6 +2008,185 @@ static int32_t Backend_WebViewPrintToPdf(void* data, uint32_t webview_id,
   return backend->WebViewPrintToPdf(webview_id, opts, callback, user_data);
 }
 
+// --- API 71 trampolines -----------------------------------------------------
+
+static int32_t Backend_WebViewSetMuted(void* data, uint32_t webview_id,
+                                       int32_t muted) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewSetMuted(webview_id, muted != 0);
+}
+
+static int32_t Backend_WebViewIsMuted(void* data, uint32_t webview_id) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return -1;
+  return backend->WebViewIsMuted(webview_id);
+}
+
+static int32_t Backend_WebViewTogglePip(void* data, uint32_t webview_id,
+                                        laufey_webview_eval_fn callback,
+                                        void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewTogglePip(webview_id, callback, user_data);
+}
+
+static int32_t Backend_WebViewGetMediaState(void* data, uint32_t webview_id,
+                                            laufey_webview_eval_fn callback,
+                                            void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewGetMediaState(webview_id, callback, user_data);
+}
+
+static int32_t Backend_WebViewCdpSend(void* data, uint32_t webview_id,
+                                      const char* method,
+                                      const char* params_json,
+                                      laufey_webview_eval_fn callback,
+                                      void* user_data) {
+  if (!callback || !method || !*method)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewCdpSend(webview_id, method,
+                                 params_json ? std::string(params_json) : "{}",
+                                 callback, user_data);
+}
+
+static int32_t Backend_WebViewCdpSubscribe(void* data, uint32_t webview_id,
+                                           const char* event_name) {
+  if (!event_name || !*event_name)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewCdpSubscribe(webview_id, event_name);
+}
+
+static int32_t Backend_WebViewCdpUnsubscribe(void* data, uint32_t webview_id,
+                                             const char* event_name) {
+  if (!event_name || !*event_name)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewCdpUnsubscribe(webview_id, event_name);
+}
+
+static std::string NormalizeExtensionPartition(const char* partition) {
+  return (partition && *partition)
+             ? std::string(partition)
+             : std::string(laufey_common::kDefaultWebViewPartition);
+}
+
+static int32_t Backend_WebViewExtensionLoad(void* data, const char* partition,
+                                            const char* path,
+                                            laufey_webview_eval_fn callback,
+                                            void* user_data) {
+  if (!callback || !path || !*path)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewExtensionLoad(part, path, callback, user_data);
+}
+
+static int32_t Backend_WebViewExtensionList(void* data, const char* partition,
+                                            laufey_webview_eval_fn callback,
+                                            void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewExtensionList(part, callback, user_data);
+}
+
+static int32_t Backend_WebViewExtensionSetEnabled(
+    void* data, const char* partition, const char* extension_id,
+    int32_t enabled, laufey_webview_eval_fn callback, void* user_data) {
+  if (!callback || !extension_id || !*extension_id)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewExtensionSetEnabled(part, extension_id, enabled != 0,
+                                             callback, user_data);
+}
+
+static int32_t Backend_WebViewExtensionRemove(void* data, const char* partition,
+                                              const char* extension_id,
+                                              laufey_webview_eval_fn callback,
+                                              void* user_data) {
+  if (!callback || !extension_id || !*extension_id)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewExtensionRemove(part, extension_id, callback,
+                                         user_data);
+}
+
+static int32_t Backend_WebViewExtensionOpenPopup(void* data,
+                                                 const char* partition,
+                                                 const char* extension_id,
+                                                 uint32_t webview_id) {
+  if (!extension_id || !*extension_id)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewExtensionOpenPopup(part, extension_id, webview_id);
+}
+
+static int32_t Backend_WebViewExtensionRespondPermission(void* data,
+                                                         uint64_t request_id,
+                                                         int32_t allow) {
+  if (request_id == 0)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewExtensionRespondPermission(request_id, allow != 0);
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* data,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -2674,6 +2854,39 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_set_inspectable = Backend_WebViewSetInspectable;
   backend_api_.webview_is_inspectable = Backend_WebViewIsInspectable;
   backend_api_.webview_print_to_pdf = Backend_WebViewPrintToPdf;
+  // API 71: Wave 2 media/PiP, Wave 3 native CDP, Wave 4 extensions, Speech.
+  backend_api_.webview_set_muted = Backend_WebViewSetMuted;
+  backend_api_.webview_is_muted = Backend_WebViewIsMuted;
+  backend_api_.webview_toggle_pip = Backend_WebViewTogglePip;
+  backend_api_.webview_get_media_state = Backend_WebViewGetMediaState;
+  backend_api_.webview_cdp_send = Backend_WebViewCdpSend;
+  backend_api_.webview_cdp_subscribe = Backend_WebViewCdpSubscribe;
+  backend_api_.webview_cdp_unsubscribe = Backend_WebViewCdpUnsubscribe;
+  backend_api_.webview_extension_load = Backend_WebViewExtensionLoad;
+  backend_api_.webview_extension_list = Backend_WebViewExtensionList;
+  backend_api_.webview_extension_set_enabled =
+      Backend_WebViewExtensionSetEnabled;
+  backend_api_.webview_extension_remove = Backend_WebViewExtensionRemove;
+  backend_api_.webview_extension_open_popup = Backend_WebViewExtensionOpenPopup;
+  backend_api_.webview_extension_respond_permission =
+      Backend_WebViewExtensionRespondPermission;
+#if defined(__linux__) || defined(_WIN32) || \
+    (defined(__APPLE__) && !TARGET_OS_IPHONE)
+  backend_api_.speech_recognition_start =
+      [](void*, const char* lang, int32_t on_device_only,
+         int32_t interim_results, laufey_speech_recognition_event_fn callback,
+         void* user_data) {
+        return laufey_common::SpeechRecognitionStart(lang, on_device_only != 0,
+                                                     interim_results != 0,
+                                                     callback, user_data);
+      };
+  backend_api_.speech_recognition_stop = [](void*) {
+    laufey_common::SpeechRecognitionStop();
+  };
+  backend_api_.speech_recognition_locales_json = [](void*) {
+    return laufey_common::SpeechRecognitionLocalesJson();
+  };
+#endif
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.clipboard_capabilities = Backend_ClipboardCapabilities;
   backend_api_.read_clipboard_html = Backend_ReadClipboardHtml;

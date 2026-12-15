@@ -237,6 +237,9 @@ struct ChildView {
   bool cert_bypassed = false;
   std::vector<std::string> last_cert_errors;
   std::vector<std::string> last_cert_chain_b64;
+  // API 71 state.
+  std::set<std::string> cdp_events;
+  std::string last_media_json;
 };
 
 struct PartitionPrivacyState {
@@ -2242,6 +2245,22 @@ class ChildClient : public CefClient,
     cb(success, dict ? dict : CefDictionaryValue::Create());
   }
 
+  void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString& method,
+                       const void* params, size_t params_size) override {
+    auto it = Views().find(id_);
+    if (it == Views().end())
+      return;
+    std::string m = method.ToString();
+    if (!it->second->cdp_events.count(m))
+      return;
+    std::string params_json =
+        (params && params_size > 0)
+            ? std::string(static_cast<const char*>(params), params_size)
+            : "{}";
+    Emit(id_, LAUFEY_WEBVIEW_EVENT_CDP_EVENT,
+         laufey_common::WebViewCdpEventJson(m, params_json));
+  }
+
  private:
   // "downloads": "app": keeps the download waiting under a laufey id and
   // sends "requested".
@@ -3385,7 +3404,10 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
          LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES |
          LAUFEY_WEBVIEW_CAP_EX_GPC_JS | LAUFEY_WEBVIEW_CAP_EX_GPC_HEADER |
-         LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+         LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE |
+         LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
+         LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
+         LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,
@@ -3533,6 +3555,95 @@ int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
         size_t got = bin->GetData(buf.data(), buf.size(), 0);
         callback(user_data, LAUFEY_WEBVIEW_OK, buf.data(), got, nullptr);
       });
+  return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 71 implementations (Wave 2 mute & Wave 3 native CDP) ---------------
+
+int32_t SetMuted(uint32_t id, bool muted) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->browser)
+    return LAUFEY_WEBVIEW_FAILED;
+  v->browser->GetHost()->SetAudioMuted(muted);
+  laufey_common::WebViewMediaStateFields f;
+  f.muted = muted;
+  f.title = v->title;
+  std::string json = laufey_common::WebViewMediaStateJson(f);
+  v->last_media_json = json;
+  Emit(id, LAUFEY_WEBVIEW_EVENT_MEDIA_STATE, json);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsMuted(uint32_t id) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v || !v->browser)
+    return -1;
+  return v->browser->GetHost()->IsAudioMuted() ? 1 : 0;
+}
+
+int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
+                      void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::WebViewMediaStateFields f;
+  f.muted = v->browser && v->browser->GetHost()->IsAudioMuted();
+  f.title = v->title;
+  std::string json = laufey_common::WebViewMediaStateJson(f);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CdpSend(uint32_t id, const std::string& method,
+                const std::string& params_json, laufey_webview_eval_fn callback,
+                void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->browser)
+    return LAUFEY_WEBVIEW_FAILED;
+  CefRefPtr<CefDictionaryValue> params;
+  if (!params_json.empty()) {
+    CefRefPtr<CefValue> parsed =
+        CefParseJSON(params_json.data(), params_json.size(), JSON_PARSER_RFC);
+    if (parsed && parsed->GetType() == VTYPE_DICTIONARY)
+      params = parsed->GetDictionary();
+  }
+  SendDevTools(
+      id, method, params,
+      [callback, user_data](bool ok, CefRefPtr<CefDictionaryValue> result) {
+        CefRefPtr<CefValue> wrap = CefValue::Create();
+        wrap->SetDictionary(result ? result : CefDictionaryValue::Create());
+        std::string json = CefWriteJSON(wrap, JSON_WRITER_DEFAULT).ToString();
+        if (json.empty())
+          json = "{}";
+        callback(user_data, ok ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED,
+                 json.c_str());
+      });
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CdpSubscribe(uint32_t id, const std::string& event_name) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->cdp_events.insert(event_name);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t CdpUnsubscribe(uint32_t id, const std::string& event_name) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->cdp_events.erase(event_name);
   return LAUFEY_WEBVIEW_OK;
 }
 

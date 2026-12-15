@@ -1889,6 +1889,84 @@ std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
   return out;
 }
 
+std::string WebViewMediaStateJson(const WebViewMediaStateFields& f) {
+  std::string out = std::string("{\"playing\":") + Bool(f.playing) +
+                    ",\"audible\":" + Bool(f.audible) +
+                    ",\"muted\":" + Bool(f.muted) + ",\"pip\":" + Bool(f.pip);
+  if (!f.title.empty())
+    out += ",\"title\":" + JsonQuote(f.title);
+  if (!f.artist.empty())
+    out += ",\"artist\":" + JsonQuote(f.artist);
+  if (!f.artwork.empty())
+    out += ",\"artwork\":" + JsonQuote(f.artwork);
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewCdpEventJson(const std::string& method,
+                                const std::string& params_json) {
+  std::string out = "{\"method\":" + JsonQuote(method) + ",\"params\":";
+  out += params_json.empty() ? "{}" : params_json;
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewExtensionInfoJson(const WebViewExtensionInfoFields& f) {
+  std::string out = "{\"id\":" + JsonQuote(f.id) +
+                    ",\"name\":" + JsonQuote(f.name) +
+                    ",\"version\":" + JsonQuote(f.version) +
+                    ",\"enabled\":" + Bool(f.enabled) +
+                    ",\"partition\":" + JsonQuote(f.partition);
+  if (!f.path.empty())
+    out += ",\"path\":" + JsonQuote(f.path);
+  out += std::string(",\"hasPopup\":") + Bool(f.has_popup);
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewExtensionListJson(
+    const std::vector<WebViewExtensionInfoFields>& items) {
+  std::string out = "[";
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i > 0)
+      out.push_back(',');
+    out += WebViewExtensionInfoJson(items[i]);
+  }
+  out.push_back(']');
+  return out;
+}
+
+std::string WebViewExtensionActionEventJson(const std::string& partition,
+                                            const std::string& extension_id,
+                                            const std::string& badge_text,
+                                            const std::string& title,
+                                            bool enabled) {
+  std::string out =
+      "{\"kind\":\"action-updated\",\"partition\":" + JsonQuote(partition) +
+      ",\"extensionId\":" + JsonQuote(extension_id) +
+      ",\"enabled\":" + Bool(enabled);
+  if (!badge_text.empty())
+    out += ",\"badgeText\":" + JsonQuote(badge_text);
+  if (!title.empty())
+    out += ",\"title\":" + JsonQuote(title);
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewExtensionPermissionEventJson(
+    uint64_t request_id, const std::string& partition,
+    const std::string& extension_id,
+    const std::vector<std::string>& permissions,
+    const std::vector<std::string>& origins) {
+  std::string out = "{\"kind\":\"permission-request\",\"requestId\":" +
+                    std::to_string(request_id) +
+                    ",\"partition\":" + JsonQuote(partition) +
+                    ",\"extensionId\":" + JsonQuote(extension_id) +
+                    ",\"permissions\":" + JsonStringArray(permissions) +
+                    ",\"origins\":" + JsonStringArray(origins) + "}";
+  return out;
+}
+
 const char kWebViewGpcScript[] =
     "(function(){"
     "try{"

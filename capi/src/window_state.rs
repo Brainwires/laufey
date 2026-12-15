@@ -77,6 +77,8 @@ pub const LAUFEY_WINDOW_CAP_VIBRANCY_STATE: u32 = 1 << 27;
 pub const LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS: u32 = 1 << 28;
 // API 70: OS-attached child / owned windows ordered above a parent window.
 pub const LAUFEY_WINDOW_CAP_CHILD_WINDOW: u32 = 1 << 29;
+// API 71: native OS speech recognition (macOS SFSpeechRecognizer, Windows WinRT).
+pub const LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION: u32 = 1 << 30;
 
 pub const LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW: c_int = 0;
 pub const LAUFEY_VIBRANCY_STATE_ACTIVE: c_int = 1;
@@ -542,6 +544,11 @@ impl WindowCapabilities {
   /// z-ordering above the parent and positioning: macOS, Windows, Linux on X11.
   pub fn child_window(&self) -> bool {
     self.has(LAUFEY_WINDOW_CAP_CHILD_WINDOW)
+  }
+  /// Native OS speech-to-text recognition (`speech_recognition_start`, API 71):
+  /// macOS `SFSpeechRecognizer`, Windows WinRT `SpeechRecognizer`.
+  pub fn speech_recognition(&self) -> bool {
+    self.has(LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION)
   }
 }
 

@@ -1718,6 +1718,11 @@ class WebKitGTKBackend : public LaufeyBackend {
                             const laufey_common::WebViewPdfOptions& opts,
                             laufey_webview_capture_fn callback,
                             void* user_data) override;
+  int32_t WebViewSetMuted(uint32_t webview_id, bool muted) override;
+  int32_t WebViewIsMuted(uint32_t webview_id) override;
+  int32_t WebViewGetMediaState(uint32_t webview_id,
+                               laufey_webview_eval_fn callback,
+                               void* user_data) override;
 
   void HandleJsMessage(uint32_t window_id, const char* json);
   // The window's committed top-level origin, "" while a navigation is
@@ -2894,6 +2899,32 @@ int32_t WebKitGTKBackend::WebViewPrintToPdf(
   bool ran = gtk_invoke_sync([&] {
     status = laufey_child_webview_linux::PrintToPdf(webview_id, opts, callback,
                                                     user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewSetMuted(uint32_t webview_id, bool muted) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::SetMuted(webview_id, muted);
+  });
+  return status;
+}
+
+int32_t WebKitGTKBackend::WebViewIsMuted(uint32_t webview_id) {
+  int32_t res = -1;
+  gtk_invoke_sync(
+      [&] { res = laufey_child_webview_linux::IsMuted(webview_id); });
+  return res;
+}
+
+int32_t WebKitGTKBackend::WebViewGetMediaState(uint32_t webview_id,
+                                               laufey_webview_eval_fn callback,
+                                               void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::GetMediaState(webview_id, callback,
+                                                       user_data);
   });
   return ran ? status : LAUFEY_WEBVIEW_FAILED;
 }

@@ -235,6 +235,21 @@ impl WebViewCapabilitiesEx {
   pub fn print_to_pdf(&self) -> bool {
     self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF)
   }
+  pub fn picture_in_picture(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE)
+  }
+  pub fn media_controls(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS)
+  }
+  pub fn media_session(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION)
+  }
+  pub fn cdp_native(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE)
+  }
+  pub fn extensions(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS)
+  }
 }
 
 /// Extended capabilities for child web views (API >= 69). Any thread.
@@ -416,6 +431,12 @@ pub enum WebViewEventKind {
   SecurityChanged,
   /// An interceptable certificate error occurred (API 69).
   CertError,
+  /// Media playback / audio / mute / PiP / Now Playing state changed (API 71).
+  MediaState,
+  /// A native Chrome DevTools Protocol event from the engine (API 71).
+  CdpEvent,
+  /// A browser extension action or permission event (API 71).
+  ExtensionEvent,
 }
 
 impl WebViewEventKind {
@@ -443,6 +464,11 @@ impl WebViewEventKind {
         WebViewEventKind::SecurityChanged
       }
       ffi::LAUFEY_WEBVIEW_EVENT_CERT_ERROR => WebViewEventKind::CertError,
+      ffi::LAUFEY_WEBVIEW_EVENT_MEDIA_STATE => WebViewEventKind::MediaState,
+      ffi::LAUFEY_WEBVIEW_EVENT_CDP_EVENT => WebViewEventKind::CdpEvent,
+      ffi::LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT => {
+        WebViewEventKind::ExtensionEvent
+      }
       _ => return None,
     })
   }
@@ -469,6 +495,9 @@ impl WebViewEventKind {
       WebViewEventKind::Responsive => "responsive",
       WebViewEventKind::SecurityChanged => "security-changed",
       WebViewEventKind::CertError => "certificate-error",
+      WebViewEventKind::MediaState => "media-state",
+      WebViewEventKind::CdpEvent => "cdp-event",
+      WebViewEventKind::ExtensionEvent => "extension-event",
     }
   }
 }
@@ -1145,6 +1174,166 @@ impl WebView {
     }
   }
 
+  /// Mute or unmute audio in this web view (API >= 71).
+  pub fn set_muted(&self, muted: bool) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_set_muted else {
+      return Err(WebViewError::Unsupported);
+    };
+    let status =
+      unsafe { f(api.backend_data, self.id, if muted { 1 } else { 0 }) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
+  /// Whether this web view is currently muted (API >= 71).
+  pub fn is_muted(&self) -> Result<bool, WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_is_muted else {
+      return Err(WebViewError::Unsupported);
+    };
+    let res = unsafe { f(api.backend_data, self.id) };
+    if res < 0 {
+      Err(WebViewError::Closed)
+    } else {
+      Ok(res != 0)
+    }
+  }
+
+  /// Toggle Picture-in-Picture on this web view (API >= 71). Callback receives
+  /// JSON `{"pip": bool}`.
+  pub fn toggle_pip<F>(&self, callback: F)
+  where
+    F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_toggle_pip else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not support Picture-in-Picture".into(),
+      }));
+      return;
+    };
+    let boxed: Box<EvalCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status =
+      unsafe { f(api.backend_data, self.id, Some(eval_trampoline), ud) };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_toggle_pip refused".into(),
+      }));
+    }
+  }
+
+  /// Query current media state of this web view (API >= 71).
+  pub fn get_media_state<F>(&self, callback: F)
+  where
+    F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_get_media_state else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not support web view media state".into(),
+      }));
+      return;
+    };
+    let boxed: Box<EvalCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status =
+      unsafe { f(api.backend_data, self.id, Some(eval_trampoline), ud) };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_get_media_state refused".into(),
+      }));
+    }
+  }
+
+  /// Send a native Chrome DevTools Protocol command to this web view
+  /// (WebView2 / CEF, API >= 71).
+  pub fn cdp_send<F>(&self, method: &str, params_json: &str, callback: F)
+  where
+    F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_cdp_send else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not support native CDP".into(),
+      }));
+      return;
+    };
+    let (Ok(method_c), Ok(params_c)) =
+      (CString::new(method), CString::new(params_json))
+    else {
+      callback(Err(WebViewFailure {
+        code: "invalid",
+        message: "method or params contain a NUL byte".into(),
+      }));
+      return;
+    };
+    let boxed: Box<EvalCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status = unsafe {
+      f(
+        api.backend_data,
+        self.id,
+        method_c.as_ptr(),
+        params_c.as_ptr(),
+        Some(eval_trampoline),
+        ud,
+      )
+    };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_cdp_send refused".into(),
+      }));
+    }
+  }
+
+  /// Subscribe to a native CDP event on this web view (API >= 71).
+  pub fn cdp_subscribe(&self, event_name: &str) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_cdp_subscribe else {
+      return Err(WebViewError::Unsupported);
+    };
+    let Ok(ev_c) = CString::new(event_name) else {
+      return Err(WebViewError::Invalid);
+    };
+    let status = unsafe { f(api.backend_data, self.id, ev_c.as_ptr()) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
+  /// Unsubscribe from a native CDP event on this web view (API >= 71).
+  pub fn cdp_unsubscribe(&self, event_name: &str) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_cdp_unsubscribe else {
+      return Err(WebViewError::Unsupported);
+    };
+    let Ok(ev_c) = CString::new(event_name) else {
+      return Err(WebViewError::Invalid);
+    };
+    let status = unsafe { f(api.backend_data, self.id, ev_c.as_ptr()) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
   /// Close it ([`WebViewEventKind::Closed`] follows). False when already
   /// closed.
   pub fn close(&self) -> bool {
@@ -1455,6 +1644,220 @@ pub fn webview_set_privacy_policy<F>(
       code: failure_code(status),
       message: "webview_set_privacy_policy refused".into(),
     }));
+  }
+}
+
+/// Loads an unpacked WebExtension directory `path` into `partition` (API >= 71).
+pub fn webview_extension_load<F>(partition: Option<&str>, path: &str, done: F)
+where
+  F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_extension_load else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support browser extensions".into(),
+    }));
+    return;
+  };
+  let (Ok(part_c), Ok(path_c)) =
+    (CString::new(partition.unwrap_or("")), CString::new(path))
+  else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition or path contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> = Box::new(Box::new(done));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      part_c.as_ptr(),
+      path_c.as_ptr(),
+      Some(eval_trampoline),
+      ud,
+    )
+  };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_extension_load refused".into(),
+    }));
+  }
+}
+
+/// Lists loaded WebExtensions in `partition` as JSON array (API >= 71).
+pub fn webview_extension_list<F>(partition: Option<&str>, done: F)
+where
+  F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_extension_list else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support browser extensions".into(),
+    }));
+    return;
+  };
+  let Ok(part_c) = CString::new(partition.unwrap_or("")) else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> = Box::new(Box::new(done));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status =
+    unsafe { f(api.backend_data, part_c.as_ptr(), Some(eval_trampoline), ud) };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_extension_list refused".into(),
+    }));
+  }
+}
+
+/// Enables or disables an extension by `extension_id` in `partition` (API >= 71).
+pub fn webview_extension_set_enabled<F>(
+  partition: Option<&str>,
+  extension_id: &str,
+  enabled: bool,
+  done: F,
+) where
+  F: FnOnce(Result<(), WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_extension_set_enabled else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support browser extensions".into(),
+    }));
+    return;
+  };
+  let (Ok(part_c), Ok(id_c)) = (
+    CString::new(partition.unwrap_or("")),
+    CString::new(extension_id),
+  ) else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition or extension id contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> =
+    Box::new(Box::new(move |res| done(res.map(|_| ()))));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      part_c.as_ptr(),
+      id_c.as_ptr(),
+      if enabled { 1 } else { 0 },
+      Some(eval_trampoline),
+      ud,
+    )
+  };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_extension_set_enabled refused".into(),
+    }));
+  }
+}
+
+/// Removes an extension by `extension_id` from `partition` (API >= 71).
+pub fn webview_extension_remove<F>(
+  partition: Option<&str>,
+  extension_id: &str,
+  done: F,
+) where
+  F: FnOnce(Result<(), WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_extension_remove else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support browser extensions".into(),
+    }));
+    return;
+  };
+  let (Ok(part_c), Ok(id_c)) = (
+    CString::new(partition.unwrap_or("")),
+    CString::new(extension_id),
+  ) else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition or extension id contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> =
+    Box::new(Box::new(move |res| done(res.map(|_| ()))));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      part_c.as_ptr(),
+      id_c.as_ptr(),
+      Some(eval_trampoline),
+      ud,
+    )
+  };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_extension_remove refused".into(),
+    }));
+  }
+}
+
+/// Opens an extension's action popup anchored to `webview_id` (API >= 71).
+pub fn webview_extension_open_popup(
+  partition: Option<&str>,
+  extension_id: &str,
+  webview_id: u32,
+) -> Result<(), WebViewError> {
+  let api = api();
+  let Some(f) = api.webview_extension_open_popup else {
+    return Err(WebViewError::Unsupported);
+  };
+  let (Ok(part_c), Ok(id_c)) = (
+    CString::new(partition.unwrap_or("")),
+    CString::new(extension_id),
+  ) else {
+    return Err(WebViewError::Invalid);
+  };
+  let status =
+    unsafe { f(api.backend_data, part_c.as_ptr(), id_c.as_ptr(), webview_id) };
+  if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
+  }
+}
+
+/// Answers a pending extension permission prompt `request_id` (API >= 71).
+pub fn webview_extension_respond_permission(
+  request_id: u64,
+  allow: bool,
+) -> Result<(), WebViewError> {
+  let api = api();
+  let Some(f) = api.webview_extension_respond_permission else {
+    return Err(WebViewError::Unsupported);
+  };
+  let status =
+    unsafe { f(api.backend_data, request_id, if allow { 1 } else { 0 }) };
+  if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
   }
 }
 
