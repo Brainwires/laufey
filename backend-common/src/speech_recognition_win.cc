@@ -88,15 +88,15 @@ std::string JsonEscape(const std::string& s) {
   return out;
 }
 
-template <typename TResult>
-HRESULT AwaitOperation(WF::IAsyncOperation<TResult>* op, TResult* out) {
+template <typename TOp, typename TOut>
+HRESULT AwaitOperation(WF::IAsyncOperation<TOp>* op, TOut* out) {
   if (!op)
     return E_POINTER;
   HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!ev)
     return E_OUTOFMEMORY;
-  auto handler = Callback<WF::IAsyncOperationCompletedHandler<TResult>>(
-      [ev](WF::IAsyncOperation<TResult>*, WF::AsyncStatus) -> HRESULT {
+  auto handler = Callback<WF::IAsyncOperationCompletedHandler<TOp>>(
+      [ev](WF::IAsyncOperation<TOp>*, WF::AsyncStatus) -> HRESULT {
         SetEvent(ev);
         return S_OK;
       });
@@ -281,7 +281,7 @@ void RunSession(uint64_t gen, std::string lang, bool interim_results,
       WSR::SpeechContinuousRecognitionSession*,
       WSR::SpeechContinuousRecognitionResultGeneratedEventArgs*>>(
       [gen](WSR::ISpeechContinuousRecognitionSession*,
-            WSR::SpeechContinuousRecognitionResultGeneratedEventArgs* args)
+            WSR::ISpeechContinuousRecognitionResultGeneratedEventArgs* args)
           -> HRESULT {
         if (!args)
           return S_OK;
