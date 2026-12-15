@@ -4344,10 +4344,11 @@ struct laufey_backend_api {
   // --- OS-attached child windows (API >= 70) ---------------------------------
   //
   // Creates a new window attached to `parent_window_id` as an OS child / owned
-  // window ordered immediately above the parent (LAUFEY_WINDOW_CAP_CHILD_WINDOW).
-  // `flags` is the same LAUFEY_WINDOW_FLAG_* bitmask as create_window_ex.
-  // Returns the new window's ID (> 0), or 0 if `parent_window_id` is unknown /
-  // closed or child windows are unsupported on this backend.
+  // window ordered immediately above the parent
+  // (LAUFEY_WINDOW_CAP_CHILD_WINDOW). `flags` is the same LAUFEY_WINDOW_FLAG_*
+  // bitmask as create_window_ex. Returns the new window's ID (> 0), or 0 if
+  // `parent_window_id` is unknown / closed or child windows are unsupported on
+  // this backend.
   uint32_t (*create_child_window)(void* backend_data, uint32_t parent_window_id,
                                   uint32_t flags);
 };
