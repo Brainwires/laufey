@@ -75,6 +75,8 @@ pub const LAUFEY_WINDOW_CAP_POINTER_STATE: u32 = 1 << 26;
 // API 62: set_window_backdrop_ex's vibrancy state and exact corner radius.
 pub const LAUFEY_WINDOW_CAP_VIBRANCY_STATE: u32 = 1 << 27;
 pub const LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS: u32 = 1 << 28;
+// API 70: OS-attached child / owned windows ordered above a parent window.
+pub const LAUFEY_WINDOW_CAP_CHILD_WINDOW: u32 = 1 << 29;
 
 pub const LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW: c_int = 0;
 pub const LAUFEY_VIBRANCY_STATE_ACTIVE: c_int = 1;
@@ -535,6 +537,11 @@ impl WindowCapabilities {
   /// [`pointer_state`] answers (API 60): macOS, Windows, Linux on X11.
   pub fn pointer_state(&self) -> bool {
     self.has(LAUFEY_WINDOW_CAP_POINTER_STATE)
+  }
+  /// OS-attached child windows (`WindowOptions::parent`, API 70) work with
+  /// z-ordering above the parent and positioning: macOS, Windows, Linux on X11.
+  pub fn child_window(&self) -> bool {
+    self.has(LAUFEY_WINDOW_CAP_CHILD_WINDOW)
   }
 }
 
@@ -1258,6 +1265,14 @@ mod tests {
       bits: LAUFEY_WINDOW_CAP_TITLE_HIDDEN,
     };
     assert!(caps.title_hidden() && !caps.toolbar_style());
+    assert_eq!(
+      LAUFEY_WINDOW_CAP_CHILD_WINDOW,
+      ffi::LAUFEY_WINDOW_CAP_CHILD_WINDOW
+    );
+    let child_caps = WindowCapabilities {
+      bits: LAUFEY_WINDOW_CAP_CHILD_WINDOW,
+    };
+    assert!(child_caps.child_window() && !caps.child_window());
   }
 
   static TITLE_CALLS: Mutex<Vec<(&'static str, u32, c_int)>> =

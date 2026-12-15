@@ -444,6 +444,14 @@ class LaufeyBackend {
                               uint32_t /*flags*/) {
     CreateWindow(window_id, width, height);
   }
+  // Create a window attached to `parent_window_id` as an OS child / owned
+  // window ordered immediately above the parent (API 70). Returns false if
+  // `parent_window_id` is unknown / closed or unsupported on this backend.
+  virtual bool CreateChildWindow(uint32_t /*window_id*/,
+                                 uint32_t /*parent_window_id*/, int /*width*/,
+                                 int /*height*/, uint32_t /*flags*/) {
+    return false;
+  }
   virtual void CloseWindow(uint32_t window_id) = 0;
 
   // Per-window operations

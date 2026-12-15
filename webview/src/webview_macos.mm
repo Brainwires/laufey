@@ -87,6 +87,11 @@ struct MacWindowState {
   // (laufey_hidden_window_mac.h): an unthrottled window that didn't ask for
   // LAUFEY_WINDOW_FLAG_MACOS_HIDDEN_ORDER_OUT.
   bool hide_invisibly = false;
+  // OS-attached parent window ID (API 70, 0 = top-level).
+  uint32_t parent_window_id = 0;
+  // Set once the app explicitly calls SetAlwaysOnTop / SetWindowLevel on this
+  // window; until then, an attached child inherits its parent's window level.
+  bool has_explicit_level = false;
 };
 
 static bool ApplyBackgroundThrottling(WKPreferences* preferences,
@@ -100,6 +105,8 @@ class WKWebViewBackend : public LaufeyBackend {
   void CreateWindow(uint32_t window_id, int width, int height) override;
   void CreateWindowEx(uint32_t window_id, int width, int height,
                       uint32_t flags) override;
+  bool CreateChildWindow(uint32_t window_id, uint32_t parent_window_id,
+                         int width, int height, uint32_t flags) override;
   void CloseWindow(uint32_t window_id) override;
 
   void Navigate(uint32_t window_id, const std::string& url) override;
@@ -568,6 +575,13 @@ class WKWebViewBackend : public LaufeyBackend {
   uint64_t devtools_close_watches_ = 0;
   void WatchDevToolsClose(uint32_t window_id, uint64_t watch);
   void RemoveWindowState(uint32_t window_id);
+  void CreateWindowOnMain(uint32_t window_id, uint32_t parent_window_id,
+                          NSWindow* parent_win, int width, int height,
+                          uint32_t flags);
+  void CollectAndDetachChildrenLocked(
+      uint32_t parent_id, NSWindow* parent_win,
+      std::vector<std::pair<uint32_t, NSWindow*>>* out);
+  void PropagateLevelToChildrenLocked(uint32_t parent_id, NSWindow* parent_win);
   void InstallGlobalMonitors();
   void RemoveGlobalMonitors();
   // Install / remove the other-app (forwarding) monitors depending on
@@ -2025,14 +2039,65 @@ void WKWebViewBackend::RemoveWindowState(uint32_t window_id) {
   windows_.erase(it);
 }
 
+void WKWebViewBackend::CollectAndDetachChildrenLocked(
+    uint32_t parent_id, NSWindow* parent_win,
+    std::vector<std::pair<uint32_t, NSWindow*>>* out) {
+  std::vector<uint32_t> child_ids;
+  for (auto& [cid, st] : windows_) {
+    if (st.parent_window_id == parent_id)
+      child_ids.push_back(cid);
+  }
+  for (uint32_t cid : child_ids) {
+    auto it = windows_.find(cid);
+    if (it == windows_.end())
+      continue;
+    NSWindow* child_win = it->second.window;
+    if (child_win) {
+      if (NSWindow* attached_parent = [child_win parentWindow])
+        [attached_parent removeChildWindow:child_win];
+      else if (parent_win)
+        [parent_win removeChildWindow:child_win];
+    }
+    // Recursively detach any grandchildren too.
+    CollectAndDetachChildrenLocked(cid, child_win, out);
+    RemoveWindowState(cid);
+    if (child_win)
+      out->push_back({cid, child_win});
+  }
+}
+
+void WKWebViewBackend::PropagateLevelToChildrenLocked(uint32_t parent_id,
+                                                      NSWindow* parent_win) {
+  if (!parent_win)
+    return;
+  NSWindowLevel level = [parent_win level];
+  for (auto& [cid, st] : windows_) {
+    if (st.parent_window_id != parent_id || st.has_explicit_level || !st.window)
+      continue;
+    [st.window setLevel:level];
+    if ([st.window parentWindow] == parent_win) {
+      [st.window orderWindow:NSWindowAbove
+                  relativeTo:[parent_win windowNumber]];
+    }
+    PropagateLevelToChildrenLocked(cid, st.window);
+  }
+}
+
 void WKWebViewBackend::OnWindowClosedByUser(uint32_t window_id) {
   // Main thread (AppKit delivers windowWillClose: there); safe to take the
   // lock and tear down state while the window finishes closing.
   NSWindow* win = nil;
+  std::vector<std::pair<uint32_t, NSWindow*>> closed_children;
   {
     std::lock_guard<std::mutex> lock(windows_mutex_);
-    if (auto* state = GetWindow(window_id))
+    if (auto* state = GetWindow(window_id)) {
       win = state->window;
+      if (win) {
+        if (NSWindow* parent_win = [win parentWindow])
+          [parent_win removeChildWindow:win];
+      }
+    }
+    CollectAndDetachChildrenLocked(window_id, win, &closed_children);
     RemoveWindowState(window_id);
   }
   // A microphone / camera request it waits on is refused (outside the lock).
@@ -2044,6 +2109,14 @@ void WKWebViewBackend::OnWindowClosedByUser(uint32_t window_id) {
     laufey_common::PasskeyWindowClosing((__bridge const void*)win);
     // So does an auth session sheet (`cancelled`).
     laufey_common::AuthSessionWindowClosing((__bridge const void*)win);
+  }
+  for (auto& [cid, child_win] : closed_children) {
+    laufey_common::MediaCaptureRequests::Instance().ForgetWindow(cid);
+    laufey_common::WillNavigateRequests::Instance().ForgetWindow(cid);
+    laufey_common::PasskeyWindowClosing((__bridge const void*)child_win);
+    laufey_common::AuthSessionWindowClosing((__bridge const void*)child_win);
+    laufey_common::MacForgetInvisibleHide((__bridge void*)child_win);
+    [child_win close];
   }
 }
 
@@ -2293,386 +2366,444 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
   }
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      InstallGlobalMonitors();
-
-      bool frameless = (flags & LAUFEY_WINDOW_FLAG_FRAMELESS) != 0;
-      bool no_activate = (flags & LAUFEY_WINDOW_FLAG_NO_ACTIVATE) != 0;
-      bool transparent = (flags & LAUFEY_WINDOW_FLAG_TRANSPARENT) != 0;
-      // Ignored on a frameless window, which has no title bar to begin with.
-      bool transparent_titlebar =
-          !frameless && (flags & LAUFEY_WINDOW_FLAG_TRANSPARENT_TITLEBAR) != 0;
-
-      NSRect frame = NSMakeRect(0, 0, width, height);
-      NSWindowStyleMask style = NSWindowStyleMaskClosable |
-                                NSWindowStyleMaskMiniaturizable |
-                                NSWindowStyleMaskResizable;
-      if (frameless) {
-        // Drop the title bar and standard chrome; borderless content area.
-        style = NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable;
-      } else {
-        style |= NSWindowStyleMaskTitled;
-      }
-      if (transparent_titlebar) {
-        // Let the content view extend the full height of the window, up under
-        // the title bar (made transparent below).
-        style |= NSWindowStyleMaskFullSizeContentView;
-      }
-
-      NSWindow* window;
-      if (no_activate) {
-        // A real non-activating NSPanel floats above normal windows and can
-        // take key focus without activating the app — the native menu-bar /
-        // tray popover behavior.
-        style |= NSWindowStyleMaskNonactivatingPanel;
-        NSPanel* panel =
-            [[LaufeyPanel alloc] initWithContentRect:frame
-                                           styleMask:style
-                                             backing:NSBackingStoreBuffered
-                                               defer:NO];
-        [panel setBecomesKeyOnlyIfNeeded:YES];
-        [panel setFloatingPanel:YES];
-        [panel setHidesOnDeactivate:NO];
-        [panel setLevel:NSPopUpMenuWindowLevel];
-        [panel
-            setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                  NSWindowCollectionBehaviorTransient |
-                                  NSWindowCollectionBehaviorIgnoresCycle];
-        window = panel;
-      } else if (frameless) {
-        // Borderless windows must be told they can become key/main, otherwise
-        // they receive no keyboard or mouse input (see LaufeyKeyableWindow).
-        window = [[LaufeyKeyableWindow alloc]
-            initWithContentRect:frame
-                      styleMask:style
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-      } else {
-        window = [[NSWindow alloc] initWithContentRect:frame
-                                             styleMask:style
-                                               backing:NSBackingStoreBuffered
-                                                 defer:NO];
-      }
-      // Under ARC this object's lifetime is owned entirely by our strong
-      // references (the windows_ map, the local `win` in CloseWindow, and the
-      // event-monitor / notification blocks that capture it). AppKit's legacy
-      // default is releasedWhenClosed == YES, which makes `[window close]`
-      // perform an *extra* release that ARC never balances. That over-release
-      // deallocates the window while it is still referenced, and the stale
-      // pointer is drained on the next main-thread autorelease-pool cleanup —
-      // an EXC_BAD_ACCESS (freed 0xa1a1a1a1 pattern) seconds after the window
-      // closes. Opt out so ARC is the sole owner of the window's lifetime.
-      [window setReleasedWhenClosed:NO];
-
-      if (transparent_titlebar) {
-        // Hidden/inset title bar (Electron `titleBarStyle: 'hidden'`): the web
-        // content fills the whole window, including the strip behind the title
-        // bar, which is made transparent with its text hidden so the standard
-        // traffic-light buttons float over the page. The app insets its own UI
-        // to clear the buttons. Mirrors the CEF backend's transparent-titlebar
-        // path (ConfigureNSWindowTransparentTitlebarForCefHandle).
-        window.titlebarAppearsTransparent = YES;
-        window.titleVisibility = NSWindowTitleHidden;
-      }
-
-      [window center];
-
-      LaufeyWindowDelegate* delegate = [[LaufeyWindowDelegate alloc] init];
-      delegate.backend = this;
-      delegate.windowId = window_id;
-      [window setDelegate:delegate];
-
-      LaufeyScriptMessageHandler* handler =
-          [[LaufeyScriptMessageHandler alloc] init];
-      handler.backend = this;
-      handler.windowId = window_id;
-
-      WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
-      if (WKWebsiteDataStore* store = LaufeyWebsiteDataStore()) {
-        config.websiteDataStore = store;
-      }
-      // window.open() without a user gesture is blocked by WebKit (the
-      // default on macOS lets a page open windows at will), so the
-      // createWebView hook only sees requests a user action started.
-      config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
-      // A window that is not on screen (created hidden, hidden, minimized,
-      // covered) keeps running its page, throttled unless its flags say
-      // otherwise (API 51). WKWebView's own default on macOS 14+ is Suspend,
-      // which froze the page of a window created hidden about a second after
-      // it loaded: its timers, the runtime's events and its sockets stopped
-      // until the window showed. WebKit reads the policy when it sets the
-      // page up (a change on a live page has no effect), hence a creation
-      // flag.
-      ApplyBackgroundThrottling(
-          config.preferences,
-          laufey_common::BackgroundThrottlingFromFlags(flags));
-      // Test hook: WebKit's stand-in capture devices, so the e2e battery's
-      // getUserMedia has a microphone and camera on a machine without one
-      // (laufey_media_capture.h). An SPI preference: KVC, guarded.
-      if (laufey_common::MockCaptureDevicesForTests()) {
-        @try {
-          [config.preferences setValue:@YES
-                                forKey:@"mockCaptureDevicesEnabled"];
-        } @catch (NSException* e) {
-          std::cerr << "laufey: test hook: mockCaptureDevicesEnabled: "
-                    << e.reason.UTF8String << std::endl;
-        }
-        // What the engine reads back, for the e2e log (once per process).
-        static bool logged = false;
-        if (!logged) {
-          logged = true;
-          for (NSString* key in @[
-                 @"mockCaptureDevicesEnabled", @"mediaDevicesEnabled",
-                 @"mediaStreamEnabled", @"peerConnectionEnabled"
-               ]) {
-            NSString* value = @"(no such preference)";
-            @try {
-              value = [[config.preferences valueForKey:key] description];
-            } @catch (NSException*) {
-            }
-            std::cerr << "laufey: test hook: WKPreferences " << key.UTF8String
-                      << " = " << (value ? value.UTF8String : "nil")
-                      << std::endl;
-          }
-        }
-      }
-      [config.userContentController addScriptMessageHandler:handler
-                                                       name:@"laufey"];
-
-      // Install the in-process scheme handler for "app" and for every scheme
-      // the embedder registered through register_scheme_handler (must be set
-      // on the configuration before the WKWebView is created, which is why a
-      // scheme has to be registered before its first window). One handler
-      // serves them all: requests are bridged into the runtime's memory
-      // transport, which dispatches on the URL; if no runtime handler is
-      // registered the exchange is finished immediately. WKWebView treats
-      // handled schemes as secure contexts with `<scheme>://<host>` origins,
-      // so nothing else is needed for them to behave like https origins.
-      LaufeyURLSchemeHandler* schemeHandler =
-          [[LaufeyURLSchemeHandler alloc] init];
-      schemeHandler.windowId = window_id;
-      for (const std::string& scheme :
-           laufey_common::SchemeRegistry::GetInstance()->Snapshot()) {
-        NSString* name = @(scheme.c_str());
-        // WebKit owns http/https/file/data/... and -setURLSchemeHandler:
-        // raises for them; skip rather than crash on a bad registration.
-        if ([WKWebView handlesURLScheme:name]) {
-          std::cerr << "laufey: scheme \"" << scheme
-                    << "\" is handled natively by WebKit; not installing the "
-                       "in-process handler for it"
-                    << std::endl;
-          continue;
-        }
-        [config setURLSchemeHandler:schemeHandler forURLScheme:name];
-      }
-      any_window_created_.store(true);
-
-      std::string initScript =
-          BuildInitScript(RuntimeLoader::GetInstance()->GetJsNamespace(),
-                          "window.webkit.messageHandlers.laufey.postMessage({\n"
-                          "            callId: callId,\n"
-                          "            method: path.join('.'),\n"
-                          "            args: processedArgs\n"
-                          "          });",
-                          "", RuntimeLoader::GetInstance()->BridgeGuardJs());
-      WKUserScript* script = [[WKUserScript alloc]
-            initWithSource:[NSString stringWithUTF8String:initScript.c_str()]
-             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-          forMainFrameOnly:YES];
-      [config.userContentController addUserScript:script];
-
-      // DevTools (API 40): on unless the app launched with
-      // LAUFEY_INSPECTABLE=0 / "inspectable": false. `inspectable` (macOS
-      // 13.3+, set below) governs Safari's Web Inspector and the context
-      // menu's Inspect Element; developerExtrasEnabled (read when the web
-      // view is created) is the switch before 13.3.
-      const bool inspectable = laufey_common::LaunchInspectable();
-      @try {
-        [config.preferences setValue:@(inspectable)
-                              forKey:@"developerExtrasEnabled"];
-      } @catch (NSException*) {
-      }
-      LaufeyWebView* webview = [[LaufeyWebView alloc] initWithFrame:frame
-                                                      configuration:config];
-      webview.laufeyWindowId = window_id;
-      // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
-      laufey_webauthn_mac::Attach((__bridge void*)webview, window_id, 0);
-      // The autofill hook (API 67; autofill_bridge_mac.h): no partition.
-      laufey_autofill_mac::Attach((__bridge void*)webview, window_id, 0,
-                                  nullptr);
-      // FedCM, the browser role (API 68; fedcm_bridge_mac.h): no partition.
-      laufey_fedcm_mac::Attach((__bridge void*)webview, window_id, 0, nullptr);
-      // BackgroundThrottling::None: WebKit takes a page whose window is not
-      // on screen (ordered out, minimized, covered) for an occluded one and
-      // throttles it whatever the scheduling policy says; with occlusion
-      // detection off the view counts as visible while it is in a window, so
-      // the page keeps its timers and rendering. WebKit SPI
-      // (WKWebViewPrivate, as WebKitTestRunner uses it), asked for by
-      // selector.
-      if (laufey_common::BackgroundThrottlingFromFlags(flags) ==
-          LAUFEY_BACKGROUND_THROTTLING_NONE) {
-        SEL occlusion =
-            NSSelectorFromString(@"_setWindowOcclusionDetectionEnabled:");
-        if ([webview respondsToSelector:occlusion])
-          ((void (*)(id, SEL, BOOL))objc_msgSend)(webview, occlusion, NO);
-      }
-      if ([webview respondsToSelector:@selector(setInspectable:)]) {
-        [webview setInspectable:inspectable];
-      }
-      LaufeyUIDelegate* uiDelegate = [[LaufeyUIDelegate alloc] init];
-      webview.UIDelegate = uiDelegate;
-      LaufeyNavigationDelegate* navDelegate =
-          [[LaufeyNavigationDelegate alloc] init];
-      navDelegate.windowId = window_id;
-      navDelegate.backend = this;
-      webview.navigationDelegate = navDelegate;
-
-      if (transparent) {
-        // Make the window non-opaque with a clear backdrop and stop the
-        // WKWebView from painting its own opaque background, so any region the
-        // page leaves transparent shows whatever is behind the window.
-        [window setOpaque:NO];
-        [window setBackgroundColor:[NSColor clearColor]];
-        // `drawsBackground` is an undocumented but long-stable WKWebView
-        // property; KVC keeps us off the private @interface.
-        @try {
-          [webview setValue:@NO forKey:@"drawsBackground"];
-        } @catch (NSException*) {
-          // Older/newer WebKit without the key: fall back to a clear layer.
-        }
-      }
-
-      [window setContentView:webview];
-      // Route input into the web content once the window becomes key.
-      [window makeFirstResponder:webview];
-
-      RegisterNSWindow(window, window_id);
-      // Window-state events and the normal-bounds tracker (API 38).
-      laufey_common::MacWatchWindowState((__bridge void*)window, window_id);
-      if (transparent_titlebar) {
-        laufey_common::MacNoteTitlebarStyle((__bridge void*)window,
-                                            LAUFEY_TITLEBAR_HIDDEN);
-      }
-
-      // Per-window notification observers
-      id focus_obs = [[NSNotificationCenter defaultCenter]
-          addObserverForName:NSWindowDidBecomeKeyNotification
-                      object:window
-                       queue:nil
-                  usingBlock:^(NSNotification*) {
-                    RuntimeLoader::GetInstance()->DispatchFocusedEvent(
-                        window_id, 1);
-                    // Swap to this window's menu
-                    std::lock_guard<std::mutex> lock(windows_mutex_);
-                    auto* state = GetWindow(window_id);
-                    if (state && state->menu) {
-                      [NSApp setMainMenu:state->menu];
-                    } else if (g_app_menu) {
-                      // No menu of its own: the app's (API 56).
-                      [NSApp setMainMenu:g_app_menu];
-                    }
-                  }];
-
-      id blur_obs = [[NSNotificationCenter defaultCenter]
-          addObserverForName:NSWindowDidResignKeyNotification
-                      object:window
-                       queue:nil
-                  usingBlock:^(NSNotification*) {
-                    RuntimeLoader::GetInstance()->DispatchFocusedEvent(
-                        window_id, 0);
-                    // The app's menu (API 56) until a window with its own
-                    // becomes key: what the bar shows with no window key.
-                    if (g_app_menu)
-                      [NSApp setMainMenu:g_app_menu];
-                  }];
-
-      id resize_obs = [[NSNotificationCenter defaultCenter]
-          addObserverForName:NSWindowDidResizeNotification
-                      object:window
-                       queue:nil
-                  usingBlock:^(NSNotification* note) {
-                    NSWindow* w = [note object];
-                    if (w) {
-                      NSRect f = [[w contentView] frame];
-                      RuntimeLoader::GetInstance()->DispatchResizeEvent(
-                          window_id, (int)f.size.width, (int)f.size.height);
-                    }
-                  }];
-
-      id move_obs = [[NSNotificationCenter defaultCenter]
-          addObserverForName:NSWindowDidMoveNotification
-                      object:window
-                       queue:nil
-                  usingBlock:^(NSNotification* note) {
-                    NSWindow* w = [note object];
-                    if (w) {
-                      // Report top-left global coordinates, matching the
-                      // convention SetWindowPosition/GetWindowPosition use —
-                      // the raw Cocoa bottom-left origin previously leaked
-                      // through here (denoland/deno#36119).
-                      NSRect f = [w frame];
-                      NSScreen* primary = [[NSScreen screens] firstObject];
-                      CGFloat screenH = primary ? primary.frame.size.height : 0;
-                      RuntimeLoader::GetInstance()->DispatchMoveEvent(
-                          window_id, (int)f.origin.x,
-                          (int)(screenH - f.origin.y - f.size.height));
-                    }
-                  }];
-
-      LaufeyTitleObserver* titleObserver = [[LaufeyTitleObserver alloc] init];
-      titleObserver.window = window;
-      [webview addObserver:titleObserver
-                forKeyPath:@"title"
-                   options:NSKeyValueObservingOptionNew
-                   context:nil];
-
-      MacWindowState state;
-      state.window_id = window_id;
-      state.window = window;
-      state.webview = webview;
-      state.hide_invisibly = laufey_common::HidesInvisiblyFromFlags(flags);
-      state.message_handler = handler;
-      state.window_delegate = delegate;
-      state.ui_delegate = uiDelegate;
-      state.navigation_delegate = navDelegate;
-      state.focus_observer = focus_obs;
-      state.blur_observer = blur_obs;
-      state.resize_observer = resize_obs;
-      state.move_observer = move_obs;
-      state.title_observer = titleObserver;
-
-      {
-        std::lock_guard<std::mutex> lock(windows_mutex_);
-        windows_[window_id] = state;
-      }
-
-      bool hidden = (flags & LAUFEY_WINDOW_FLAG_HIDDEN) != 0;
-      if (hidden) {
-        // Leave the window unmapped; the embedder reveals it later (typically
-        // from a page-load handler) so the empty initial frame is never shown.
-        // An unthrottled one is ordered in, invisible, so its page runs at
-        // full rate before it is ever shown.
-        if (laufey_common::HidesInvisiblyFromFlags(flags))
-          laufey_common::MacHideInvisibly((__bridge void*)window);
-      } else if (no_activate) {
-        // Show without activating the app / stealing focus.
-        [window orderFrontRegardless];
-      } else {
-        laufey_common::MacRevealWindowAtLaunch((__bridge void*)window);
-      }
+      CreateWindowOnMain(window_id, 0, nil, width, height, flags);
     }
   });
+}
+
+bool WKWebViewBackend::CreateChildWindow(uint32_t window_id,
+                                         uint32_t parent_window_id, int width,
+                                         int height, uint32_t flags) {
+  if (parent_window_id == 0 || parent_window_id == window_id)
+    return false;
+  __block bool created = false;
+  bool ran = laufey_common::RunOnMainSync(^{
+    @autoreleasepool {
+      NSWindow* parent_win = nil;
+      {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        if (auto* parent = GetWindow(parent_window_id)) {
+          parent_win = parent->window;
+          background_throttling_[window_id] =
+              laufey_common::BackgroundThrottlingFromFlags(flags);
+          UpdateUnthrottledActivityLocked();
+        }
+      }
+      if (!parent_win)
+        return;
+      CreateWindowOnMain(window_id, parent_window_id, parent_win, width, height,
+                         flags);
+      created = true;
+    }
+  });
+  return ran && created;
+}
+
+void WKWebViewBackend::CreateWindowOnMain(uint32_t window_id,
+                                          uint32_t parent_window_id,
+                                          NSWindow* parent_win, int width,
+                                          int height, uint32_t flags) {
+  InstallGlobalMonitors();
+
+  bool frameless = (flags & LAUFEY_WINDOW_FLAG_FRAMELESS) != 0;
+  bool no_activate = (flags & LAUFEY_WINDOW_FLAG_NO_ACTIVATE) != 0;
+  bool transparent = (flags & LAUFEY_WINDOW_FLAG_TRANSPARENT) != 0;
+  // Ignored on a frameless window, which has no title bar to begin with.
+  bool transparent_titlebar =
+      !frameless && (flags & LAUFEY_WINDOW_FLAG_TRANSPARENT_TITLEBAR) != 0;
+
+  NSRect frame = NSMakeRect(0, 0, width, height);
+  NSWindowStyleMask style = NSWindowStyleMaskClosable |
+                            NSWindowStyleMaskMiniaturizable |
+                            NSWindowStyleMaskResizable;
+  if (frameless) {
+    // Drop the title bar and standard chrome; borderless content area.
+    style = NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable;
+  } else {
+    style |= NSWindowStyleMaskTitled;
+  }
+  if (transparent_titlebar) {
+    // Let the content view extend the full height of the window, up under
+    // the title bar (made transparent below).
+    style |= NSWindowStyleMaskFullSizeContentView;
+  }
+
+  NSWindow* window;
+  if (no_activate) {
+    // A real non-activating NSPanel can take key focus without activating
+    // the app. When attached to a parent window (API 70), it shares the
+    // parent's level and Space instead of floating globally above all apps.
+    style |= NSWindowStyleMaskNonactivatingPanel;
+    NSPanel* panel =
+        [[LaufeyPanel alloc] initWithContentRect:frame
+                                       styleMask:style
+                                         backing:NSBackingStoreBuffered
+                                           defer:NO];
+    [panel setBecomesKeyOnlyIfNeeded:YES];
+    [panel setHidesOnDeactivate:NO];
+    if (parent_win) {
+      [panel setFloatingPanel:NO];
+      [panel setLevel:[parent_win level]];
+      [panel setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                   NSWindowCollectionBehaviorIgnoresCycle];
+    } else {
+      [panel setFloatingPanel:YES];
+      [panel setLevel:NSPopUpMenuWindowLevel];
+      [panel setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorTransient |
+                                   NSWindowCollectionBehaviorIgnoresCycle];
+    }
+    window = panel;
+  } else if (frameless) {
+    // Borderless windows must be told they can become key/main, otherwise
+    // they receive no keyboard or mouse input (see LaufeyKeyableWindow).
+    window =
+        [[LaufeyKeyableWindow alloc] initWithContentRect:frame
+                                               styleMask:style
+                                                 backing:NSBackingStoreBuffered
+                                                   defer:NO];
+    if (parent_win) {
+      [window setLevel:[parent_win level]];
+      [window setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorIgnoresCycle];
+    }
+  } else {
+    window = [[NSWindow alloc] initWithContentRect:frame
+                                         styleMask:style
+                                           backing:NSBackingStoreBuffered
+                                             defer:NO];
+    if (parent_win) {
+      [window setLevel:[parent_win level]];
+      [window setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorIgnoresCycle];
+    }
+  }
+  // Under ARC this object's lifetime is owned entirely by our strong
+  // references (the windows_ map, the local `win` in CloseWindow, and the
+  // event-monitor / notification blocks that capture it). AppKit's legacy
+  // default is releasedWhenClosed == YES, which makes `[window close]`
+  // perform an *extra* release that ARC never balances. That over-release
+  // deallocates the window while it is still referenced, and the stale
+  // pointer is drained on the next main-thread autorelease-pool cleanup —
+  // an EXC_BAD_ACCESS (freed 0xa1a1a1a1 pattern) seconds after the window
+  // closes. Opt out so ARC is the sole owner of the window's lifetime.
+  [window setReleasedWhenClosed:NO];
+
+  if (transparent_titlebar) {
+    // Hidden/inset title bar (Electron `titleBarStyle: 'hidden'`): the web
+    // content fills the whole window, including the strip behind the title
+    // bar, which is made transparent with its text hidden so the standard
+    // traffic-light buttons float over the page. The app insets its own UI
+    // to clear the buttons. Mirrors the CEF backend's transparent-titlebar
+    // path (ConfigureNSWindowTransparentTitlebarForCefHandle).
+    window.titlebarAppearsTransparent = YES;
+    window.titleVisibility = NSWindowTitleHidden;
+  }
+
+  [window center];
+
+  LaufeyWindowDelegate* delegate = [[LaufeyWindowDelegate alloc] init];
+  delegate.backend = this;
+  delegate.windowId = window_id;
+  [window setDelegate:delegate];
+
+  LaufeyScriptMessageHandler* handler =
+      [[LaufeyScriptMessageHandler alloc] init];
+  handler.backend = this;
+  handler.windowId = window_id;
+
+  WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
+  if (WKWebsiteDataStore* store = LaufeyWebsiteDataStore()) {
+    config.websiteDataStore = store;
+  }
+  // window.open() without a user gesture is blocked by WebKit (the
+  // default on macOS lets a page open windows at will), so the
+  // createWebView hook only sees requests a user action started.
+  config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+  // A window that is not on screen (created hidden, hidden, minimized,
+  // covered) keeps running its page, throttled unless its flags say
+  // otherwise (API 51). WKWebView's own default on macOS 14+ is Suspend,
+  // which froze the page of a window created hidden about a second after
+  // it loaded: its timers, the runtime's events and its sockets stopped
+  // until the window showed. WebKit reads the policy when it sets the
+  // page up (a change on a live page has no effect), hence a creation
+  // flag.
+  ApplyBackgroundThrottling(
+      config.preferences, laufey_common::BackgroundThrottlingFromFlags(flags));
+  // Test hook: WebKit's stand-in capture devices, so the e2e battery's
+  // getUserMedia has a microphone and camera on a machine without one
+  // (laufey_media_capture.h). An SPI preference: KVC, guarded.
+  if (laufey_common::MockCaptureDevicesForTests()) {
+    @try {
+      [config.preferences setValue:@YES forKey:@"mockCaptureDevicesEnabled"];
+    } @catch (NSException* e) {
+      std::cerr << "laufey: test hook: mockCaptureDevicesEnabled: "
+                << e.reason.UTF8String << std::endl;
+    }
+    // What the engine reads back, for the e2e log (once per process).
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      for (NSString* key in @[
+             @"mockCaptureDevicesEnabled", @"mediaDevicesEnabled",
+             @"mediaStreamEnabled", @"peerConnectionEnabled"
+           ]) {
+        NSString* value = @"(no such preference)";
+        @try {
+          value = [[config.preferences valueForKey:key] description];
+        } @catch (NSException*) {
+        }
+        std::cerr << "laufey: test hook: WKPreferences " << key.UTF8String
+                  << " = " << (value ? value.UTF8String : "nil") << std::endl;
+      }
+    }
+  }
+  [config.userContentController addScriptMessageHandler:handler name:@"laufey"];
+
+  // Install the in-process scheme handler for "app" and for every scheme
+  // the embedder registered through register_scheme_handler (must be set
+  // on the configuration before the WKWebView is created, which is why a
+  // scheme has to be registered before its first window). One handler
+  // serves them all: requests are bridged into the runtime's memory
+  // transport, which dispatches on the URL; if no runtime handler is
+  // registered the exchange is finished immediately. WKWebView treats
+  // handled schemes as secure contexts with `<scheme>://<host>` origins,
+  // so nothing else is needed for them to behave like https origins.
+  LaufeyURLSchemeHandler* schemeHandler = [[LaufeyURLSchemeHandler alloc] init];
+  schemeHandler.windowId = window_id;
+  for (const std::string& scheme :
+       laufey_common::SchemeRegistry::GetInstance()->Snapshot()) {
+    NSString* name = @(scheme.c_str());
+    // WebKit owns http/https/file/data/... and -setURLSchemeHandler:
+    // raises for them; skip rather than crash on a bad registration.
+    if ([WKWebView handlesURLScheme:name]) {
+      std::cerr << "laufey: scheme \"" << scheme
+                << "\" is handled natively by WebKit; not installing the "
+                   "in-process handler for it"
+                << std::endl;
+      continue;
+    }
+    [config setURLSchemeHandler:schemeHandler forURLScheme:name];
+  }
+  any_window_created_.store(true);
+
+  std::string initScript =
+      BuildInitScript(RuntimeLoader::GetInstance()->GetJsNamespace(),
+                      "window.webkit.messageHandlers.laufey.postMessage({\n"
+                      "            callId: callId,\n"
+                      "            method: path.join('.'),\n"
+                      "            args: processedArgs\n"
+                      "          });",
+                      "", RuntimeLoader::GetInstance()->BridgeGuardJs());
+  WKUserScript* script = [[WKUserScript alloc]
+        initWithSource:[NSString stringWithUTF8String:initScript.c_str()]
+         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+      forMainFrameOnly:YES];
+  [config.userContentController addUserScript:script];
+
+  // DevTools (API 40): on unless the app launched with
+  // LAUFEY_INSPECTABLE=0 / "inspectable": false. `inspectable` (macOS
+  // 13.3+, set below) governs Safari's Web Inspector and the context
+  // menu's Inspect Element; developerExtrasEnabled (read when the web
+  // view is created) is the switch before 13.3.
+  const bool inspectable = laufey_common::LaunchInspectable();
+  @try {
+    [config.preferences setValue:@(inspectable)
+                          forKey:@"developerExtrasEnabled"];
+  } @catch (NSException*) {
+  }
+  LaufeyWebView* webview = [[LaufeyWebView alloc] initWithFrame:frame
+                                                  configuration:config];
+  webview.laufeyWindowId = window_id;
+  // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
+  laufey_webauthn_mac::Attach((__bridge void*)webview, window_id, 0);
+  // The autofill hook (API 67; autofill_bridge_mac.h): no partition.
+  laufey_autofill_mac::Attach((__bridge void*)webview, window_id, 0, nullptr);
+  // FedCM, the browser role (API 68; fedcm_bridge_mac.h): no partition.
+  laufey_fedcm_mac::Attach((__bridge void*)webview, window_id, 0, nullptr);
+  // BackgroundThrottling::None: WebKit takes a page whose window is not
+  // on screen (ordered out, minimized, covered) for an occluded one and
+  // throttles it whatever the scheduling policy says; with occlusion
+  // detection off the view counts as visible while it is in a window, so
+  // the page keeps its timers and rendering. WebKit SPI
+  // (WKWebViewPrivate, as WebKitTestRunner uses it), asked for by
+  // selector.
+  if (laufey_common::BackgroundThrottlingFromFlags(flags) ==
+      LAUFEY_BACKGROUND_THROTTLING_NONE) {
+    SEL occlusion =
+        NSSelectorFromString(@"_setWindowOcclusionDetectionEnabled:");
+    if ([webview respondsToSelector:occlusion])
+      ((void (*)(id, SEL, BOOL))objc_msgSend)(webview, occlusion, NO);
+  }
+  if ([webview respondsToSelector:@selector(setInspectable:)]) {
+    [webview setInspectable:inspectable];
+  }
+  LaufeyUIDelegate* uiDelegate = [[LaufeyUIDelegate alloc] init];
+  webview.UIDelegate = uiDelegate;
+  LaufeyNavigationDelegate* navDelegate =
+      [[LaufeyNavigationDelegate alloc] init];
+  navDelegate.windowId = window_id;
+  navDelegate.backend = this;
+  webview.navigationDelegate = navDelegate;
+
+  if (transparent) {
+    // Make the window non-opaque with a clear backdrop and stop the
+    // WKWebView from painting its own opaque background, so any region the
+    // page leaves transparent shows whatever is behind the window.
+    [window setOpaque:NO];
+    [window setBackgroundColor:[NSColor clearColor]];
+    // `drawsBackground` is an undocumented but long-stable WKWebView
+    // property; KVC keeps us off the private @interface.
+    @try {
+      [webview setValue:@NO forKey:@"drawsBackground"];
+    } @catch (NSException*) {
+      // Older/newer WebKit without the key: fall back to a clear layer.
+    }
+  }
+
+  [window setContentView:webview];
+  // Route input into the web content once the window becomes key.
+  [window makeFirstResponder:webview];
+
+  RegisterNSWindow(window, window_id);
+  // Window-state events and the normal-bounds tracker (API 38).
+  laufey_common::MacWatchWindowState((__bridge void*)window, window_id);
+  if (transparent_titlebar) {
+    laufey_common::MacNoteTitlebarStyle((__bridge void*)window,
+                                        LAUFEY_TITLEBAR_HIDDEN);
+  }
+
+  // Per-window notification observers
+  id focus_obs = [[NSNotificationCenter defaultCenter]
+      addObserverForName:NSWindowDidBecomeKeyNotification
+                  object:window
+                   queue:nil
+              usingBlock:^(NSNotification*) {
+                RuntimeLoader::GetInstance()->DispatchFocusedEvent(window_id,
+                                                                   1);
+                // Swap to this window's menu
+                std::lock_guard<std::mutex> lock(windows_mutex_);
+                auto* state = GetWindow(window_id);
+                if (state && state->menu) {
+                  [NSApp setMainMenu:state->menu];
+                } else if (g_app_menu) {
+                  // No menu of its own: the app's (API 56).
+                  [NSApp setMainMenu:g_app_menu];
+                }
+              }];
+
+  id blur_obs = [[NSNotificationCenter defaultCenter]
+      addObserverForName:NSWindowDidResignKeyNotification
+                  object:window
+                   queue:nil
+              usingBlock:^(NSNotification*) {
+                RuntimeLoader::GetInstance()->DispatchFocusedEvent(window_id,
+                                                                   0);
+                // The app's menu (API 56) until a window with its own
+                // becomes key: what the bar shows with no window key.
+                if (g_app_menu)
+                  [NSApp setMainMenu:g_app_menu];
+              }];
+
+  id resize_obs = [[NSNotificationCenter defaultCenter]
+      addObserverForName:NSWindowDidResizeNotification
+                  object:window
+                   queue:nil
+              usingBlock:^(NSNotification* note) {
+                NSWindow* w = [note object];
+                if (w) {
+                  NSRect f = [[w contentView] frame];
+                  RuntimeLoader::GetInstance()->DispatchResizeEvent(
+                      window_id, (int)f.size.width, (int)f.size.height);
+                }
+              }];
+
+  id move_obs = [[NSNotificationCenter defaultCenter]
+      addObserverForName:NSWindowDidMoveNotification
+                  object:window
+                   queue:nil
+              usingBlock:^(NSNotification* note) {
+                NSWindow* w = [note object];
+                if (w) {
+                  // Report top-left global coordinates, matching the
+                  // convention SetWindowPosition/GetWindowPosition use —
+                  // the raw Cocoa bottom-left origin previously leaked
+                  // through here (denoland/deno#36119).
+                  NSRect f = [w frame];
+                  NSScreen* primary = [[NSScreen screens] firstObject];
+                  CGFloat screenH = primary ? primary.frame.size.height : 0;
+                  RuntimeLoader::GetInstance()->DispatchMoveEvent(
+                      window_id, (int)f.origin.x,
+                      (int)(screenH - f.origin.y - f.size.height));
+                }
+              }];
+
+  LaufeyTitleObserver* titleObserver = [[LaufeyTitleObserver alloc] init];
+  titleObserver.window = window;
+  [webview addObserver:titleObserver
+            forKeyPath:@"title"
+               options:NSKeyValueObservingOptionNew
+               context:nil];
+
+  MacWindowState state;
+  state.window_id = window_id;
+  state.window = window;
+  state.webview = webview;
+  state.hide_invisibly = laufey_common::HidesInvisiblyFromFlags(flags);
+  state.parent_window_id = parent_window_id;
+  state.message_handler = handler;
+  state.window_delegate = delegate;
+  state.ui_delegate = uiDelegate;
+  state.navigation_delegate = navDelegate;
+  state.focus_observer = focus_obs;
+  state.blur_observer = blur_obs;
+  state.resize_observer = resize_obs;
+  state.move_observer = move_obs;
+  state.title_observer = titleObserver;
+
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    windows_[window_id] = state;
+  }
+
+  bool hidden = (flags & LAUFEY_WINDOW_FLAG_HIDDEN) != 0;
+  if (hidden) {
+    // Leave the window unmapped; the embedder reveals it later (typically
+    // from a page-load handler) so the empty initial frame is never shown.
+    // An unthrottled one is ordered in, invisible, so its page runs at
+    // full rate before it is ever shown.
+    if (laufey_common::HidesInvisiblyFromFlags(flags))
+      laufey_common::MacHideInvisibly((__bridge void*)window);
+  } else if (parent_win) {
+    // Attach above the parent window; shares the parent's level and Space
+    // without stealing focus when no_activate is set.
+    [parent_win addChildWindow:window ordered:NSWindowAbove];
+    if (!no_activate)
+      [window makeKeyAndOrderFront:nil];
+  } else if (no_activate) {
+    // Show without activating the app / stealing focus.
+    [window orderFrontRegardless];
+  } else {
+    laufey_common::MacRevealWindowAtLaunch((__bridge void*)window);
+  }
 }
 
 void WKWebViewBackend::CloseWindow(uint32_t window_id) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
       NSWindow* win = nil;
+      std::vector<std::pair<uint32_t, NSWindow*>> closed_children;
       {
         std::lock_guard<std::mutex> lock(windows_mutex_);
         auto it = windows_.find(window_id);
         if (it == windows_.end())
           return;
         win = it->second.window;
+        if (win) {
+          if (NSWindow* parent_win = [win parentWindow])
+            [parent_win removeChildWindow:win];
+        }
+        CollectAndDetachChildrenLocked(window_id, win, &closed_children);
         RemoveWindowState(window_id);
       }
       if (!win)
@@ -2683,6 +2814,15 @@ void WKWebViewBackend::CloseWindow(uint32_t window_id) {
       // Not restored first: that would show it for a moment.
       laufey_common::MacForgetInvisibleHide((__bridge void*)win);
       [win close];
+      for (auto& [cid, child_win] : closed_children) {
+        laufey_common::MediaCaptureRequests::Instance().ForgetWindow(cid);
+        laufey_common::WillNavigateRequests::Instance().ForgetWindow(cid);
+        laufey_common::PasskeyWindowClosing((__bridge const void*)child_win);
+        laufey_common::AuthSessionWindowClosing(
+            (__bridge const void*)child_win);
+        laufey_common::MacForgetInvisibleHide((__bridge void*)child_win);
+        [child_win close];
+      }
     }
   });
 }
@@ -3582,8 +3722,10 @@ void WKWebViewBackend::SetAlwaysOnTop(uint32_t window_id, bool always_on_top) {
       std::lock_guard<std::mutex> lock(windows_mutex_);
       auto* state = GetWindow(window_id);
       if (state) {
+        state->has_explicit_level = true;
         [state->window setLevel:always_on_top ? NSFloatingWindowLevel
                                               : NSNormalWindowLevel];
+        PropagateLevelToChildrenLocked(window_id, state->window);
       }
     }
   });
@@ -3708,14 +3850,13 @@ bool WKWebViewBackend::SetVisibleOnAllWorkspaces(uint32_t window_id,
 bool WKWebViewBackend::SetWindowLevel(uint32_t window_id, int32_t level) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      NSWindow* win = nil;
-      {
-        std::lock_guard<std::mutex> lock(windows_mutex_);
-        if (auto* state = GetWindow(window_id))
-          win = state->window;
+      std::lock_guard<std::mutex> lock(windows_mutex_);
+      auto* state = GetWindow(window_id);
+      if (state && state->window) {
+        state->has_explicit_level = true;
+        laufey_common::MacSetWindowLevel((__bridge void*)state->window, level);
+        PropagateLevelToChildrenLocked(window_id, state->window);
       }
-      if (win)
-        laufey_common::MacSetWindowLevel((__bridge void*)win, level);
     }
   });
   return true;
@@ -3992,18 +4133,35 @@ void WKWebViewBackend::Show(uint32_t window_id) {
     @autoreleasepool {
       NSWindow* win = nil;
       WKWebView* web = nil;
+      NSWindow* parent_win = nil;
+      bool explicit_level = false;
       {
         std::lock_guard<std::mutex> lock(windows_mutex_);
         auto* state = GetWindow(window_id);
         if (state) {
           win = state->window;
           web = state->webview;
+          explicit_level = state->has_explicit_level;
+          if (state->parent_window_id != 0) {
+            if (auto* parent = GetWindow(state->parent_window_id))
+              parent_win = parent->window;
+          }
         }
       }
       if (!win)
         return;
       laufey_common::MacRestoreFromInvisibleHide((__bridge void*)win);
-      if (laufey_common::MacIsNonActivatingWindow((__bridge void*)win)) {
+      if (parent_win) {
+        if (!explicit_level)
+          [win setLevel:[parent_win level]];
+        if ([win parentWindow] != parent_win) {
+          [parent_win addChildWindow:win ordered:NSWindowAbove];
+        } else {
+          [win orderWindow:NSWindowAbove relativeTo:[parent_win windowNumber]];
+        }
+        if (!laufey_common::MacIsNonActivatingWindow((__bridge void*)win))
+          [win makeKeyAndOrderFront:nil];
+      } else if (laufey_common::MacIsNonActivatingWindow((__bridge void*)win)) {
         // A non-activating panel never activates the app and never takes
         // the keyboard by being shown, as when it is created shown; focus()
         // is how it becomes key.
@@ -4040,6 +4198,8 @@ void WKWebViewBackend::Hide(uint32_t window_id) {
       // one, and every other, is ordered out.
       if (invisibly && laufey_common::MacHideInvisibly((__bridge void*)win))
         return;
+      if (NSWindow* parent_win = [win parentWindow])
+        [parent_win removeChildWindow:win];
       [win orderOut:nil];
     }
   });
@@ -4050,17 +4210,30 @@ void WKWebViewBackend::Focus(uint32_t window_id) {
     @autoreleasepool {
       NSWindow* win = nil;
       WKWebView* web = nil;
+      NSWindow* parent_win = nil;
+      bool explicit_level = false;
       {
         std::lock_guard<std::mutex> lock(windows_mutex_);
         auto* state = GetWindow(window_id);
         if (state) {
           win = state->window;
           web = state->webview;
+          explicit_level = state->has_explicit_level;
+          if (state->parent_window_id != 0) {
+            if (auto* parent = GetWindow(state->parent_window_id))
+              parent_win = parent->window;
+          }
         }
       }
       if (win) {
         // Focusing a hidden window shows it.
         laufey_common::MacRestoreFromInvisibleHide((__bridge void*)win);
+        if (parent_win) {
+          if (!explicit_level)
+            [win setLevel:[parent_win level]];
+          if ([win parentWindow] != parent_win)
+            [parent_win addChildWindow:win ordered:NSWindowAbove];
+        }
         // Activates ignoring other apps without touching the activation
         // policy: an Accessory app's window comes to the front and is key.
         laufey_common::MacFocusWindow((__bridge void*)win);
@@ -4601,7 +4774,9 @@ uint32_t WKWebViewBackend::WindowCapabilities() {
          LAUFEY_WINDOW_CAP_TITLE_HIDDEN |
          (laufey_common::MacToolbarStyleAvailable()
               ? LAUFEY_WINDOW_CAP_TOOLBAR_STYLE
-              : 0u);
+              : 0u) |
+         // API 70: NSWindow addChildWindow:ordered:NSWindowAbove.
+         LAUFEY_WINDOW_CAP_CHILD_WINDOW;
 }
 
 void WKWebViewBackend::SetWindowState(uint32_t window_id, int action) {

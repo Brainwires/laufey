@@ -4433,6 +4433,9 @@ void RuntimeLoader::InitializeBackendApi() {
 
   backend_api_.create_window = Backend_CreateWindow;
   backend_api_.create_window_ex = Backend_CreateWindowEx;
+  // API 70: CEF does not expose OS-attached child windows (window_capabilities
+  // leaves LAUFEY_WINDOW_CAP_CHILD_WINDOW unset).
+  backend_api_.create_child_window = nullptr;
   backend_api_.close_window = Backend_CloseWindow;
 
   backend_api_.navigate = Backend_Navigate;
