@@ -114,6 +114,7 @@ if(APPLE)
     src/quit_request_mac.mm
     src/message_dialog_mac.mm
     src/speech_mac.mm
+    src/speech_recognition_mac.mm
   )
 elseif(UNIX)
   list(APPEND LAUFEY_COMMON_SRCS
@@ -145,6 +146,7 @@ elseif(UNIX)
     src/termination_signals_linux.cc
     src/overlay_linux.cc
     src/speech_linux.cc
+    src/speech_recognition_linux.cc
     src/window_linux.cc
     src/window_stacking_linux.cc
   )
@@ -171,6 +173,7 @@ elseif(WIN32)
     src/overlay_win.cc
     src/quit_request_win.cc
     src/speech_win.cc
+    src/speech_recognition_win.cc
     src/secret_store_win.cc
   )
 endif()
@@ -222,10 +225,13 @@ elseif(APPLE)
   find_library(SECURITY_FRAMEWORK Security REQUIRED)
   # Text to speech (AVSpeechSynthesizer, API 50).
   find_library(AVFOUNDATION_FRAMEWORK AVFoundation REQUIRED)
+  # Speech recognition (SFSpeechRecognizer, API 71).
+  find_library(SPEECH_FRAMEWORK Speech REQUIRED)
   # The platform authenticator's user verification (LAContext, API 64).
   find_library(LOCALAUTHENTICATION_FRAMEWORK LocalAuthentication REQUIRED)
   target_link_libraries(laufey_backend_common PUBLIC
     ${AVFOUNDATION_FRAMEWORK}
+    ${SPEECH_FRAMEWORK}
     ${USERNOTIFICATIONS_FRAMEWORK}
     ${FOUNDATION_FRAMEWORK}
     ${COCOA_FRAMEWORK}

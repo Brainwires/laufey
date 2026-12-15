@@ -1181,11 +1181,51 @@ static void TestApi69BuildersAndBase64() {
       WebViewCertErrorJson(7, "cancelled", "", "", false, {}, {});
   EXPECT(ce_cancel == R"({"id":7,"state":"cancelled"})");
 
-  EXPECT(LAUFEY_API_VERSION == 70);
+  EXPECT(LAUFEY_API_VERSION == 71);
   EXPECT(LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED == 13);
   EXPECT(LAUFEY_WEBVIEW_EVENT_RESPONSIVE == 14);
   EXPECT(LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED == 15);
   EXPECT(LAUFEY_WEBVIEW_EVENT_CERT_ERROR == 16);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_MEDIA_STATE == 17);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_CDP_EVENT == 18);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT == 19);
+
+  WebViewMediaStateFields ms;
+  ms.playing = true;
+  ms.audible = true;
+  ms.muted = false;
+  ms.pip = true;
+  ms.title = "Song";
+  ms.artist = "Band";
+  ms.artwork = "https://example.test/art.png";
+  std::string ms_json = WebViewMediaStateJson(ms);
+  EXPECT(
+      ms_json ==
+      R"({"playing":true,"audible":true,"muted":false,"pip":true,"title":"Song","artist":"Band","artwork":"https://example.test/art.png"})");
+
+  EXPECT(
+      WebViewCdpEventJson("Network.requestWillBeSent",
+                          R"({"requestId":"1"})") ==
+      R"({"method":"Network.requestWillBeSent","params":{"requestId":"1"}})");
+  EXPECT(WebViewCdpEventJson("Page.loadEventFired", "") ==
+         R"({"method":"Page.loadEventFired","params":{}})");
+
+  WebViewExtensionInfoFields ext;
+  ext.id = "ext-1";
+  ext.name = "AdBlocker";
+  ext.version = "1.0.0";
+  ext.enabled = true;
+  ext.partition = "webview:default";
+  ext.path = "/tmp/ext";
+  ext.has_popup = true;
+  EXPECT(WebViewExtensionListJson({ext}).find(R"("id":"ext-1")") !=
+         std::string::npos);
+  EXPECT(WebViewExtensionActionEventJson("webview:default", "ext-1", "3",
+                                         "Block", true)
+             .find(R"("badgeText":"3")") != std::string::npos);
+  EXPECT(WebViewExtensionPermissionEventJson(
+             9, "webview:default", "ext-1", {"tabs"}, {"https://example.com/*"})
+             .find(R"("requestId":9)") != std::string::npos);
 }
 
 int main() {

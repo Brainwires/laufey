@@ -51,6 +51,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #import <libproc.h>
@@ -146,6 +147,15 @@ struct ChildView {
   std::vector<std::string> last_cert_errors;
   bool gpc_applied = false;
   WKUserScript* gpc_script = nil;
+  // API 71 Wave 2: media / PiP / Now Playing state.
+  bool media_playing = false;
+  bool media_audible = false;
+  bool media_muted = false;
+  bool media_pip = false;
+  std::string media_title;
+  std::string media_artist;
+  std::string media_artwork;
+  std::string last_media_json;
 };
 
 struct PartitionPrivacyState {
@@ -165,6 +175,12 @@ WKContentRuleList* __strong& Internal3pCookiesRuleList() {
 
 std::string Utf8(NSString* s);
 NSString* NS(const std::string& s);
+void EmitMediaStateIfChanged(ChildView* v, bool force = false);
+void UpdateNowPlayingForActiveView();
+void AttachExtensionControllerToConfig(WKWebViewConfiguration* config,
+                                       const std::string& partition);
+void NotifyExtensionTabOpened(uint32_t view_id, const std::string& partition);
+void NotifyExtensionTabClosed(uint32_t view_id, const std::string& partition);
 
 bool EffectiveBlock3pCookies(const ChildView& v) {
   if (v.options.has_block_third_party_cookies)
@@ -397,6 +413,62 @@ NSString* const kConsoleShim =
 constexpr int kContextMenuPerSecond = 20;
 constexpr size_t kContextFieldMaxBytes = 16 * 1024;
 NSString* const kContextMenuHandler = @"__laufeyWebViewContextMenu";
+NSString* const kMediaStateHandler = @"__laufeyWebViewMediaState";
+
+// Wave 2 media state observer shim: tracks <video>/<audio> playback, PiP, and
+// MediaSession metadata and posts snapshots to the host.
+NSString* const kMediaStateShim =
+    @"(() => {"
+     " const h = window.webkit && window.webkit.messageHandlers &&"
+     "  window.webkit.messageHandlers.__laufeyWebViewMediaState;"
+     " if (!h) return;"
+     " let timer = null;"
+     " const collect = () => {"
+     "  timer = null;"
+     "  let playing = false, audible = false, pip = false;"
+     "  const els = document.querySelectorAll('video,audio');"
+     "  for (const el of els) {"
+     "   if (!el.paused && !el.ended && el.readyState > 0) {"
+     "    playing = true;"
+     "    if (!el.muted && el.volume > 0) audible = true;"
+     "   }"
+     "   if (document.pictureInPictureElement === el ||"
+     "       (typeof el.webkitPresentationMode === 'string' &&"
+     "        el.webkitPresentationMode === 'picture-in-picture')) {"
+     "    pip = true;"
+     "   }"
+     "  }"
+     "  const md = navigator.mediaSession && navigator.mediaSession.metadata;"
+     "  const art = md && Array.isArray(md.artwork) && md.artwork.length > 0"
+     "   ? String(md.artwork[0].src || '') : '';"
+     "  try { h.postMessage({"
+     "   playing, audible, pip,"
+     "   title: md && md.title ? String(md.title) : '',"
+     "   artist: md && md.artist ? String(md.artist) : '',"
+     "   artwork: art"
+     "  }); } catch (_) {}"
+     " };"
+     " const schedule = () => { if (!timer) timer = setTimeout(collect, 80); };"
+     " for (const ev of ['play','pause','ended','volumechange',"
+     "  'enterpictureinpicture','leavepictureinpicture',"
+     "  'webkitpresentationmodechanged']) {"
+     "  document.addEventListener(ev, schedule, true);"
+     " }"
+     " if (navigator.mediaSession) {"
+     "  try {"
+     "   const proto = Object.getPrototypeOf(navigator.mediaSession);"
+     "   const desc = proto && Object.getOwnPropertyDescriptor(proto, "
+     "'metadata');"
+     "   if (desc && desc.set && desc.configurable) {"
+     "    Object.defineProperty(navigator.mediaSession, 'metadata', {"
+     "     configurable: true,"
+     "     get: function() { return desc.get ? desc.get.call(this) : null; },"
+     "     set: function(v) { desc.set.call(this, v); schedule(); }"
+     "    });"
+     "   }"
+     "  } catch (_) {}"
+     " }"
+     "})();";
 
 // Page-world context-menu listener: a capture-phase `contextmenu` listener on
 // window, added before any page script, posts what was under the pointer;
@@ -2059,6 +2131,10 @@ WKWebView* OpenPopupWindow(ChildView* opener,
     [self contextMenu:v body:message.body];
     return;
   }
+  if ([message.name isEqualToString:kMediaStateHandler]) {
+    [self mediaState:v body:message.body];
+    return;
+  }
   int64_t second = std::chrono::duration_cast<std::chrono::seconds>(
                        std::chrono::steady_clock::now().time_since_epoch())
                        .count();
@@ -2138,6 +2214,29 @@ WKWebView* OpenPopupWindow(ChildView* opener,
     return;
   Emit(v->id, LAUFEY_WEBVIEW_EVENT_CONTEXT_MENU,
        laufey_common::WebViewContextMenuJson(f));
+}
+
+- (void)mediaState:(ChildView*)v body:(NSDictionary*)body {
+  id playing = body[@"playing"];
+  id audible = body[@"audible"];
+  id pip = body[@"pip"];
+  id title = body[@"title"];
+  id artist = body[@"artist"];
+  id artwork = body[@"artwork"];
+  if ([playing isKindOfClass:[NSNumber class]])
+    v->media_playing = [playing boolValue];
+  if ([audible isKindOfClass:[NSNumber class]])
+    v->media_audible = [audible boolValue];
+  if ([pip isKindOfClass:[NSNumber class]])
+    v->media_pip = [pip boolValue];
+  if ([title isKindOfClass:[NSString class]])
+    v->media_title = Truncated(Utf8(title), 512);
+  if ([artist isKindOfClass:[NSString class]])
+    v->media_artist = Truncated(Utf8(artist), 512);
+  if ([artwork isKindOfClass:[NSString class]])
+    v->media_artwork = Truncated(Utf8(artwork), 1024);
+  EmitMediaStateIfChanged(v);
+  UpdateNowPlayingForActiveView();
 }
 
 @end
@@ -2294,6 +2393,20 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
               forMainFrameOnly:NO]];
   [config.userContentController addScriptMessageHandler:delegate
                                                    name:kContextMenuHandler];
+  [config.userContentController
+      addUserScript:
+          [[WKUserScript alloc]
+                initWithSource:kMediaStateShim
+                 injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+              forMainFrameOnly:YES]];
+  [config.userContentController addScriptMessageHandler:delegate
+                                                   name:kMediaStateHandler];
+  @try {
+    [config.preferences setValue:@YES
+                          forKey:@"allowsPictureInPictureMediaPlayback"];
+  } @catch (NSException*) {
+  }
+  AttachExtensionControllerToConfig(config, options.partition);
   if (!options.clipboard_read || !options.clipboard_write) {
     NSString* clip = [kClipboardShim
         stringByAppendingFormat:@"(%@, %@);",
@@ -2369,6 +2482,7 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
                                                    opener_id);
   ApplyGpcTo(&v);
   ApplyContentRulesTo(&v);
+  NotifyExtensionTabOpened(id, options.partition);
   // Lightweight isolated-world heartbeat for hang detection (API 69).
   if (@available(macOS 11.0, *)) {
     uint32_t captured_id = id;
@@ -2919,6 +3033,9 @@ bool CloseView(uint32_t id, bool close_popup_window) {
         removeScriptMessageHandlerForName:kConsoleHandler];
     [v.view.configuration.userContentController
         removeScriptMessageHandlerForName:kContextMenuHandler];
+    [v.view.configuration.userContentController
+        removeScriptMessageHandlerForName:kMediaStateHandler];
+    NotifyExtensionTabClosed(id, v.options.partition);
     laufey_webauthn_mac::Detach((__bridge void*)v.view);
     laufey_autofill_mac::Detach((__bridge void*)v.view);
     laufey_fedcm_mac::Detach((__bridge void*)v.view);
@@ -3213,6 +3330,15 @@ uint32_t CapabilitiesEx() {
     caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
             LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
   }
+  caps |= LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE |
+          LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
+          LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    caps |= LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS;
+  }
+#endif
   return caps;
 }
 
@@ -3419,6 +3545,910 @@ int32_t PrintToPdf(uint32_t id,
                       }];
     return LAUFEY_WEBVIEW_OK;
   }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+}  // namespace laufey_child_webview_mac
+
+// --- API 71 Wave 2: Media, PiP, Now Playing & Hardware Media Keys -----------
+
+namespace {
+
+bool ReadNativePlayingAudio(WKWebView* view) {
+  SEL sel = NSSelectorFromString(@"_isPlayingAudio");
+  if ([view respondsToSelector:sel]) {
+    return ((BOOL (*)(id, SEL))objc_msgSend)(view, sel) != NO;
+  }
+  return false;
+}
+
+bool ReadNativePipActive(WKWebView* view) {
+  SEL sel = NSSelectorFromString(@"_isPictureInPictureActive");
+  if ([view respondsToSelector:sel]) {
+    return ((BOOL (*)(id, SEL))objc_msgSend)(view, sel) != NO;
+  }
+  return false;
+}
+
+bool ReadNativeMuted(WKWebView* view, bool fallback) {
+  SEL sel = NSSelectorFromString(@"_mediaMutedState");
+  if ([view respondsToSelector:sel]) {
+    unsigned int state = ((unsigned int (*)(id, SEL))objc_msgSend)(view, sel);
+    return (state & 1u) != 0;
+  }
+  return fallback;
+}
+
+laufey_common::WebViewMediaStateFields BuildMediaState(ChildView* v) {
+  laufey_common::WebViewMediaStateFields f;
+  if (!v || !v->view)
+    return f;
+  bool native_audio = ReadNativePlayingAudio(v->view);
+  bool native_pip = ReadNativePipActive(v->view);
+  bool muted = ReadNativeMuted(v->view, v->media_muted);
+  f.muted = muted;
+  f.pip = v->media_pip || native_pip;
+  f.playing = v->media_playing || native_audio;
+  f.audible = !muted && (v->media_audible || native_audio);
+  f.title = v->media_title.empty() ? Utf8(v->view.title) : v->media_title;
+  f.artist = v->media_artist;
+  f.artwork = v->media_artwork;
+  return f;
+}
+
+void EmitMediaStateIfChanged(ChildView* v, bool force) {
+  if (!v)
+    return;
+  std::string json = laufey_common::WebViewMediaStateJson(BuildMediaState(v));
+  if (!force && json == v->last_media_json)
+    return;
+  v->last_media_json = json;
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_STATE, json);
+}
+
+uint32_t g_active_media_view_id = 0;
+bool g_remote_commands_installed = false;
+
+void DispatchMediaCommandToActiveView(const char* action) {
+  ChildView* target = Find(g_active_media_view_id);
+  if (!target) {
+    for (auto& kv : Views()) {
+      if (kv.second.media_playing || ReadNativePlayingAudio(kv.second.view)) {
+        target = &kv.second;
+        g_active_media_view_id = kv.first;
+        break;
+      }
+    }
+  }
+  if (!target || !target->view)
+    return;
+  if (std::strcmp(action, "play") == 0) {
+    SEL sel =
+        NSSelectorFromString(@"_playPredominantOrNowPlayingMediaSession:");
+    if ([target->view respondsToSelector:sel]) {
+      ((void (*)(id, SEL, id))objc_msgSend)(target->view, sel, nil);
+      return;
+    }
+    [target->view evaluateJavaScript:@"document.querySelectorAll('video,audio')"
+                                     @".forEach(e=>e.play().catch(()=>{}))"
+                   completionHandler:nil];
+  } else if (std::strcmp(action, "pause") == 0) {
+    SEL sel = NSSelectorFromString(@"_pauseNowPlayingMediaSession:");
+    if ([target->view respondsToSelector:sel]) {
+      ((void (*)(id, SEL, id))objc_msgSend)(target->view, sel, nil);
+      return;
+    }
+    [target->view
+        evaluateJavaScript:
+            @"document.querySelectorAll('video,audio').forEach(e=>e.pause())"
+         completionHandler:nil];
+  } else if (std::strcmp(action, "toggle") == 0) {
+    if (target->media_playing || ReadNativePlayingAudio(target->view)) {
+      DispatchMediaCommandToActiveView("pause");
+    } else {
+      DispatchMediaCommandToActiveView("play");
+    }
+  }
+}
+
+void EnsureRemoteCommandCenter() {
+  if (g_remote_commands_installed)
+    return;
+  g_remote_commands_installed = true;
+  MPRemoteCommandCenter* cc = [MPRemoteCommandCenter sharedCommandCenter];
+  cc.playCommand.enabled = YES;
+  [cc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+                      MPRemoteCommandEvent*) {
+    DispatchMediaCommandToActiveView("play");
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  cc.pauseCommand.enabled = YES;
+  [cc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+                       MPRemoteCommandEvent*) {
+    DispatchMediaCommandToActiveView("pause");
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  cc.togglePlayPauseCommand.enabled = YES;
+  [cc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+                                 MPRemoteCommandEvent*) {
+    DispatchMediaCommandToActiveView("toggle");
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+}
+
+void UpdateNowPlayingForActiveView() {
+  ChildView* playing_view = nullptr;
+  for (auto& kv : Views()) {
+    if (kv.second.media_playing || ReadNativePlayingAudio(kv.second.view)) {
+      playing_view = &kv.second;
+      break;
+    }
+  }
+  MPNowPlayingInfoCenter* center = [MPNowPlayingInfoCenter defaultCenter];
+  if (!playing_view) {
+    if (g_active_media_view_id != 0) {
+      g_active_media_view_id = 0;
+      center.playbackState = MPNowPlayingPlaybackStateStopped;
+      center.nowPlayingInfo = nil;
+    }
+    return;
+  }
+  EnsureRemoteCommandCenter();
+  g_active_media_view_id = playing_view->id;
+  auto ms = BuildMediaState(playing_view);
+  NSMutableDictionary* info = [NSMutableDictionary dictionary];
+  if (!ms.title.empty())
+    info[MPMediaItemPropertyTitle] = NS(ms.title);
+  if (!ms.artist.empty())
+    info[MPMediaItemPropertyArtist] = NS(ms.artist);
+  info[MPNowPlayingInfoPropertyPlaybackRate] = ms.playing ? @1.0 : @0.0;
+  center.nowPlayingInfo = info;
+  center.playbackState = ms.playing ? MPNowPlayingPlaybackStatePlaying
+                                    : MPNowPlayingPlaybackStatePaused;
+}
+
+}  // namespace
+
+// --- API 71 Wave 4: WKWebExtensionController (macOS 15.4+) ------------------
+
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+
+@class LaufeyWebExtensionDelegate;
+@class LaufeyWebExtensionWindow;
+
+API_AVAILABLE(macos(15.4))
+@interface LaufeyWebExtensionTab : NSObject <WKWebExtensionTab>
+@property(nonatomic, assign) uint32_t viewId;
+@property(nonatomic, weak) LaufeyWebExtensionWindow* extWindow;
+@end
+
+API_AVAILABLE(macos(15.4))
+@interface LaufeyWebExtensionWindow : NSObject <WKWebExtensionWindow>
+@property(nonatomic, assign) uint32_t windowId;
+@property(nonatomic, copy) NSString* partition;
+@end
+
+API_AVAILABLE(macos(15.4))
+@interface LaufeyWebExtensionDelegate
+    : NSObject <WKWebExtensionControllerDelegate>
+@property(nonatomic, copy) NSString* partition;
+@end
+
+namespace {
+
+struct PendingExtensionPermission {
+  uint64_t id = 0;
+  std::function<void(bool)> resolve;
+};
+
+std::map<uint64_t, PendingExtensionPermission>& PendingExtensionPermissions() {
+  static auto* m = new std::map<uint64_t, PendingExtensionPermission>();
+  return *m;
+}
+
+uint64_t NextExtensionPermissionId() {
+  static uint64_t next = 1;
+  return next++;
+}
+
+struct API_AVAILABLE(macos(15.4)) MacExtensionEntry {
+  std::string id;
+  std::string name;
+  std::string version;
+  std::string path;
+  bool enabled = true;
+  bool has_popup = false;
+  WKWebExtensionContext* context = nil;
+};
+
+struct API_AVAILABLE(macos(15.4)) MacExtensionPartition {
+  WKWebExtensionController* controller = nil;
+  LaufeyWebExtensionDelegate* delegate = nil;
+  std::map<std::string, MacExtensionEntry> extensions;
+  std::map<uint32_t, LaufeyWebExtensionTab*> tabs;
+  std::map<uint32_t, LaufeyWebExtensionWindow*> windows;
+};
+
+API_AVAILABLE(macos(15.4))
+std::map<std::string, MacExtensionPartition>& ExtensionPartitions() {
+  static auto* m = new std::map<std::string, MacExtensionPartition>();
+  return *m;
+}
+
+API_AVAILABLE(macos(15.4))
+MacExtensionPartition& EnsureExtensionPartition(const std::string& partition) {
+  auto& map = ExtensionPartitions();
+  auto it = map.find(partition);
+  if (it != map.end() && it->second.controller)
+    return it->second;
+  MacExtensionPartition& p = map[partition];
+  WKWebExtensionControllerConfiguration* cfg = nil;
+  if (laufey_common::IsEphemeralPartition(partition)) {
+    cfg = [WKWebExtensionControllerConfiguration nonPersistentConfiguration];
+  } else {
+    NSUUID* uuid = [[NSUUID alloc]
+        initWithUUIDString:NS(laufey_common::PartitionUuidString(partition))];
+    cfg = uuid ? [WKWebExtensionControllerConfiguration
+                     configurationWithIdentifier:uuid]
+               : [WKWebExtensionControllerConfiguration defaultConfiguration];
+  }
+  cfg.defaultWebsiteDataStore = StoreFor(partition);
+  p.controller = [[WKWebExtensionController alloc] initWithConfiguration:cfg];
+  p.delegate = [[LaufeyWebExtensionDelegate alloc] init];
+  p.delegate.partition = NS(partition);
+  p.controller.delegate = p.delegate;
+  return p;
+}
+
+void EmitExtensionEventToPartition(const std::string& partition,
+                                   const std::string& json) {
+  for (auto& kv : Views()) {
+    if (kv.second.options.partition == partition) {
+      Emit(kv.first, LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT, json);
+    }
+  }
+}
+
+API_AVAILABLE(macos(15.4))
+laufey_common::WebViewExtensionInfoFields ToExtensionInfo(
+    const std::string& partition, const MacExtensionEntry& e) {
+  laufey_common::WebViewExtensionInfoFields f;
+  f.id = e.id;
+  f.name = e.name;
+  f.version = e.version;
+  f.enabled = e.enabled;
+  f.partition = partition;
+  f.path = e.path;
+  f.has_popup = e.has_popup;
+  return f;
+}
+
+}  // namespace
+
+@implementation LaufeyWebExtensionTab
+
+- (id<WKWebExtensionWindow>)windowForWebExtensionContext:
+    (WKWebExtensionContext*)context {
+  (void)context;
+  return self.extWindow;
+}
+
+- (WKWebView*)webViewForWebExtensionContext:(WKWebExtensionContext*)context {
+  (void)context;
+  ChildView* v = Find(self.viewId);
+  return v ? v->view : nil;
+}
+
+- (NSString*)titleForWebExtensionContext:(WKWebExtensionContext*)context {
+  (void)context;
+  ChildView* v = Find(self.viewId);
+  return v && v->view ? v->view.title : nil;
+}
+
+- (NSURL*)urlForWebExtensionContext:(WKWebExtensionContext*)context {
+  (void)context;
+  ChildView* v = Find(self.viewId);
+  return v && v->view ? v->view.URL : nil;
+}
+
+- (BOOL)isPlayingAudioForWebExtensionContext:(WKWebExtensionContext*)context {
+  (void)context;
+  ChildView* v = Find(self.viewId);
+  return v ? (v->media_playing || ReadNativePlayingAudio(v->view)) : NO;
+}
+
+- (BOOL)isMutedForWebExtensionContext:(WKWebExtensionContext*)context {
+  (void)context;
+  ChildView* v = Find(self.viewId);
+  return v ? ReadNativeMuted(v->view, v->media_muted) : NO;
+}
+
+- (void)setMuted:(BOOL)muted
+    forWebExtensionContext:(WKWebExtensionContext*)context
+         completionHandler:(void (^)(NSError*))completionHandler {
+  (void)context;
+  laufey_child_webview_mac::SetMuted(self.viewId, muted != NO);
+  if (completionHandler)
+    completionHandler(nil);
+}
+
+@end
+
+@implementation LaufeyWebExtensionWindow
+
+- (NSArray<id<WKWebExtensionTab>>*)tabsForWebExtensionContext:
+    (WKWebExtensionContext*)context {
+  (void)context;
+  std::string part = Utf8(self.partition);
+  auto it = ExtensionPartitions().find(part);
+  if (it == ExtensionPartitions().end())
+    return @[];
+  NSMutableArray* arr = [NSMutableArray array];
+  for (auto& kv : it->second.tabs) {
+    ChildView* v = Find(kv.first);
+    if (v && v->window_id == self.windowId)
+      [arr addObject:kv.second];
+  }
+  return arr;
+}
+
+- (id<WKWebExtensionTab>)activeTabForWebExtensionContext:
+    (WKWebExtensionContext*)context {
+  NSArray* tabs = [self tabsForWebExtensionContext:context];
+  for (LaufeyWebExtensionTab* t in tabs) {
+    ChildView* v = Find(t.viewId);
+    if (v && v->focused)
+      return t;
+  }
+  return tabs.firstObject;
+}
+
+- (BOOL)isPrivateForWebExtensionContext:(WKWebExtensionContext*)context {
+  (void)context;
+  return laufey_common::IsEphemeralPartition(Utf8(self.partition)) ? YES : NO;
+}
+
+@end
+
+@implementation LaufeyWebExtensionDelegate
+
+- (NSArray<id<WKWebExtensionWindow>>*)
+            webExtensionController:(WKWebExtensionController*)controller
+    openWindowsForExtensionContext:(WKWebExtensionContext*)extensionContext {
+  (void)controller;
+  (void)extensionContext;
+  std::string part = Utf8(self.partition);
+  auto it = ExtensionPartitions().find(part);
+  if (it == ExtensionPartitions().end())
+    return @[];
+  NSMutableArray* arr = [NSMutableArray array];
+  for (auto& kv : it->second.windows)
+    [arr addObject:kv.second];
+  return arr;
+}
+
+- (id<WKWebExtensionWindow>)
+              webExtensionController:(WKWebExtensionController*)controller
+    focusedWindowForExtensionContext:(WKWebExtensionContext*)extensionContext {
+  NSArray* wins = [self webExtensionController:controller
+                openWindowsForExtensionContext:extensionContext];
+  return wins.firstObject;
+}
+
+- (void)webExtensionController:(WKWebExtensionController*)controller
+               didUpdateAction:(WKWebExtensionAction*)action
+           forExtensionContext:(WKWebExtensionContext*)context {
+  (void)controller;
+  std::string part = Utf8(self.partition);
+  std::string ext_id = Utf8(context.uniqueIdentifier);
+  std::string badge = Utf8(action.badgeText);
+  std::string label = Utf8(action.label);
+  EmitExtensionEventToPartition(
+      part, laufey_common::WebViewExtensionActionEventJson(
+                part, ext_id, badge, label, action.isEnabled != NO));
+}
+
+- (void)webExtensionController:(WKWebExtensionController*)controller
+          promptForPermissions:(NSSet<WKWebExtensionPermission>*)permissions
+                         inTab:(id<WKWebExtensionTab>)tab
+           forExtensionContext:(WKWebExtensionContext*)extensionContext
+             completionHandler:(void (^)(NSSet<WKWebExtensionPermission>*,
+                                         NSDate*))completionHandler {
+  (void)controller;
+  (void)tab;
+  std::string part = Utf8(self.partition);
+  std::string ext_id = Utf8(extensionContext.uniqueIdentifier);
+  std::vector<std::string> perms;
+  for (WKWebExtensionPermission p in permissions)
+    perms.push_back(Utf8(p));
+  uint64_t req_id = NextExtensionPermissionId();
+  NSSet<WKWebExtensionPermission>* captured = [permissions copy];
+  void (^cb)(NSSet<WKWebExtensionPermission>*, NSDate*) =
+      [completionHandler copy];
+  PendingExtensionPermissions()[req_id] = {
+      req_id,
+      [captured, cb](bool allow) { cb(allow ? captured : [NSSet set], nil); }};
+  EmitExtensionEventToPartition(
+      part, laufey_common::WebViewExtensionPermissionEventJson(
+                req_id, part, ext_id, perms, {}));
+}
+
+- (void)webExtensionController:(WKWebExtensionController*)controller
+    promptForPermissionMatchPatterns:
+        (NSSet<WKWebExtensionMatchPattern*>*)matchPatterns
+                               inTab:(id<WKWebExtensionTab>)tab
+                 forExtensionContext:(WKWebExtensionContext*)extensionContext
+                   completionHandler:
+                       (void (^)(NSSet<WKWebExtensionMatchPattern*>*,
+                                 NSDate*))completionHandler {
+  (void)controller;
+  (void)tab;
+  std::string part = Utf8(self.partition);
+  std::string ext_id = Utf8(extensionContext.uniqueIdentifier);
+  std::vector<std::string> origins;
+  for (WKWebExtensionMatchPattern* mp in matchPatterns)
+    origins.push_back(Utf8(mp.string));
+  uint64_t req_id = NextExtensionPermissionId();
+  NSSet<WKWebExtensionMatchPattern*>* captured = [matchPatterns copy];
+  void (^cb)(NSSet<WKWebExtensionMatchPattern*>*, NSDate*) =
+      [completionHandler copy];
+  PendingExtensionPermissions()[req_id] = {
+      req_id,
+      [captured, cb](bool allow) { cb(allow ? captured : [NSSet set], nil); }};
+  EmitExtensionEventToPartition(
+      part, laufey_common::WebViewExtensionPermissionEventJson(
+                req_id, part, ext_id, {}, origins));
+}
+
+@end
+
+#endif  // __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+
+namespace {
+
+void AttachExtensionControllerToConfig(WKWebViewConfiguration* config,
+                                       const std::string& partition) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    auto& p = EnsureExtensionPartition(partition);
+    config.webExtensionController = p.controller;
+  }
+#else
+  (void)config;
+  (void)partition;
+#endif
+}
+
+void NotifyExtensionTabOpened(uint32_t view_id, const std::string& partition) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    ChildView* v = Find(view_id);
+    if (!v)
+      return;
+    auto& p = EnsureExtensionPartition(partition);
+    LaufeyWebExtensionWindow* win = p.windows[v->window_id];
+    if (!win) {
+      win = [[LaufeyWebExtensionWindow alloc] init];
+      win.windowId = v->window_id;
+      win.partition = NS(partition);
+      p.windows[v->window_id] = win;
+      [p.controller didOpenWindow:win];
+    }
+    LaufeyWebExtensionTab* tab = [[LaufeyWebExtensionTab alloc] init];
+    tab.viewId = view_id;
+    tab.extWindow = win;
+    p.tabs[view_id] = tab;
+    [p.controller didOpenTab:tab];
+  }
+#else
+  (void)view_id;
+  (void)partition;
+#endif
+}
+
+void NotifyExtensionTabClosed(uint32_t view_id, const std::string& partition) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    auto it = ExtensionPartitions().find(partition);
+    if (it == ExtensionPartitions().end())
+      return;
+    auto tab_it = it->second.tabs.find(view_id);
+    if (tab_it != it->second.tabs.end()) {
+      LaufeyWebExtensionTab* tab = tab_it->second;
+      it->second.tabs.erase(tab_it);
+      [it->second.controller didCloseTab:tab windowIsClosing:NO];
+    }
+  }
+#else
+  (void)view_id;
+  (void)partition;
+#endif
+  UpdateNowPlayingForActiveView();
+}
+
+}  // namespace
+
+namespace laufey_child_webview_mac {
+
+int32_t SetMuted(uint32_t view_id, bool muted) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->media_muted = muted;
+  SEL sel = NSSelectorFromString(@"_setPageMuted:");
+  if ([v->view respondsToSelector:sel]) {
+    unsigned int mask = muted ? 1u : 0u;
+    ((void (*)(::id, SEL, unsigned int))objc_msgSend)(v->view, sel, mask);
+  } else {
+    NSString* js = muted ? @"document.querySelectorAll('video,audio').forEach("
+                           @"e=>e.muted=true)"
+                         : @"document.querySelectorAll('video,audio').forEach("
+                           @"e=>e.muted=false)";
+    [v->view evaluateJavaScript:js completionHandler:nil];
+  }
+  EmitMediaStateIfChanged(v, true);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsMuted(uint32_t view_id) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return -1;
+  return ReadNativeMuted(v->view, v->media_muted) ? 1 : 0;
+}
+
+int32_t TogglePip(uint32_t view_id, laufey_webview_eval_fn callback,
+                  void* user_data) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  SEL can_sel = NSSelectorFromString(@"_canTogglePictureInPicture");
+  SEL toggle_sel = NSSelectorFromString(@"_togglePictureInPicture");
+  if ([v->view respondsToSelector:can_sel] &&
+      [v->view respondsToSelector:toggle_sel] &&
+      ((BOOL (*)(::id, SEL))objc_msgSend)(v->view, can_sel)) {
+    ((void (*)(::id, SEL))objc_msgSend)(v->view, toggle_sel);
+    bool pip = ReadNativePipActive(v->view);
+    v->media_pip = pip;
+    EmitMediaStateIfChanged(v, true);
+    std::string out = std::string("{\"pip\":") + (pip ? "true}" : "false}");
+    callback(user_data, LAUFEY_WEBVIEW_OK, out.c_str());
+    return LAUFEY_WEBVIEW_OK;
+  }
+  NSString* js =
+      @"(async () => {"
+       " if (document.pictureInPictureElement) {"
+       "  await document.exitPictureInPicture();"
+       "  return false;"
+       " }"
+       " const videos = Array.from(document.querySelectorAll('video'));"
+       " const v = videos.find(x => !x.paused && x.readyState > 0) || "
+       "videos[0];"
+       " if (!v) return false;"
+       " if (typeof v.webkitSetPresentationMode === 'function') {"
+       "  const next = v.webkitPresentationMode === 'picture-in-picture' ? "
+       "'inline' : 'picture-in-picture';"
+       "  v.webkitSetPresentationMode(next);"
+       "  return next === 'picture-in-picture';"
+       " }"
+       " if (typeof v.requestPictureInPicture === 'function') {"
+       "  await v.requestPictureInPicture();"
+       "  return true;"
+       " }"
+       " return false;"
+       "})()";
+  uint32_t captured_id = view_id;
+  if (@available(macOS 11.0, *)) {
+    [v->view
+        callAsyncJavaScript:
+            @"return await "
+            @"(async () => {"
+             " if (document.pictureInPictureElement) {"
+             "  await document.exitPictureInPicture();"
+             "  return false;"
+             " }"
+             " const videos = Array.from(document.querySelectorAll('video'));"
+             " const v = videos.find(x => !x.paused && x.readyState > 0) || "
+             "videos[0];"
+             " if (!v) return false;"
+             " if (typeof v.webkitSetPresentationMode === 'function') {"
+             "  const next = v.webkitPresentationMode === 'picture-in-picture' "
+             "? 'inline' : 'picture-in-picture';"
+             "  v.webkitSetPresentationMode(next);"
+             "  return next === 'picture-in-picture';"
+             " }"
+             " if (typeof v.requestPictureInPicture === 'function') {"
+             "  await v.requestPictureInPicture();"
+             "  return true;"
+             " }"
+             " return false;"
+             "})();"
+                  arguments:nil
+                    inFrame:nil
+             inContentWorld:[WKContentWorld pageWorld]
+          completionHandler:^(::id result, NSError* error) {
+            if (error) {
+              std::string msg = Utf8(error.localizedDescription);
+              callback(user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+              return;
+            }
+            bool pip = [result isKindOfClass:[NSNumber class]] &&
+                       [result boolValue] != NO;
+            if (ChildView* cv = Find(captured_id)) {
+              cv->media_pip = pip;
+              EmitMediaStateIfChanged(cv, true);
+            }
+            std::string out =
+                std::string("{\"pip\":") + (pip ? "true}" : "false}");
+            callback(user_data, LAUFEY_WEBVIEW_OK, out.c_str());
+          }];
+    (void)js;
+    return LAUFEY_WEBVIEW_OK;
+  }
+  [v->view evaluateJavaScript:js
+            completionHandler:^(::id result, NSError* error) {
+              if (error) {
+                std::string msg = Utf8(error.localizedDescription);
+                callback(user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+                return;
+              }
+              bool pip = [result isKindOfClass:[NSNumber class]] &&
+                         [result boolValue] != NO;
+              if (ChildView* cv = Find(captured_id)) {
+                cv->media_pip = pip;
+                EmitMediaStateIfChanged(cv, true);
+              }
+              std::string out =
+                  std::string("{\"pip\":") + (pip ? "true}" : "false}");
+              callback(user_data, LAUFEY_WEBVIEW_OK, out.c_str());
+            }];
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
+                      void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string json = laufey_common::WebViewMediaStateJson(BuildMediaState(v));
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t ExtensionLoad(const std::string& partition, const std::string& path,
+                      laufey_webview_eval_fn callback, void* user_data) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    NSURL* dir_url = [NSURL fileURLWithPath:NS(path) isDirectory:YES];
+    if (!dir_url) {
+      callback(user_data, LAUFEY_WEBVIEW_INVALID, "invalid extension path");
+      return LAUFEY_WEBVIEW_INVALID;
+    }
+    std::string part = partition;
+    std::string ext_path = path;
+    [WKWebExtension
+        extensionWithResourceBaseURL:dir_url
+                   completionHandler:^(WKWebExtension* ext, NSError* error) {
+                     if (error || !ext) {
+                       std::string msg = error
+                                             ? Utf8(error.localizedDescription)
+                                             : "failed to load web extension";
+                       callback(user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+                       return;
+                     }
+                     auto& p = EnsureExtensionPartition(part);
+                     WKWebExtensionContext* ctx =
+                         [WKWebExtensionContext contextForExtension:ext];
+                     // Grant requested manifest permissions on explicit user
+                     // install so unpacked extensions work immediately.
+                     NSMutableDictionary* perms =
+                         [NSMutableDictionary dictionary];
+                     for (WKWebExtensionPermission perm in ext
+                              .requestedPermissions) {
+                       perms[perm] = [NSDate distantFuture];
+                     }
+                     if (perms.count > 0)
+                       ctx.grantedPermissions = perms;
+                     NSMutableDictionary* patterns =
+                         [NSMutableDictionary dictionary];
+                     for (WKWebExtensionMatchPattern* mp in ext
+                              .requestedPermissionMatchPatterns) {
+                       patterns[mp] = [NSDate distantFuture];
+                     }
+                     if (patterns.count > 0)
+                       ctx.grantedPermissionMatchPatterns = patterns;
+                     NSError* load_err = nil;
+                     if (![p.controller loadExtensionContext:ctx
+                                                       error:&load_err]) {
+                       std::string msg =
+                           load_err ? Utf8(load_err.localizedDescription)
+                                    : "failed to load extension context";
+                       callback(user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+                       return;
+                     }
+                     MacExtensionEntry entry;
+                     entry.id = Utf8(ctx.uniqueIdentifier);
+                     entry.name = Utf8(ext.displayName ?: @"Extension");
+                     entry.version = Utf8(ext.version ?: @"0.0.0");
+                     entry.path = ext_path;
+                     entry.enabled = true;
+                     WKWebExtensionAction* act = [ctx actionForTab:nil];
+                     entry.has_popup = act && act.presentsPopup != NO;
+                     entry.context = ctx;
+                     p.extensions[entry.id] = entry;
+                     std::string json = laufey_common::WebViewExtensionInfoJson(
+                         ToExtensionInfo(part, entry));
+                     callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+                   }];
+    return LAUFEY_WEBVIEW_OK;
+  }
+#else
+  (void)partition;
+  (void)path;
+  (void)callback;
+  (void)user_data;
+#endif
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t ExtensionList(const std::string& partition,
+                      laufey_webview_eval_fn callback, void* user_data) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    std::vector<laufey_common::WebViewExtensionInfoFields> list;
+    auto it = ExtensionPartitions().find(partition);
+    if (it != ExtensionPartitions().end()) {
+      for (const auto& kv : it->second.extensions) {
+        list.push_back(ToExtensionInfo(partition, kv.second));
+      }
+    }
+    std::string json = laufey_common::WebViewExtensionListJson(list);
+    callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+    return LAUFEY_WEBVIEW_OK;
+  }
+#else
+  (void)partition;
+  (void)callback;
+  (void)user_data;
+#endif
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t ExtensionSetEnabled(const std::string& partition,
+                            const std::string& extension_id, bool enabled,
+                            laufey_webview_eval_fn callback, void* user_data) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    auto it = ExtensionPartitions().find(partition);
+    if (it == ExtensionPartitions().end())
+      return LAUFEY_WEBVIEW_INVALID;
+    auto ext_it = it->second.extensions.find(extension_id);
+    if (ext_it == it->second.extensions.end())
+      return LAUFEY_WEBVIEW_INVALID;
+    NSError* err = nil;
+    if (enabled && !ext_it->second.enabled) {
+      if (![it->second.controller loadExtensionContext:ext_it->second.context
+                                                 error:&err]) {
+        std::string msg =
+            err ? Utf8(err.localizedDescription) : "failed to enable extension";
+        callback(user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+        return LAUFEY_WEBVIEW_OK;
+      }
+      ext_it->second.enabled = true;
+    } else if (!enabled && ext_it->second.enabled) {
+      if (![it->second.controller unloadExtensionContext:ext_it->second.context
+                                                   error:&err]) {
+        std::string msg = err ? Utf8(err.localizedDescription)
+                              : "failed to disable extension";
+        callback(user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+        return LAUFEY_WEBVIEW_OK;
+      }
+      ext_it->second.enabled = false;
+    }
+    callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+    return LAUFEY_WEBVIEW_OK;
+  }
+#else
+  (void)partition;
+  (void)extension_id;
+  (void)enabled;
+  (void)callback;
+  (void)user_data;
+#endif
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t ExtensionRemove(const std::string& partition,
+                        const std::string& extension_id,
+                        laufey_webview_eval_fn callback, void* user_data) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    auto it = ExtensionPartitions().find(partition);
+    if (it == ExtensionPartitions().end())
+      return LAUFEY_WEBVIEW_INVALID;
+    auto ext_it = it->second.extensions.find(extension_id);
+    if (ext_it == it->second.extensions.end())
+      return LAUFEY_WEBVIEW_INVALID;
+    if (ext_it->second.enabled) {
+      NSError* err = nil;
+      [it->second.controller unloadExtensionContext:ext_it->second.context
+                                              error:&err];
+    }
+    it->second.extensions.erase(ext_it);
+    callback(user_data, LAUFEY_WEBVIEW_OK, "{}");
+    return LAUFEY_WEBVIEW_OK;
+  }
+#else
+  (void)partition;
+  (void)extension_id;
+  (void)callback;
+  (void)user_data;
+#endif
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t ExtensionOpenPopup(const std::string& partition,
+                           const std::string& extension_id, uint32_t view_id) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    ChildView* v = Find(view_id);
+    if (!v)
+      return LAUFEY_WEBVIEW_CLOSED;
+    auto it = ExtensionPartitions().find(partition);
+    if (it == ExtensionPartitions().end())
+      return LAUFEY_WEBVIEW_INVALID;
+    auto ext_it = it->second.extensions.find(extension_id);
+    if (ext_it == it->second.extensions.end() || !ext_it->second.enabled)
+      return LAUFEY_WEBVIEW_INVALID;
+    LaufeyWebExtensionTab* tab = it->second.tabs[view_id];
+    WKWebExtensionAction* action = [ext_it->second.context actionForTab:tab];
+    if (!action || !action.presentsPopup)
+      return LAUFEY_WEBVIEW_INVALID;
+    NSPopover* popover = action.popupPopover;
+    if (!popover)
+      return LAUFEY_WEBVIEW_FAILED;
+    NSRect anchor = NSMakeRect(v->view.bounds.size.width - 24,
+                               v->view.bounds.size.height - 8, 16, 16);
+    [popover showRelativeToRect:anchor
+                         ofView:v->view
+                  preferredEdge:NSRectEdgeMinY];
+    return LAUFEY_WEBVIEW_OK;
+  }
+#else
+  (void)partition;
+  (void)extension_id;
+  (void)view_id;
+#endif
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t ExtensionRespondPermission(uint64_t request_id, bool allow) {
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+    __MAC_OS_X_VERSION_MAX_ALLOWED >= 150400
+  if (@available(macOS 15.4, *)) {
+    auto& m = PendingExtensionPermissions();
+    auto it = m.find(request_id);
+    if (it == m.end())
+      return LAUFEY_WEBVIEW_INVALID;
+    auto fn = std::move(it->second.resolve);
+    m.erase(it);
+    if (fn)
+      fn(allow);
+    return LAUFEY_WEBVIEW_OK;
+  }
+#else
+  (void)request_id;
+  (void)allow;
+#endif
   return LAUFEY_WEBVIEW_UNSUPPORTED;
 }
 

@@ -147,6 +147,29 @@ int32_t IsInspectable(uint32_t id);
 int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
                    laufey_webview_capture_fn callback, void* user_data);
 
+// API 71: Wave 2 media/PiP, Wave 3 native CDP, Wave 4 WebView2 extensions.
+int32_t SetMuted(uint32_t id, bool muted);
+int32_t IsMuted(uint32_t id);
+int32_t TogglePip(uint32_t id, laufey_webview_eval_fn callback,
+                  void* user_data);
+int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
+                      void* user_data);
+int32_t CdpSend(uint32_t id, const std::string& method,
+                const std::string& params_json, laufey_webview_eval_fn callback,
+                void* user_data);
+int32_t CdpSubscribe(uint32_t id, const std::string& event_name);
+int32_t CdpUnsubscribe(uint32_t id, const std::string& event_name);
+int32_t ExtensionLoad(const std::string& partition, const std::string& path,
+                      laufey_webview_eval_fn callback, void* user_data);
+int32_t ExtensionList(const std::string& partition,
+                      laufey_webview_eval_fn callback, void* user_data);
+int32_t ExtensionSetEnabled(const std::string& partition,
+                            const std::string& extension_id, bool enabled,
+                            laufey_webview_eval_fn callback, void* user_data);
+int32_t ExtensionRemove(const std::string& partition,
+                        const std::string& extension_id,
+                        laufey_webview_eval_fn callback, void* user_data);
+
 }  // namespace laufey_child_webview_win
 
 #endif  // LAUFEY_CHILD_WEBVIEW_WIN_H_

@@ -184,11 +184,13 @@ elseif(PLATFORM_MACOS)
   find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
   find_library(WEBKIT_FRAMEWORK WebKit REQUIRED)
   find_library(USERNOTIFICATIONS_FRAMEWORK UserNotifications REQUIRED)
+  find_library(MEDIAPLAYER_FRAMEWORK MediaPlayer REQUIRED)
 
   target_link_libraries(${LAUFEY_TARGET}
     ${COCOA_FRAMEWORK}
     ${WEBKIT_FRAMEWORK}
     ${USERNOTIFICATIONS_FRAMEWORK}
+    ${MEDIAPLAYER_FRAMEWORK}
     laufey_backend_common
   )
 

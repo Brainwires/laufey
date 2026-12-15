@@ -173,6 +173,7 @@ struct ChildView {
   bool inspectable = false;
   bool cert_bypassed = false;
   std::vector<std::string> last_cert_errors;
+  std::string last_media_json;
   bool gpc_applied = false;
   WebKitUserScript* gpc_script = nullptr;
 };
@@ -1909,6 +1910,8 @@ void OnIsWebProcessResponsive(GObject* object, GParamSpec*, gpointer data) {
 }
 #endif
 
+void OnMediaChanged(GObject*, GParamSpec*, gpointer data);
+
 void OnTitle(GObject* object, GParamSpec*, gpointer data) {
   ChildView* v = Find(DataId(data));
   if (!v)
@@ -2552,6 +2555,11 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   g_signal_connect(view, "permission-request", G_CALLBACK(OnPermissionRequest),
                    data);
   g_signal_connect(view, "notify::title", G_CALLBACK(OnTitle), data);
+  g_signal_connect(view, "notify::is-playing-audio", G_CALLBACK(OnMediaChanged),
+                   data);
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  g_signal_connect(view, "notify::is-muted", G_CALLBACK(OnMediaChanged), data);
+#endif
   g_signal_connect(view, "notify::uri", G_CALLBACK(OnUri), data);
   g_signal_connect(view, "focus-in-event", G_CALLBACK(OnFocusIn), data);
   g_signal_connect(view, "focus-out-event", G_CALLBACK(OnFocusOut), data);
@@ -3034,6 +3042,9 @@ uint32_t CapabilitiesEx() {
 #if WEBKIT_CHECK_VERSION(2, 34, 0)
   caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE;
 #endif
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  caps |= LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS;
+#endif
   return caps;
 }
 
@@ -3331,6 +3342,79 @@ int32_t PrintToPdf(uint32_t id, const laufey_common::WebViewPdfOptions& opts,
   auto* s = new ChildPdfPrinterSearch{id, opts, callback, user_data, ""};
   s->timeout_id = g_timeout_add(5000, ChildPdfSearchTimeout, s);
   gtk_enumerate_printers(FindChildPdfPrinter, s, ChildPdfSearchDone, FALSE);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 71 Wave 2: Media controls (WebKitGTK) ------------------------------
+
+namespace {
+
+laufey_common::WebViewMediaStateFields BuildLinuxMediaState(ChildView* v) {
+  laufey_common::WebViewMediaStateFields f;
+  if (!v || !v->view)
+    return f;
+  f.playing = webkit_web_view_is_playing_audio(v->view) != FALSE;
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  f.muted = webkit_web_view_get_is_muted(v->view) != FALSE;
+#endif
+  f.audible = f.playing && !f.muted;
+  const gchar* title = webkit_web_view_get_title(v->view);
+  if (title)
+    f.title = title;
+  return f;
+}
+
+void EmitLinuxMediaState(ChildView* v, bool force = false) {
+  if (!v)
+    return;
+  std::string json =
+      laufey_common::WebViewMediaStateJson(BuildLinuxMediaState(v));
+  if (!force && json == v->last_media_json)
+    return;
+  v->last_media_json = json;
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_STATE, json);
+}
+
+void OnMediaChanged(GObject*, GParamSpec*, gpointer data) {
+  if (ChildView* v = Find(static_cast<uint32_t>(GPOINTER_TO_UINT(data))))
+    EmitLinuxMediaState(v);
+}
+
+}  // namespace
+
+int32_t SetMuted(uint32_t id, bool muted) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  webkit_web_view_set_is_muted(v->view, muted ? TRUE : FALSE);
+  EmitLinuxMediaState(v, true);
+  return LAUFEY_WEBVIEW_OK;
+#else
+  (void)muted;
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+#endif
+}
+
+int32_t IsMuted(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return -1;
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  return webkit_web_view_get_is_muted(v->view) ? 1 : 0;
+#else
+  return -1;
+#endif
+}
+
+int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
+                      void* user_data) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  std::string json =
+      laufey_common::WebViewMediaStateJson(BuildLinuxMediaState(v));
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
   return LAUFEY_WEBVIEW_OK;
 }
 

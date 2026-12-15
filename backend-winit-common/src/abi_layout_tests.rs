@@ -319,7 +319,23 @@ fn vtable_layout_matches_the_header() {
     webview_set_inspectable,
     webview_is_inspectable,
     webview_print_to_pdf,
-    create_child_window
+    create_child_window,
+    webview_set_muted,
+    webview_is_muted,
+    webview_toggle_pip,
+    webview_get_media_state,
+    webview_cdp_send,
+    webview_cdp_subscribe,
+    webview_cdp_unsubscribe,
+    webview_extension_load,
+    webview_extension_list,
+    webview_extension_set_enabled,
+    webview_extension_remove,
+    webview_extension_open_popup,
+    webview_extension_respond_permission,
+    speech_recognition_start,
+    speech_recognition_stop,
+    speech_recognition_locales_json
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

@@ -1101,6 +1101,70 @@ class LaufeyBackend {
       laufey_webview_capture_fn /*callback*/, void* /*user_data*/) {
     return LAUFEY_WEBVIEW_UNSUPPORTED;
   }
+  // API 71: Wave 2 (media/PiP), Wave 3 (native CDP), Wave 4 (extensions).
+  virtual int32_t WebViewSetMuted(uint32_t /*webview_id*/, bool /*muted*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewIsMuted(uint32_t /*webview_id*/) {
+    return -1;
+  }
+  virtual int32_t WebViewTogglePip(uint32_t /*webview_id*/,
+                                   laufey_webview_eval_fn /*callback*/,
+                                   void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewGetMediaState(uint32_t /*webview_id*/,
+                                       laufey_webview_eval_fn /*callback*/,
+                                       void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewCdpSend(uint32_t /*webview_id*/,
+                                 const std::string& /*method*/,
+                                 const std::string& /*params_json*/,
+                                 laufey_webview_eval_fn /*callback*/,
+                                 void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewCdpSubscribe(uint32_t /*webview_id*/,
+                                      const std::string& /*event_name*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewCdpUnsubscribe(uint32_t /*webview_id*/,
+                                        const std::string& /*event_name*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewExtensionLoad(const std::string& /*partition*/,
+                                       const std::string& /*path*/,
+                                       laufey_webview_eval_fn /*callback*/,
+                                       void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewExtensionList(const std::string& /*partition*/,
+                                       laufey_webview_eval_fn /*callback*/,
+                                       void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewExtensionSetEnabled(
+      const std::string& /*partition*/, const std::string& /*extension_id*/,
+      bool /*enabled*/, laufey_webview_eval_fn /*callback*/,
+      void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewExtensionRemove(const std::string& /*partition*/,
+                                         const std::string& /*extension_id*/,
+                                         laufey_webview_eval_fn /*callback*/,
+                                         void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewExtensionOpenPopup(const std::string& /*partition*/,
+                                            const std::string& /*extension_id*/,
+                                            uint32_t /*webview_id*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewExtensionRespondPermission(uint64_t /*request_id*/,
+                                                    bool /*allow*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.
   virtual std::string MenuSnapshot(int32_t /*kind*/, uint32_t /*id*/) {
