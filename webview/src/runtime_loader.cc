@@ -733,6 +733,22 @@ static uint32_t Backend_CreateWindowEx(void* data, uint32_t flags) {
   return window_id;
 }
 
+static uint32_t Backend_CreateChildWindow(void* data, uint32_t parent_window_id,
+                                          uint32_t flags) {
+  if (parent_window_id == 0)
+    return 0;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return 0;
+  uint32_t window_id = loader->AllocateWindowId();
+  if (!backend->CreateChildWindow(window_id, parent_window_id, 800, 600,
+                                  flags)) {
+    return 0;
+  }
+  return window_id;
+}
+
 static bool Backend_GetTrayIconBounds(void* data, uint32_t tray_id, int* x,
                                       int* y, int* width, int* height) {
   RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
@@ -2479,6 +2495,7 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.set_js_namespace = Backend_SetJsNamespace;
   backend_api_.create_window = Backend_CreateWindow;
   backend_api_.create_window_ex = Backend_CreateWindowEx;
+  backend_api_.create_child_window = Backend_CreateChildWindow;
   backend_api_.close_window = Backend_CloseWindow;
   backend_api_.set_close_requested_handler = Backend_SetCloseRequestedHandler;
   backend_api_.test_trigger_close_requested = Backend_TestTriggerCloseRequested;

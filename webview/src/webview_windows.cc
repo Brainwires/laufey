@@ -151,6 +151,10 @@ struct WinWindowState {
   // through DWM, the client area left unpainted and the web view's default
   // background transparent.
   bool transparent = false;
+  // LAUFEY_WINDOW_FLAG_NO_ACTIVATE: Show() uses SW_SHOWNOACTIVATE.
+  bool no_activate = false;
+  // OS-attached owner window ID (API 70, 0 = top-level unowned).
+  uint32_t parent_window_id = 0;
   // DevTools (API 40). WebView2 opens them in a top-level window of its
   // browser process and has no API to close them or ask whether they are
   // open, so the window open_devtools brought up is tracked.
@@ -521,6 +525,8 @@ class WebView2Backend : public LaufeyBackend {
   void CreateWindow(uint32_t window_id, int width, int height) override;
   void CreateWindowEx(uint32_t window_id, int width, int height,
                       uint32_t flags) override;
+  bool CreateChildWindow(uint32_t window_id, uint32_t parent_window_id,
+                         int width, int height, uint32_t flags) override;
   void CloseWindow(uint32_t window_id) override;
 
   void Navigate(uint32_t window_id, const std::string& url) override;
@@ -1046,6 +1052,8 @@ class WebView2Backend : public LaufeyBackend {
   // controller callback never fires and the window stays blank. Runs `task`
   // inline when already on the UI thread.
   void RunOnUiThread(std::function<void()> task);
+  bool CreateWindowOnUiThread(uint32_t window_id, uint32_t parent_window_id,
+                              int width, int height, uint32_t flags);
 
   // A page-triggered download in `window_id` (DownloadStarting; UI thread).
   // See laufey_downloads.h.
@@ -1623,9 +1631,44 @@ void WebView2Backend::CreateWindowEx(uint32_t window_id, int width, int height,
   // by the caller, so nothing here needs to return synchronously).
   if (GetCurrentThreadId() != ui_thread_id_) {
     RunOnUiThread([this, window_id, width, height, flags] {
-      CreateWindowEx(window_id, width, height, flags);
+      CreateWindowOnUiThread(window_id, 0, width, height, flags);
     });
     return;
+  }
+  CreateWindowOnUiThread(window_id, 0, width, height, flags);
+}
+
+bool WebView2Backend::CreateChildWindow(uint32_t window_id,
+                                        uint32_t parent_window_id, int width,
+                                        int height, uint32_t flags) {
+  if (parent_window_id == 0 || parent_window_id == window_id)
+    return false;
+  bool ok = false;
+  if (GetCurrentThreadId() == ui_thread_id_) {
+    ok = CreateWindowOnUiThread(window_id, parent_window_id, width, height,
+                                flags);
+  } else {
+    bool ran = RunOnUiThreadSync([&] {
+      ok = CreateWindowOnUiThread(window_id, parent_window_id, width, height,
+                                  flags);
+    });
+    if (!ran)
+      return false;
+  }
+  return ok;
+}
+
+bool WebView2Backend::CreateWindowOnUiThread(uint32_t window_id,
+                                             uint32_t parent_window_id,
+                                             int width, int height,
+                                             uint32_t flags) {
+  HWND parent_hwnd = nullptr;
+  if (parent_window_id != 0) {
+    std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+    auto* parent = GetWindow(parent_window_id);
+    if (!parent || !parent->hwnd || !IsWindow(parent->hwnd))
+      return false;
+    parent_hwnd = parent->hwnd;
   }
 
   DWORD style = WS_OVERLAPPEDWINDOW;
@@ -1639,9 +1682,15 @@ void WebView2Backend::CreateWindowEx(uint32_t window_id, int width, int height,
     ex_style |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
   }
 
+  // Passing a top-level `parent_hwnd` (without WS_CHILD) creates a Win32 owned
+  // window: stays immediately above its owner (and its WebView2 child HWNDs),
+  // occluded by other apps covering the owner, follows minimize/restore, and
+  // is destroyed automatically when the owner is destroyed.
   HWND hwnd = CreateWindowExW(
       ex_style, L"LaufeyWebView2", L"", style, CW_USEDEFAULT, CW_USEDEFAULT,
-      width, height, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+      width, height, parent_hwnd, nullptr, GetModuleHandle(nullptr), nullptr);
+  if (!hwnd)
+    return false;
 
   {
     std::lock_guard<std::recursive_mutex> lock(g_hwnd_mutex);
@@ -1651,6 +1700,8 @@ void WebView2Backend::CreateWindowEx(uint32_t window_id, int width, int height,
   WinWindowState state;
   state.window_id = window_id;
   state.hwnd = hwnd;
+  state.no_activate = (flags & LAUFEY_WINDOW_FLAG_NO_ACTIVATE) != 0;
+  state.parent_window_id = parent_window_id;
   if (flags & LAUFEY_WINDOW_FLAG_TRANSPARENT) {
     laufey_common::WinMakeWindowTransparent(hwnd);
     state.transparent = true;
@@ -1672,11 +1723,10 @@ void WebView2Backend::CreateWindowEx(uint32_t window_id, int width, int height,
   if (!(flags & LAUFEY_WINDOW_FLAG_HIDDEN)) {
     // Showing a non-activating panel must not take foreground from the user's
     // active window.
-    ShowWindow(hwnd, (flags & LAUFEY_WINDOW_FLAG_NO_ACTIVATE)
-                         ? SW_SHOWNOACTIVATE
-                         : SW_SHOW);
+    ShowWindow(hwnd, state.no_activate ? SW_SHOWNOACTIVATE : SW_SHOW);
     UpdateWindow(hwnd);
   }
+  return true;
 }
 
 void WebView2Backend::RegisterSchemeHandler(const std::string& scheme) {
@@ -3317,7 +3367,7 @@ void WebView2Backend::Show(uint32_t window_id) {
   std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
   auto* state = GetWindow(window_id);
   if (state)
-    ShowWindow(state->hwnd, SW_SHOW);
+    ShowWindow(state->hwnd, state->no_activate ? SW_SHOWNOACTIVATE : SW_SHOW);
 }
 
 void WebView2Backend::Hide(uint32_t window_id) {
@@ -3370,7 +3420,9 @@ uint32_t WebView2Backend::WindowCapabilities() {
          // API 57: SetWindowThemeAttribute hides the caption text.
          (laufey_common::WinTitleVisibilityAvailable()
               ? LAUFEY_WINDOW_CAP_TITLE_HIDDEN
-              : 0u);
+              : 0u) |
+         // API 70: Win32 owned windows (CreateWindowExW hWndParent).
+         LAUFEY_WINDOW_CAP_CHILD_WINDOW;
 }
 
 // ---------------------------------------------------------------------------

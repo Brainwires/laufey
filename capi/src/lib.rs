@@ -113,7 +113,7 @@ mod build_support_tests;
 /// (`github.com/denoland/laufey/releases/tag/v{VERSION}`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const LAUFEY_API_VERSION: u32 = 69;
+pub const LAUFEY_API_VERSION: u32 = 70;
 
 /// Creation-time window style flags for [`Window::new_with_options`].
 /// Mirror the `LAUFEY_WINDOW_FLAG_*` constants in `laufey.h`.
@@ -1157,6 +1157,11 @@ pub struct WindowOptions {
   /// WebView backend; see [`MacosHiddenMode`]). Kept ordered in, invisible,
   /// by default.
   pub macos_hidden_mode: MacosHiddenMode,
+  /// Attach the new window to an open parent window (API 70) as an OS child /
+  /// owned window ordered immediately above the parent. When set, window
+  /// creation returns ID `0` if the parent is unknown, closed, or unsupported
+  /// by the backend (see [`WindowCapabilities::child_window`]).
+  pub parent: Option<u32>,
 }
 
 impl WindowOptions {
@@ -1217,7 +1222,11 @@ struct PdfSlot {
 /// activate differently on each).
 fn shows_after_size(api: &LaufeyBackendApi, options: WindowOptions) -> bool {
   !options.hidden
-    && api.create_window_ex.is_some()
+    && if options.parent.is_some() {
+      api.create_child_window.is_some()
+    } else {
+      api.create_window_ex.is_some()
+    }
     && api.show.is_some()
     && (options.overlay || cfg!(target_os = "linux"))
 }
@@ -1236,7 +1245,15 @@ fn create_window_with(
     } else {
       0
     };
-  let id = if let (Some(f), true) = (api.create_window_ex, flags != 0) {
+  let id = if let Some(parent_id) = options.parent {
+    if parent_id == 0 {
+      0
+    } else if let Some(f) = api.create_child_window {
+      unsafe { f(api.backend_data, parent_id, flags) }
+    } else {
+      0
+    }
+  } else if let (Some(f), true) = (api.create_window_ex, flags != 0) {
     unsafe { f(api.backend_data, flags) }
   } else if let Some(f) = api.create_window {
     unsafe { f(api.backend_data) }
@@ -4872,6 +4889,76 @@ mod tests {
     assert_eq!(
       shows_after_size(&fake, WindowOptions::default()),
       cfg!(target_os = "linux")
+    );
+  }
+
+  static CHILD_CALLS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+  unsafe extern "C" fn fake_create_child_window(
+    _backend_data: *mut c_void,
+    parent_window_id: u32,
+    flags: u32,
+  ) -> u32 {
+    CHILD_CALLS.lock().unwrap().push((parent_window_id, flags));
+    if parent_window_id == 42 {
+      99
+    } else {
+      0
+    }
+  }
+
+  #[test]
+  fn child_window_routes_to_create_child_window_and_refuses_zero_or_missing_fn()
+  {
+    let mut fake: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    let opts = WindowOptions {
+      frameless: true,
+      no_activate: true,
+      transparent: true,
+      parent: Some(42),
+      ..Default::default()
+    };
+    // Without create_child_window, parent requests fail closed (0).
+    assert_eq!(create_window_with(&fake, 300, 200, opts), 0);
+
+    fake.create_child_window = Some(fake_create_child_window);
+    CHILD_CALLS.lock().unwrap().clear();
+    // Parent ID 0 fails closed without hitting the backend.
+    assert_eq!(
+      create_window_with(
+        &fake,
+        300,
+        200,
+        WindowOptions {
+          parent: Some(0),
+          ..opts
+        }
+      ),
+      0
+    );
+    assert!(CHILD_CALLS.lock().unwrap().is_empty());
+
+    // Valid parent returns the child ID and forwards all creation flags.
+    assert_eq!(create_window_with(&fake, 300, 200, opts), 99);
+    let calls = std::mem::take(&mut *CHILD_CALLS.lock().unwrap());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, 42);
+    assert_ne!(calls[0].1 & LAUFEY_WINDOW_FLAG_FRAMELESS, 0);
+    assert_ne!(calls[0].1 & LAUFEY_WINDOW_FLAG_NO_ACTIVATE, 0);
+    assert_ne!(calls[0].1 & LAUFEY_WINDOW_FLAG_TRANSPARENT, 0);
+
+    // Unknown/closed parent returns 0 cleanly.
+    assert_eq!(
+      create_window_with(
+        &fake,
+        300,
+        200,
+        WindowOptions {
+          parent: Some(777),
+          ..opts
+        }
+      ),
+      0
     );
   }
 

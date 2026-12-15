@@ -1181,7 +1181,7 @@ static void TestApi69BuildersAndBase64() {
       WebViewCertErrorJson(7, "cancelled", "", "", false, {}, {});
   EXPECT(ce_cancel == R"({"id":7,"state":"cancelled"})");
 
-  EXPECT(LAUFEY_API_VERSION == 69);
+  EXPECT(LAUFEY_API_VERSION == 70);
   EXPECT(LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED == 13);
   EXPECT(LAUFEY_WEBVIEW_EVENT_RESPONSIVE == 14);
   EXPECT(LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED == 15);

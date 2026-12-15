@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 69;
+pub const LAUFEY_API_VERSION: u32 = 70;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1313,6 +1313,9 @@ pub struct LaufeyBackendApi {
       *mut c_void,
     ) -> i32,
   >,
+  // --- OS-attached child windows (API >= 70) ---
+  pub create_child_window:
+    Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> u32>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2377,6 +2380,8 @@ pub fn create_api_base() -> LaufeyBackendApi {
     webview_set_inspectable: None,
     webview_is_inspectable: None,
     webview_print_to_pdf: None,
+    // API 70: Winit does not attach child windows.
+    create_child_window: None,
   }
 }
 

@@ -308,7 +308,18 @@ fn vtable_layout_matches_the_header() {
     autofill_respond,
     set_fedcm_handler,
     fedcm_respond,
-    fedcm_capabilities
+    fedcm_capabilities,
+    webview_capabilities_ex,
+    webview_load_file,
+    webview_get_security_info,
+    webview_cert_error_respond,
+    webview_terminate_process,
+    webview_get_process_info,
+    webview_set_privacy_policy,
+    webview_set_inspectable,
+    webview_is_inspectable,
+    webview_print_to_pdf,
+    create_child_window
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

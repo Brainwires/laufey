@@ -1666,6 +1666,53 @@ fn e2e_main() {
     let visible = wait_for(|| win.get_visible(), 25, 20).await;
     check("show -> get_visible true", visible);
 
+    // ---- OS-attached child window (API 70) -------------------------------
+    if laufey::window_capabilities().child_window() {
+      let bogus_parent = laufey::Window::new_with_options(
+        200,
+        120,
+        laufey::WindowOptions {
+          frameless: true,
+          no_activate: true,
+          transparent: true,
+          hidden: true,
+          parent: Some(999_999),
+          ..Default::default()
+        },
+      );
+      check(
+        "child window with unknown parent id returns 0",
+        bogus_parent.id() == 0,
+      );
+
+      let child = laufey::Window::new_with_options(
+        240,
+        140,
+        laufey::WindowOptions {
+          frameless: true,
+          no_activate: true,
+          transparent: true,
+          hidden: true,
+          parent: Some(win.id()),
+          ..Default::default()
+        },
+      );
+      let child_ok = child.id() != 0;
+      check("child window attaches to open parent", child_ok);
+      if child_ok {
+        child.show();
+        let child_visible = wait_for(|| child.get_visible(), 25, 20).await;
+        check("child window show -> visible", child_visible);
+        child.set_size(260, 150);
+        child.focus();
+        win.focus();
+        child.hide();
+        child.close();
+      }
+    } else {
+      na("child_window (not reported by this backend / compositor)");
+    }
+
     // ---- window handle (capability-probed) -------------------------------
     // Some backends (e.g. the system WebView) intentionally don't expose native
     // window handles and return null / UNKNOWN — that's N/A, not a failure.

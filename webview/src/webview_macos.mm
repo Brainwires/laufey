@@ -87,6 +87,11 @@ struct MacWindowState {
   // (laufey_hidden_window_mac.h): an unthrottled window that didn't ask for
   // LAUFEY_WINDOW_FLAG_MACOS_HIDDEN_ORDER_OUT.
   bool hide_invisibly = false;
+  // OS-attached parent window ID (API 70, 0 = top-level).
+  uint32_t parent_window_id = 0;
+  // Set once the app explicitly calls SetAlwaysOnTop / SetWindowLevel on this
+  // window; until then, an attached child inherits its parent's window level.
+  bool has_explicit_level = false;
 };
 
 static bool ApplyBackgroundThrottling(WKPreferences* preferences,
@@ -100,6 +105,8 @@ class WKWebViewBackend : public LaufeyBackend {
   void CreateWindow(uint32_t window_id, int width, int height) override;
   void CreateWindowEx(uint32_t window_id, int width, int height,
                       uint32_t flags) override;
+  bool CreateChildWindow(uint32_t window_id, uint32_t parent_window_id,
+                         int width, int height, uint32_t flags) override;
   void CloseWindow(uint32_t window_id) override;
 
   void Navigate(uint32_t window_id, const std::string& url) override;
@@ -568,6 +575,13 @@ class WKWebViewBackend : public LaufeyBackend {
   uint64_t devtools_close_watches_ = 0;
   void WatchDevToolsClose(uint32_t window_id, uint64_t watch);
   void RemoveWindowState(uint32_t window_id);
+  void CreateWindowOnMain(uint32_t window_id, uint32_t parent_window_id,
+                          NSWindow* parent_win, int width, int height,
+                          uint32_t flags);
+  void CollectAndDetachChildrenLocked(
+      uint32_t parent_id, NSWindow* parent_win,
+      std::vector<std::pair<uint32_t, NSWindow*>>* out);
+  void PropagateLevelToChildrenLocked(uint32_t parent_id, NSWindow* parent_win);
   void InstallGlobalMonitors();
   void RemoveGlobalMonitors();
   // Install / remove the other-app (forwarding) monitors depending on
@@ -2025,14 +2039,65 @@ void WKWebViewBackend::RemoveWindowState(uint32_t window_id) {
   windows_.erase(it);
 }
 
+void WKWebViewBackend::CollectAndDetachChildrenLocked(
+    uint32_t parent_id, NSWindow* parent_win,
+    std::vector<std::pair<uint32_t, NSWindow*>>* out) {
+  std::vector<uint32_t> child_ids;
+  for (auto& [cid, st] : windows_) {
+    if (st.parent_window_id == parent_id)
+      child_ids.push_back(cid);
+  }
+  for (uint32_t cid : child_ids) {
+    auto it = windows_.find(cid);
+    if (it == windows_.end())
+      continue;
+    NSWindow* child_win = it->second.window;
+    if (child_win) {
+      if (NSWindow* attached_parent = [child_win parentWindow])
+        [attached_parent removeChildWindow:child_win];
+      else if (parent_win)
+        [parent_win removeChildWindow:child_win];
+    }
+    // Recursively detach any grandchildren too.
+    CollectAndDetachChildrenLocked(cid, child_win, out);
+    RemoveWindowState(cid);
+    if (child_win)
+      out->push_back({cid, child_win});
+  }
+}
+
+void WKWebViewBackend::PropagateLevelToChildrenLocked(uint32_t parent_id,
+                                                      NSWindow* parent_win) {
+  if (!parent_win)
+    return;
+  NSWindowLevel level = [parent_win level];
+  for (auto& [cid, st] : windows_) {
+    if (st.parent_window_id != parent_id || st.has_explicit_level || !st.window)
+      continue;
+    [st.window setLevel:level];
+    if ([st.window parentWindow] == parent_win) {
+      [st.window orderWindow:NSWindowAbove
+                  relativeTo:[parent_win windowNumber]];
+    }
+    PropagateLevelToChildrenLocked(cid, st.window);
+  }
+}
+
 void WKWebViewBackend::OnWindowClosedByUser(uint32_t window_id) {
   // Main thread (AppKit delivers windowWillClose: there); safe to take the
   // lock and tear down state while the window finishes closing.
   NSWindow* win = nil;
+  std::vector<std::pair<uint32_t, NSWindow*>> closed_children;
   {
     std::lock_guard<std::mutex> lock(windows_mutex_);
-    if (auto* state = GetWindow(window_id))
+    if (auto* state = GetWindow(window_id)) {
       win = state->window;
+      if (win) {
+        if (NSWindow* parent_win = [win parentWindow])
+          [parent_win removeChildWindow:win];
+      }
+    }
+    CollectAndDetachChildrenLocked(window_id, win, &closed_children);
     RemoveWindowState(window_id);
   }
   // A microphone / camera request it waits on is refused (outside the lock).
@@ -2044,6 +2109,14 @@ void WKWebViewBackend::OnWindowClosedByUser(uint32_t window_id) {
     laufey_common::PasskeyWindowClosing((__bridge const void*)win);
     // So does an auth session sheet (`cancelled`).
     laufey_common::AuthSessionWindowClosing((__bridge const void*)win);
+  }
+  for (auto& [cid, child_win] : closed_children) {
+    laufey_common::MediaCaptureRequests::Instance().ForgetWindow(cid);
+    laufey_common::WillNavigateRequests::Instance().ForgetWindow(cid);
+    laufey_common::PasskeyWindowClosing((__bridge const void*)child_win);
+    laufey_common::AuthSessionWindowClosing((__bridge const void*)child_win);
+    laufey_common::MacForgetInvisibleHide((__bridge void*)child_win);
+    [child_win close];
   }
 }
 
@@ -2293,6 +2366,43 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
   }
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
+      CreateWindowOnMain(window_id, 0, nil, width, height, flags);
+    }
+  });
+}
+
+bool WKWebViewBackend::CreateChildWindow(uint32_t window_id,
+                                         uint32_t parent_window_id, int width,
+                                         int height, uint32_t flags) {
+  if (parent_window_id == 0 || parent_window_id == window_id)
+    return false;
+  __block bool created = false;
+  bool ran = laufey_common::RunOnMainSync(^{
+    @autoreleasepool {
+      NSWindow* parent_win = nil;
+      {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        if (auto* parent = GetWindow(parent_window_id)) {
+          parent_win = parent->window;
+          background_throttling_[window_id] =
+              laufey_common::BackgroundThrottlingFromFlags(flags);
+          UpdateUnthrottledActivityLocked();
+        }
+      }
+      if (!parent_win)
+        return;
+      CreateWindowOnMain(window_id, parent_window_id, parent_win, width, height,
+                         flags);
+      created = true;
+    }
+  });
+  return ran && created;
+}
+
+void WKWebViewBackend::CreateWindowOnMain(uint32_t window_id,
+                                          uint32_t parent_window_id,
+                                          NSWindow* parent_win, int width,
+                                          int height, uint32_t flags) {
       InstallGlobalMonitors();
 
       bool frameless = (flags & LAUFEY_WINDOW_FLAG_FRAMELESS) != 0;
@@ -2320,9 +2430,9 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
 
       NSWindow* window;
       if (no_activate) {
-        // A real non-activating NSPanel floats above normal windows and can
-        // take key focus without activating the app — the native menu-bar /
-        // tray popover behavior.
+        // A real non-activating NSPanel can take key focus without activating
+        // the app. When attached to a parent window (API 70), it shares the
+        // parent's level and Space instead of floating globally above all apps.
         style |= NSWindowStyleMaskNonactivatingPanel;
         NSPanel* panel =
             [[LaufeyPanel alloc] initWithContentRect:frame
@@ -2330,13 +2440,21 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
                                              backing:NSBackingStoreBuffered
                                                defer:NO];
         [panel setBecomesKeyOnlyIfNeeded:YES];
-        [panel setFloatingPanel:YES];
         [panel setHidesOnDeactivate:NO];
-        [panel setLevel:NSPopUpMenuWindowLevel];
-        [panel
-            setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                  NSWindowCollectionBehaviorTransient |
-                                  NSWindowCollectionBehaviorIgnoresCycle];
+        if (parent_win) {
+          [panel setFloatingPanel:NO];
+          [panel setLevel:[parent_win level]];
+          [panel
+              setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorIgnoresCycle];
+        } else {
+          [panel setFloatingPanel:YES];
+          [panel setLevel:NSPopUpMenuWindowLevel];
+          [panel
+              setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                    NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorIgnoresCycle];
+        }
         window = panel;
       } else if (frameless) {
         // Borderless windows must be told they can become key/main, otherwise
@@ -2346,11 +2464,23 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
                       styleMask:style
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        if (parent_win) {
+          [window setLevel:[parent_win level]];
+          [window
+              setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorIgnoresCycle];
+        }
       } else {
         window = [[NSWindow alloc] initWithContentRect:frame
                                              styleMask:style
                                                backing:NSBackingStoreBuffered
                                                  defer:NO];
+        if (parent_win) {
+          [window setLevel:[parent_win level]];
+          [window
+              setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorIgnoresCycle];
+        }
       }
       // Under ARC this object's lifetime is owned entirely by our strong
       // references (the windows_ map, the local `win` in CloseWindow, and the
@@ -2630,6 +2760,7 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
       state.window = window;
       state.webview = webview;
       state.hide_invisibly = laufey_common::HidesInvisiblyFromFlags(flags);
+      state.parent_window_id = parent_window_id;
       state.message_handler = handler;
       state.window_delegate = delegate;
       state.ui_delegate = uiDelegate;
@@ -2653,26 +2784,36 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         // full rate before it is ever shown.
         if (laufey_common::HidesInvisiblyFromFlags(flags))
           laufey_common::MacHideInvisibly((__bridge void*)window);
+      } else if (parent_win) {
+        // Attach above the parent window; shares the parent's level and Space
+        // without stealing focus when no_activate is set.
+        [parent_win addChildWindow:window ordered:NSWindowAbove];
+        if (!no_activate)
+          [window makeKeyAndOrderFront:nil];
       } else if (no_activate) {
         // Show without activating the app / stealing focus.
         [window orderFrontRegardless];
       } else {
         laufey_common::MacRevealWindowAtLaunch((__bridge void*)window);
       }
-    }
-  });
 }
 
 void WKWebViewBackend::CloseWindow(uint32_t window_id) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
       NSWindow* win = nil;
+      std::vector<std::pair<uint32_t, NSWindow*>> closed_children;
       {
         std::lock_guard<std::mutex> lock(windows_mutex_);
         auto it = windows_.find(window_id);
         if (it == windows_.end())
           return;
         win = it->second.window;
+        if (win) {
+          if (NSWindow* parent_win = [win parentWindow])
+            [parent_win removeChildWindow:win];
+        }
+        CollectAndDetachChildrenLocked(window_id, win, &closed_children);
         RemoveWindowState(window_id);
       }
       if (!win)
@@ -2683,6 +2824,15 @@ void WKWebViewBackend::CloseWindow(uint32_t window_id) {
       // Not restored first: that would show it for a moment.
       laufey_common::MacForgetInvisibleHide((__bridge void*)win);
       [win close];
+      for (auto& [cid, child_win] : closed_children) {
+        laufey_common::MediaCaptureRequests::Instance().ForgetWindow(cid);
+        laufey_common::WillNavigateRequests::Instance().ForgetWindow(cid);
+        laufey_common::PasskeyWindowClosing((__bridge const void*)child_win);
+        laufey_common::AuthSessionWindowClosing(
+            (__bridge const void*)child_win);
+        laufey_common::MacForgetInvisibleHide((__bridge void*)child_win);
+        [child_win close];
+      }
     }
   });
 }
@@ -3582,8 +3732,10 @@ void WKWebViewBackend::SetAlwaysOnTop(uint32_t window_id, bool always_on_top) {
       std::lock_guard<std::mutex> lock(windows_mutex_);
       auto* state = GetWindow(window_id);
       if (state) {
+        state->has_explicit_level = true;
         [state->window setLevel:always_on_top ? NSFloatingWindowLevel
                                               : NSNormalWindowLevel];
+        PropagateLevelToChildrenLocked(window_id, state->window);
       }
     }
   });
@@ -3708,14 +3860,13 @@ bool WKWebViewBackend::SetVisibleOnAllWorkspaces(uint32_t window_id,
 bool WKWebViewBackend::SetWindowLevel(uint32_t window_id, int32_t level) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      NSWindow* win = nil;
-      {
-        std::lock_guard<std::mutex> lock(windows_mutex_);
-        if (auto* state = GetWindow(window_id))
-          win = state->window;
+      std::lock_guard<std::mutex> lock(windows_mutex_);
+      auto* state = GetWindow(window_id);
+      if (state && state->window) {
+        state->has_explicit_level = true;
+        laufey_common::MacSetWindowLevel((__bridge void*)state->window, level);
+        PropagateLevelToChildrenLocked(window_id, state->window);
       }
-      if (win)
-        laufey_common::MacSetWindowLevel((__bridge void*)win, level);
     }
   });
   return true;
@@ -3992,18 +4143,35 @@ void WKWebViewBackend::Show(uint32_t window_id) {
     @autoreleasepool {
       NSWindow* win = nil;
       WKWebView* web = nil;
+      NSWindow* parent_win = nil;
+      bool explicit_level = false;
       {
         std::lock_guard<std::mutex> lock(windows_mutex_);
         auto* state = GetWindow(window_id);
         if (state) {
           win = state->window;
           web = state->webview;
+          explicit_level = state->has_explicit_level;
+          if (state->parent_window_id != 0) {
+            if (auto* parent = GetWindow(state->parent_window_id))
+              parent_win = parent->window;
+          }
         }
       }
       if (!win)
         return;
       laufey_common::MacRestoreFromInvisibleHide((__bridge void*)win);
-      if (laufey_common::MacIsNonActivatingWindow((__bridge void*)win)) {
+      if (parent_win) {
+        if (!explicit_level)
+          [win setLevel:[parent_win level]];
+        if ([win parentWindow] != parent_win) {
+          [parent_win addChildWindow:win ordered:NSWindowAbove];
+        } else {
+          [win orderWindow:NSWindowAbove relativeTo:[parent_win windowNumber]];
+        }
+        if (!laufey_common::MacIsNonActivatingWindow((__bridge void*)win))
+          [win makeKeyAndOrderFront:nil];
+      } else if (laufey_common::MacIsNonActivatingWindow((__bridge void*)win)) {
         // A non-activating panel never activates the app and never takes
         // the keyboard by being shown, as when it is created shown; focus()
         // is how it becomes key.
@@ -4040,6 +4208,8 @@ void WKWebViewBackend::Hide(uint32_t window_id) {
       // one, and every other, is ordered out.
       if (invisibly && laufey_common::MacHideInvisibly((__bridge void*)win))
         return;
+      if (NSWindow* parent_win = [win parentWindow])
+        [parent_win removeChildWindow:win];
       [win orderOut:nil];
     }
   });
@@ -4050,17 +4220,30 @@ void WKWebViewBackend::Focus(uint32_t window_id) {
     @autoreleasepool {
       NSWindow* win = nil;
       WKWebView* web = nil;
+      NSWindow* parent_win = nil;
+      bool explicit_level = false;
       {
         std::lock_guard<std::mutex> lock(windows_mutex_);
         auto* state = GetWindow(window_id);
         if (state) {
           win = state->window;
           web = state->webview;
+          explicit_level = state->has_explicit_level;
+          if (state->parent_window_id != 0) {
+            if (auto* parent = GetWindow(state->parent_window_id))
+              parent_win = parent->window;
+          }
         }
       }
       if (win) {
         // Focusing a hidden window shows it.
         laufey_common::MacRestoreFromInvisibleHide((__bridge void*)win);
+        if (parent_win) {
+          if (!explicit_level)
+            [win setLevel:[parent_win level]];
+          if ([win parentWindow] != parent_win)
+            [parent_win addChildWindow:win ordered:NSWindowAbove];
+        }
         // Activates ignoring other apps without touching the activation
         // policy: an Accessory app's window comes to the front and is key.
         laufey_common::MacFocusWindow((__bridge void*)win);
@@ -4601,7 +4784,9 @@ uint32_t WKWebViewBackend::WindowCapabilities() {
          LAUFEY_WINDOW_CAP_TITLE_HIDDEN |
          (laufey_common::MacToolbarStyleAvailable()
               ? LAUFEY_WINDOW_CAP_TOOLBAR_STYLE
-              : 0u);
+              : 0u) |
+         // API 70: NSWindow addChildWindow:ordered:NSWindowAbove.
+         LAUFEY_WINDOW_CAP_CHILD_WINDOW;
 }
 
 void WKWebViewBackend::SetWindowState(uint32_t window_id, int action) {

@@ -1290,6 +1290,8 @@ class WebKitGTKBackend : public LaufeyBackend {
   void CreateWindow(uint32_t window_id, int width, int height) override;
   void CreateWindowEx(uint32_t window_id, int width, int height,
                       uint32_t flags) override;
+  bool CreateChildWindow(uint32_t window_id, uint32_t parent_window_id,
+                         int width, int height, uint32_t flags) override;
   void CloseWindow(uint32_t window_id) override;
 
   void Navigate(uint32_t window_id, const std::string& url) override;
@@ -1733,6 +1735,8 @@ class WebKitGTKBackend : public LaufeyBackend {
 
  private:
   LinuxWindowState* GetWindow(uint32_t window_id);
+  bool CreateWindowInternal(uint32_t window_id, uint32_t parent_window_id,
+                            int width, int height, uint32_t flags);
 
   std::map<uint32_t, LinuxWindowState> windows_;
   std::mutex windows_mutex_;
@@ -2349,11 +2353,44 @@ void WebKitGTKBackend::CreateWindow(uint32_t window_id, int width, int height) {
 
 void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
                                       uint32_t flags) {
+  CreateWindowInternal(window_id, 0, width, height, flags);
+}
+
+bool WebKitGTKBackend::CreateChildWindow(uint32_t window_id,
+                                         uint32_t parent_window_id, int width,
+                                         int height, uint32_t flags) {
+  if (parent_window_id == 0 || parent_window_id == window_id)
+    return false;
+  return CreateWindowInternal(window_id, parent_window_id, width, height,
+                              flags);
+}
+
+bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
+                                            uint32_t parent_window_id,
+                                            int width, int height,
+                                            uint32_t flags) {
+  bool created = false;
   gtk_invoke_sync([&] {
     static std::once_flag dark_theme_once;
     std::call_once(dark_theme_once, init_dark_theme_sync);
 
+    GtkWidget* parent_window = nullptr;
+    if (parent_window_id != 0) {
+      std::lock_guard<std::mutex> lock(windows_mutex_);
+      auto* parent = GetWindow(parent_window_id);
+      if (!parent || !parent->window)
+        return;
+      parent_window = parent->window;
+    }
+
     GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    if (parent_window) {
+      // Attach above parent (X11 WM_TRANSIENT_FOR / Wayland xdg_toplevel
+      // set_parent) and close cleanly when the parent is destroyed.
+      gtk_window_set_transient_for(GTK_WINDOW(window),
+                                   GTK_WINDOW(parent_window));
+      gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
+    }
     if (flags & LAUFEY_WINDOW_FLAG_OVERLAY) {
       // A wlr-layer-shell overlay surface where the compositor has one (API
       // 50); an ordinary window elsewhere. Before the window is realized.
@@ -2573,7 +2610,9 @@ void WebKitGTKBackend::CreateWindowEx(uint32_t window_id, int width, int height,
     if (!(flags & LAUFEY_WINDOW_FLAG_HIDDEN)) {
       gtk_widget_show_all(window);
     }
+    created = true;
   });
+  return created;
 }
 
 void WebKitGTKBackend::CloseWindow(uint32_t window_id) {
@@ -3239,9 +3278,10 @@ uint32_t WebKitGTKBackend::WindowCapabilities() {
   bool wayland = false;
   gtk_invoke_sync(
       [&] { wayland = LaufeyIsWaylandDisplay(gdk_display_get_default()); });
-  // Wayland clients can't place their windows.
+  // Wayland clients can't place their windows, so childWindow (which requires
+  // both positioning and z-order above the parent) is reported on X11 only.
   if (!wayland)
-    caps |= LAUFEY_WINDOW_CAP_SET_POSITION;
+    caps |= LAUFEY_WINDOW_CAP_SET_POSITION | LAUFEY_WINDOW_CAP_CHILD_WINDOW;
   // API 60: the X server tells the stacking order and the pointer; a
   // Wayland compositor tells a client neither.
   if (!wayland && laufey_common::LinuxX11StackingAvailable())

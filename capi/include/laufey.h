@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 69
+#define LAUFEY_API_VERSION 70
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -260,6 +260,11 @@ extern "C" {
 // `corner_radius` (API 62; macOS WKWebView). Windows 11 maps a radius to
 // DWM's round / small-round / square corners without reporting this bit.
 #define LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS (1u << 28)
+// create_child_window attaches a new window to a parent as an OS child / owned
+// window ordered immediately above the parent where positioning and z-order
+// both work (API 70: macOS AppKit, Windows Win32, Linux GTK on X11; false on
+// Wayland where clients cannot position windows).
+#define LAUFEY_WINDOW_CAP_CHILD_WINDOW (1u << 29)
 
 // --- Drag and drop (API >= 39) ----------------------------------------------
 //
@@ -4335,6 +4340,16 @@ struct laufey_backend_api {
                                   const char* options_json,
                                   laufey_webview_capture_fn callback,
                                   void* user_data);
+
+  // --- OS-attached child windows (API >= 70) ---------------------------------
+  //
+  // Creates a new window attached to `parent_window_id` as an OS child / owned
+  // window ordered immediately above the parent (LAUFEY_WINDOW_CAP_CHILD_WINDOW).
+  // `flags` is the same LAUFEY_WINDOW_FLAG_* bitmask as create_window_ex.
+  // Returns the new window's ID (> 0), or 0 if `parent_window_id` is unknown /
+  // closed or child windows are unsupported on this backend.
+  uint32_t (*create_child_window)(void* backend_data, uint32_t parent_window_id,
+                                  uint32_t flags);
 };
 
 #ifdef __cplusplus
