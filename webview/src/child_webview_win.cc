@@ -3778,10 +3778,9 @@ int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
                              now - v->last_cpu_wall)
                              .count();
             if (dt_ns >= 10'000'000 && cpu_ns >= v->last_cpu_ns) {
-              double pct =
-                  (static_cast<double>(cpu_ns - v->last_cpu_ns) /
-                   static_cast<double>(dt_ns)) *
-                  100.0;
+              double pct = (static_cast<double>(cpu_ns - v->last_cpu_ns) /
+                            static_cast<double>(dt_ns)) *
+                           100.0;
               v->last_cpu_percent = pct;
               v->last_cpu_ns = cpu_ns;
               v->last_cpu_wall = now;
@@ -4421,7 +4420,8 @@ void HandleWinSmtcCommand(uint32_t view_id, UINT cmd) {
     return;
   if (cmd == kWinSmtcPlay) {
     v->webview->ExecuteScript(
-        L"document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()=>{}))",
+        L"document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()"
+        L"=>{}))",
         nullptr);
   } else if (cmd == kWinSmtcPause) {
     v->webview->ExecuteScript(
@@ -4429,7 +4429,8 @@ void HandleWinSmtcCommand(uint32_t view_id, UINT cmd) {
         nullptr);
   } else if (cmd == kWinSmtcStop) {
     v->webview->ExecuteScript(
-        L"document.querySelectorAll('video,audio').forEach(e=>{e.pause();try{e.currentTime=0;}catch(_){}})",
+        L"document.querySelectorAll('video,audio').forEach(e=>{e.pause();try{e."
+        L"currentTime=0;}catch(_){}})",
         nullptr);
   }
 }
@@ -4576,11 +4577,10 @@ int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
   if (!Find(id))
     return LAUFEY_WEBVIEW_CLOSED;
   bool jpeg = opts.format == LAUFEY_WEBVIEW_CAPTURE_JPEG;
-  std::string params = std::string("{\"format\":\"") + (jpeg ? "jpeg" : "png") +
-                       "\"" +
-                       (jpeg ? ",\"quality\":" + std::to_string(opts.quality)
-                             : "") +
-                       ",\"fromSurface\":true";
+  std::string params =
+      std::string("{\"format\":\"") + (jpeg ? "jpeg" : "png") + "\"" +
+      (jpeg ? ",\"quality\":" + std::to_string(opts.quality) : "") +
+      ",\"fromSurface\":true";
   if (!opts.full_page && !opts.has_clip && !(opts.scale > 0.0)) {
     CaptureWith(id, params, callback, user_data);
     return LAUFEY_WEBVIEW_OK;
@@ -4595,7 +4595,8 @@ int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
         laufey::ValuePtr content = ok ? Field(r, "cssContentSize") : nullptr;
         double vw = NumberField(css, "clientWidth");
         double vh = NumberField(css, "clientHeight");
-        double dpr = (vw > 0.0) ? (NumberField(device, "clientWidth") / vw) : 1.0;
+        double dpr =
+            (vw > 0.0) ? (NumberField(device, "clientWidth") / vw) : 1.0;
         if (!(dpr > 0.0))
           dpr = 1.0;
         double clip_scale = (copy.scale > 0.0) ? (copy.scale / dpr) : 1.0;
@@ -4621,7 +4622,8 @@ int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
         } else if (vw > 0.0 && vh > 0.0) {
           p += ",\"clip\":{\"x\":" + JsonNumber(NumberField(css, "pageX")) +
                ",\"y\":" + JsonNumber(NumberField(css, "pageY")) +
-               ",\"width\":" + JsonNumber(vw) + ",\"height\":" + JsonNumber(vh) +
+               ",\"width\":" + JsonNumber(vw) +
+               ",\"height\":" + JsonNumber(vh) +
                ",\"scale\":" + JsonNumber(clip_scale) + "}";
         }
         CaptureWith(id, p, callback, user_data);
@@ -4742,7 +4744,8 @@ int32_t DeleteCookie(const std::string& partition,
               if (read_str(&ICoreWebView2Cookie::get_Name) != target.name)
                 continue;
               if (!laufey_common::CookieDomainEquals(
-                      read_str(&ICoreWebView2Cookie::get_Domain), target.domain))
+                      read_str(&ICoreWebView2Cookie::get_Domain),
+                      target.domain))
                 continue;
               if (!target.path.empty() &&
                   read_str(&ICoreWebView2Cookie::get_Path) != target.path)

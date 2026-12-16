@@ -1233,13 +1233,15 @@ void TestApi72OptionsAndParsers() {
   // 1. isolatedProcess option on create_webview.
   WebViewOptions iso;
   std::string err;
-  EXPECT(ParseWebViewOptions(
-             R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"isolatedProcess":true})",
-             &iso, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"isolatedProcess":true})",
+          &iso, &err) == LAUFEY_WEBVIEW_OK);
   EXPECT(iso.isolated_process == true);
-  EXPECT(ParseWebViewOptions(
-             R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"isolatedProcess":"yes"})",
-             &iso, &err) == LAUFEY_WEBVIEW_INVALID);
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"isolatedProcess":"yes"})",
+          &iso, &err) == LAUFEY_WEBVIEW_INVALID);
 
   // 2. WebViewProcessInfoJson with cpuPercent.
   EXPECT(WebViewProcessInfoJson(true, 1234, true, 4096, true, 12.34) ==
@@ -1254,9 +1256,10 @@ void TestApi72OptionsAndParsers() {
   EXPECT(ParseWebViewCaptureOptions("{}", &cap, &err) == LAUFEY_WEBVIEW_OK);
   EXPECT(cap.format == LAUFEY_WEBVIEW_CAPTURE_PNG && !cap.full_page &&
          !cap.has_clip);
-  EXPECT(ParseWebViewCaptureOptions(
-             R"({"format":"jpeg","quality":70,"scale":2,"fullPage":true,"clip":{"x":10,"y":20,"width":300,"height":400}})",
-             &cap, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(
+      ParseWebViewCaptureOptions(
+          R"({"format":"jpeg","quality":70,"scale":2,"fullPage":true,"clip":{"x":10,"y":20,"width":300,"height":400}})",
+          &cap, &err) == LAUFEY_WEBVIEW_OK);
   EXPECT(cap.format == LAUFEY_WEBVIEW_CAPTURE_JPEG && cap.quality == 70 &&
          cap.scale == 2.0 && cap.full_page && cap.has_clip &&
          cap.clip.x == 10.0 && cap.clip.y == 20.0 && cap.clip.width == 300.0 &&
@@ -1306,9 +1309,10 @@ void TestApi72OptionsAndParsers() {
 
   // 5. Now Playing & MediaCommand JSON.
   WebViewNowPlayingFields np;
-  EXPECT(ParseWebViewNowPlaying(
-             R"({"title":"Track","artist":"Artist","album":"Album","playing":true,"durationSec":180,"positionSec":42.5,"canNext":true,"canPrevious":false})",
-             &np, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(
+      ParseWebViewNowPlaying(
+          R"({"title":"Track","artist":"Artist","album":"Album","playing":true,"durationSec":180,"positionSec":42.5,"canNext":true,"canPrevious":false})",
+          &np, &err) == LAUFEY_WEBVIEW_OK);
   EXPECT(np.active && np.has_title && np.title == "Track" && np.has_playing &&
          np.playing && np.has_duration && np.duration_sec == 180.0 &&
          np.has_position && np.position_sec == 42.5 && np.has_can_next &&

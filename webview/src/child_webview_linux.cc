@@ -2373,16 +2373,16 @@ void OnSnapshotDone(GObject* source, GAsyncResult* res, gpointer data) {
       }
     }
     if (call->scale > 0) {
-      double css_w = call->has_clip
-                         ? call->clip_w
-                         : (call->full_page
-                                ? cairo_image_surface_get_width(surface) / sx
-                                : call->css_width);
-      double css_h = call->has_clip
-                         ? call->clip_h
-                         : (call->full_page
-                                ? cairo_image_surface_get_height(surface) / sy
-                                : call->css_height);
+      double css_w =
+          call->has_clip
+              ? call->clip_w
+              : (call->full_page ? cairo_image_surface_get_width(surface) / sx
+                                 : call->css_width);
+      double css_h =
+          call->has_clip
+              ? call->clip_h
+              : (call->full_page ? cairo_image_surface_get_height(surface) / sy
+                                 : call->css_height);
       int width = std::max(1, static_cast<int>(css_w * call->scale + 0.5));
       int height = std::max(1, static_cast<int>(css_h * call->scale + 0.5));
       if (cairo_surface_t* scaled = Rescale(surface, width, height)) {
@@ -3098,8 +3098,7 @@ uint32_t CapabilitiesEx() {
       LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
       LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES | LAUFEY_WEBVIEW_CAP_EX_GPC_JS |
       LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
-      LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
-      LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
+      LAUFEY_WEBVIEW_CAP_EX_SUSPEND | LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
       LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP |
       LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS |
       LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION;
@@ -3530,19 +3529,11 @@ int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
   WebKitSnapshotRegion region = (opts.full_page || opts.has_clip)
                                     ? WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT
                                     : WEBKIT_SNAPSHOT_REGION_VISIBLE;
-  auto* call = new CaptureCall{callback,
-                               user_data,
-                               opts.format,
-                               opts.quality,
-                               opts.scale,
-                               v->bounds.width,
-                               v->bounds.height,
-                               opts.full_page,
-                               opts.has_clip,
-                               opts.clip.x,
-                               opts.clip.y,
-                               opts.clip.width,
-                               opts.clip.height};
+  auto* call = new CaptureCall{
+      callback,        user_data,       opts.format,      opts.quality,
+      opts.scale,      v->bounds.width, v->bounds.height, opts.full_page,
+      opts.has_clip,   opts.clip.x,     opts.clip.y,      opts.clip.width,
+      opts.clip.height};
   webkit_web_view_get_snapshot(v->view, region, WEBKIT_SNAPSHOT_OPTIONS_NONE,
                                v->cancellable, OnSnapshotDone, call);
   return LAUFEY_WEBVIEW_OK;
@@ -3756,7 +3747,8 @@ constexpr const char* kMprisIntrospectionXml =
     "    <method name='PlayPause'/>"
     "    <method name='Stop'/>"
     "    <method name='Play'/>"
-    "    <method name='Seek'><arg direction='in' name='Offset' type='x'/></method>"
+    "    <method name='Seek'><arg direction='in' name='Offset' "
+    "type='x'/></method>"
     "    <method name='SetPosition'>"
     "      <arg direction='in' name='TrackId' type='o'/>"
     "      <arg direction='in' name='Position' type='x'/>"
@@ -3875,9 +3867,9 @@ void HandleMprisPlayerCall(GDBusConnection*, const gchar*, const gchar*,
     if (std::strcmp(method_name, "Play") == 0) {
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
            laufey_common::WebViewMediaCommandJson("play"));
-      RunLinuxMediaJs(
-          v,
-          "document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()=>{}))");
+      RunLinuxMediaJs(v,
+                      "document.querySelectorAll('video,audio').forEach(e=>e."
+                      "play().catch(()=>{}))");
     } else if (std::strcmp(method_name, "Pause") == 0) {
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
            laufey_common::WebViewMediaCommandJson("pause"));
@@ -3888,18 +3880,19 @@ void HandleMprisPlayerCall(GDBusConnection*, const gchar*, const gchar*,
            laufey_common::WebViewMediaCommandJson("toggle"));
       if (webkit_web_view_is_playing_audio(v->view)) {
         RunLinuxMediaJs(
-            v, "document.querySelectorAll('video,audio').forEach(e=>e.pause())");
-      } else {
-        RunLinuxMediaJs(
             v,
-            "document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()=>{}))");
+            "document.querySelectorAll('video,audio').forEach(e=>e.pause())");
+      } else {
+        RunLinuxMediaJs(v,
+                        "document.querySelectorAll('video,audio').forEach(e=>e."
+                        "play().catch(()=>{}))");
       }
     } else if (std::strcmp(method_name, "Stop") == 0) {
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
            laufey_common::WebViewMediaCommandJson("stop"));
-      RunLinuxMediaJs(
-          v,
-          "document.querySelectorAll('video,audio').forEach(e=>{e.pause();try{e.currentTime=0;}catch(_){}})");
+      RunLinuxMediaJs(v,
+                      "document.querySelectorAll('video,audio').forEach(e=>{e."
+                      "pause();try{e.currentTime=0;}catch(_){}})");
     } else if (std::strcmp(method_name, "Next") == 0) {
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
            laufey_common::WebViewMediaCommandJson("next"));
@@ -3914,10 +3907,10 @@ void HandleMprisPlayerCall(GDBusConnection*, const gchar*, const gchar*,
       Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
            laufey_common::WebViewMediaCommandJson("seek", true, sec));
       char js[256];
-      std::snprintf(
-          js, sizeof(js),
-          "document.querySelectorAll('video,audio').forEach(e=>{try{e.currentTime=%.3f;}catch(_){}})",
-          sec);
+      std::snprintf(js, sizeof(js),
+                    "document.querySelectorAll('video,audio').forEach(e=>{try{"
+                    "e.currentTime=%.3f;}catch(_){}})",
+                    sec);
       RunLinuxMediaJs(v, js);
     } else if (std::strcmp(method_name, "Seek") == 0 && parameters) {
       gint64 offset_us = 0;
@@ -3990,12 +3983,14 @@ bool EnsureLinuxMpris() {
       [](GDBusConnection*, const gchar*, const gchar*, const gchar*,
          const gchar*, GVariant*, GDBusMethodInvocation* inv,
          gpointer) { g_dbus_method_invocation_return_value(inv, nullptr); },
-      HandleMprisRootProp, nullptr, {nullptr}};
+      HandleMprisRootProp,
+      nullptr,
+      {nullptr}};
   static const GDBusInterfaceVTable kPlayerVtable = {
       HandleMprisPlayerCall, HandleMprisPlayerProp, nullptr, {nullptr}};
   s.root_reg_id = g_dbus_connection_register_object(
-      s.bus, "/org/mpris/MediaPlayer2", s.node_info->interfaces[0], &kRootVtable,
-      nullptr, nullptr, nullptr);
+      s.bus, "/org/mpris/MediaPlayer2", s.node_info->interfaces[0],
+      &kRootVtable, nullptr, nullptr, nullptr);
   s.player_reg_id = g_dbus_connection_register_object(
       s.bus, "/org/mpris/MediaPlayer2", s.node_info->interfaces[1],
       &kPlayerVtable, nullptr, nullptr, nullptr);

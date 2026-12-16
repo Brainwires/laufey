@@ -4326,9 +4326,8 @@ int32_t WebView2Backend::WebViewSetSuspended(uint32_t webview_id,
 
 int32_t WebView2Backend::WebViewIsSuspended(uint32_t webview_id) {
   int32_t res = -1;
-  RunOnUiThreadSync([&] {
-    res = laufey_child_webview_win::IsSuspended(webview_id);
-  });
+  RunOnUiThreadSync(
+      [&] { res = laufey_child_webview_win::IsSuspended(webview_id); });
   return res;
 }
 

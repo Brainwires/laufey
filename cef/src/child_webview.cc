@@ -3721,8 +3721,8 @@ int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
   laufey_common::WebViewCaptureOptions copy = opts;
   SendDevTools(
       id, "Page.getLayoutMetrics", CefDictionaryValue::Create(),
-      [id, params, copy, callback, user_data](
-          bool ok, CefRefPtr<CefDictionaryValue> r) {
+      [id, params, copy, callback, user_data](bool ok,
+                                              CefRefPtr<CefDictionaryValue> r) {
         auto viewport = [&](const char* key) {
           return ok && r && r->GetType(key) == VTYPE_DICTIONARY
                      ? r->GetDictionary(key)
@@ -3792,7 +3792,9 @@ class ListCookiesVisitor : public CefCookieVisitor {
  public:
   ListCookiesVisitor(std::string filter, laufey_webview_eval_fn callback,
                      void* user_data)
-      : filter_(std::move(filter)), callback_(callback), user_data_(user_data) {}
+      : filter_(std::move(filter)),
+        callback_(callback),
+        user_data_(user_data) {}
 
   ~ListCookiesVisitor() override {
     std::string json = laufey_common::WebViewCookieListJson(cookies_);
@@ -3841,7 +3843,9 @@ class DeleteCookiesVisitor : public CefCookieVisitor {
  public:
   DeleteCookiesVisitor(laufey_common::WebViewDeleteCookieRequest target,
                        laufey_webview_eval_fn callback, void* user_data)
-      : target_(std::move(target)), callback_(callback), user_data_(user_data) {}
+      : target_(std::move(target)),
+        callback_(callback),
+        user_data_(user_data) {}
 
   ~DeleteCookiesVisitor() override {
     std::string json = "{\"deleted\":" + std::to_string(deleted_) + "}";
@@ -3890,8 +3894,8 @@ int32_t ListCookies(const std::string& partition, const std::string& domain,
     return LAUFEY_WEBVIEW_OK;
   }
   CefRefPtr<CefCookieManager> cm = ctx->GetCookieManager(nullptr);
-  if (!cm ||
-      !cm->VisitAllCookies(new ListCookiesVisitor(domain, callback, user_data))) {
+  if (!cm || !cm->VisitAllCookies(
+                 new ListCookiesVisitor(domain, callback, user_data))) {
     callback(user_data, LAUFEY_WEBVIEW_FAILED, "VisitAllCookies failed");
   }
   return LAUFEY_WEBVIEW_OK;

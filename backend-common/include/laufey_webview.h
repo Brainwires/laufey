@@ -218,8 +218,7 @@ std::string WebViewCertErrorJson(uint64_t id, const char* state,
                                  const std::vector<std::string>& errors,
                                  const std::vector<std::string>& chain_der_b64);
 std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
-                                   bool has_memory_bytes,
-                                   uint64_t memory_bytes,
+                                   bool has_memory_bytes, uint64_t memory_bytes,
                                    bool has_cpu_percent = false,
                                    double cpu_percent = 0.0);
 

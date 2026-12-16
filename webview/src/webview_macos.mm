@@ -3374,8 +3374,8 @@ int32_t WKWebViewBackend::WebViewListCookies(const std::string& partition,
   std::string part = partition;
   std::string dom = domain;
   laufey_common::RunOnMainSync(^{
-    status = laufey_child_webview_mac::ListCookies(part, dom, callback,
-                                                   user_data);
+    status =
+        laufey_child_webview_mac::ListCookies(part, dom, callback, user_data);
   });
   return status;
 }
@@ -3388,8 +3388,8 @@ int32_t WKWebViewBackend::WebViewDeleteCookie(
   std::string part = partition;
   laufey_common::WebViewDeleteCookieRequest copy = req;
   laufey_common::RunOnMainSync(^{
-    status = laufey_child_webview_mac::DeleteCookie(part, copy, callback,
-                                                    user_data);
+    status =
+        laufey_child_webview_mac::DeleteCookie(part, copy, callback, user_data);
   });
   return status;
 }

@@ -3470,10 +3470,9 @@ int32_t GetProcessInfo(uint32_t view_id, laufey_webview_eval_fn callback,
                              now - v->last_cpu_wall)
                              .count();
             if (dt_ns >= 10'000'000 && cpu_ns >= v->last_cpu_ns) {
-              double pct =
-                  (static_cast<double>(cpu_ns - v->last_cpu_ns) /
-                   static_cast<double>(dt_ns)) *
-                  100.0;
+              double pct = (static_cast<double>(cpu_ns - v->last_cpu_ns) /
+                            static_cast<double>(dt_ns)) *
+                           100.0;
               v->last_cpu_percent = pct;
               v->last_cpu_ns = cpu_ns;
               v->last_cpu_wall = now;
@@ -3718,10 +3717,9 @@ void DispatchMediaCommandToActiveView(const char* action,
       if ([target->view respondsToSelector:sel]) {
         ((void (*)(id, SEL, id))objc_msgSend)(target->view, sel, nil);
       } else {
-        [target->view
-            evaluateJavaScript:
-                @"document.querySelectorAll('video,audio').forEach(e=>e.pause())"
-             completionHandler:nil];
+        [target->view evaluateJavaScript:@"document.querySelectorAll('video,"
+                                         @"audio').forEach(e=>e.pause())"
+                       completionHandler:nil];
       }
     } else {
       SEL sel =
@@ -3797,7 +3795,8 @@ void EnsureRemoteCommandCenter() {
       addTargetWithHandler:^MPRemoteCommandHandlerStatus(
           MPRemoteCommandEvent* event) {
         double pos = 0.0;
-        if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
+        if ([event
+                isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
           pos = static_cast<MPChangePlaybackPositionCommandEvent*>(event)
                     .positionTime;
         }
@@ -4754,28 +4753,27 @@ int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
     }
     double eff_scale = opts.scale > 0.0 ? opts.scale : backing;
     int32_t quality = opts.quality;
-    [v->view
-        createPDFWithConfiguration:pdf_cfg
-                 completionHandler:^(NSData* pdf_data, NSError* error) {
-                   if (error || !pdf_data) {
-                     std::string msg =
-                         error ? Utf8(error.localizedDescription)
-                               : std::string("full-page capture failed");
-                     callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
-                              msg.c_str());
-                     return;
-                   }
-                   NSData* img =
-                       RasterizePdfToImage(pdf_data, eff_scale, jpeg, quality);
-                   if (!img) {
-                     callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
-                              "full-page capture rasterization failed");
-                     return;
-                   }
-                   callback(user_data, LAUFEY_WEBVIEW_OK,
-                            static_cast<const uint8_t*>(img.bytes), img.length,
-                            nullptr);
-                 }];
+    [v->view createPDFWithConfiguration:pdf_cfg
+                      completionHandler:^(NSData* pdf_data, NSError* error) {
+                        if (error || !pdf_data) {
+                          std::string msg =
+                              error ? Utf8(error.localizedDescription)
+                                    : std::string("full-page capture failed");
+                          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                                   msg.c_str());
+                          return;
+                        }
+                        NSData* img = RasterizePdfToImage(pdf_data, eff_scale,
+                                                          jpeg, quality);
+                        if (!img) {
+                          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                                   "full-page capture rasterization failed");
+                          return;
+                        }
+                        callback(user_data, LAUFEY_WEBVIEW_OK,
+                                 static_cast<const uint8_t*>(img.bytes),
+                                 img.length, nullptr);
+                      }];
     return LAUFEY_WEBVIEW_OK;
   }
   return LAUFEY_WEBVIEW_UNSUPPORTED;

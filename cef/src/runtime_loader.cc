@@ -4473,17 +4473,16 @@ static int32_t Backend_WebViewListCookies(void* /*data*/, const char* partition,
                                           void* user_data) {
   if (!callback)
     return LAUFEY_WEBVIEW_INVALID;
-  std::string part =
-      (partition && *partition)
-          ? std::string(partition)
-          : std::string(laufey_common::kDefaultWebViewPartition);
+  std::string part = (partition && *partition)
+                         ? std::string(partition)
+                         : std::string(laufey_common::kDefaultWebViewPartition);
   if (!laufey_common::IsValidPartitionName(part))
     return LAUFEY_WEBVIEW_INVALID;
   std::string dom = domain ? std::string(domain) : std::string();
   int32_t status = LAUFEY_WEBVIEW_FAILED;
   cef_invoke_sync([&] {
-    status = laufey_cef_child_webview::ListCookies(part, dom, callback,
-                                                   user_data);
+    status =
+        laufey_cef_child_webview::ListCookies(part, dom, callback, user_data);
   });
   return status;
 }
@@ -4495,10 +4494,9 @@ static int32_t Backend_WebViewDeleteCookie(void* /*data*/,
                                            void* user_data) {
   if (!callback || !cookie_json || !*cookie_json)
     return LAUFEY_WEBVIEW_INVALID;
-  std::string part =
-      (partition && *partition)
-          ? std::string(partition)
-          : std::string(laufey_common::kDefaultWebViewPartition);
+  std::string part = (partition && *partition)
+                         ? std::string(partition)
+                         : std::string(laufey_common::kDefaultWebViewPartition);
   if (!laufey_common::IsValidPartitionName(part))
     return LAUFEY_WEBVIEW_INVALID;
   laufey_common::WebViewDeleteCookieRequest req;
@@ -4509,8 +4507,8 @@ static int32_t Backend_WebViewDeleteCookie(void* /*data*/,
     return parsed;
   int32_t status = LAUFEY_WEBVIEW_FAILED;
   cef_invoke_sync([&] {
-    status = laufey_cef_child_webview::DeleteCookie(part, req, callback,
-                                                    user_data);
+    status =
+        laufey_cef_child_webview::DeleteCookie(part, req, callback, user_data);
   });
   return status;
 }

@@ -1882,8 +1882,7 @@ std::string WebViewCertErrorJson(
 }
 
 std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
-                                   bool has_memory_bytes,
-                                   uint64_t memory_bytes,
+                                   bool has_memory_bytes, uint64_t memory_bytes,
                                    bool has_cpu_percent, double cpu_percent) {
   std::string out = "{";
   bool first = true;
@@ -1929,8 +1928,8 @@ int32_t ParseWebViewCaptureOptions(const std::string& json,
   JsonReader reader(json);
   if (!reader.ParseDocument(&root, &parse_err) ||
       root.type != JsonValue::Type::kObject) {
-    *error = parse_err.empty() ? "capture options must be a JSON object"
-                               : parse_err;
+    *error =
+        parse_err.empty() ? "capture options must be a JSON object" : parse_err;
     return LAUFEY_WEBVIEW_INVALID;
   }
   bool present = false;
@@ -2183,7 +2182,8 @@ std::string WebViewMediaCommandJson(const char* command, bool has_position,
   std::string out = std::string("{\"command\":") +
                     JsonQuote(command && *command ? command : "toggle");
   if (has_position && std::isfinite(position_sec)) {
-    out += ",\"positionSec\":" + Number(position_sec < 0.0 ? 0.0 : position_sec);
+    out +=
+        ",\"positionSec\":" + Number(position_sec < 0.0 ? 0.0 : position_sec);
   }
   out.push_back('}');
   return out;
