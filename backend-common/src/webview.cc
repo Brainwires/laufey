@@ -509,6 +509,16 @@ int32_t ParseWebViewOptions(const std::string& text, WebViewOptions* out,
       }
     }
   }
+  // API 72 optional fields.
+  if (const JsonValue* v = Field(root, "isolatedProcess")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"isolatedProcess\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      o.isolated_process = v->boolean;
+    }
+  }
   bool has_file_url = false;
   if (!ReadOptionalString(root, "fileUrl", &o.file_url, &has_file_url, error))
     return LAUFEY_WEBVIEW_INVALID;
@@ -1872,8 +1882,8 @@ std::string WebViewCertErrorJson(
 }
 
 std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
-                                   bool has_memory_bytes,
-                                   uint64_t memory_bytes) {
+                                   bool has_memory_bytes, uint64_t memory_bytes,
+                                   bool has_cpu_percent, double cpu_percent) {
   std::string out = "{";
   bool first = true;
   if (has_pid) {
@@ -1884,9 +1894,303 @@ std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
     if (!first)
       out.push_back(',');
     out += "\"memoryBytes\":" + std::to_string(memory_bytes);
+    first = false;
+  }
+  if (has_cpu_percent && std::isfinite(cpu_percent)) {
+    if (!first)
+      out.push_back(',');
+    double clamped = cpu_percent < 0.0 ? 0.0 : cpu_percent;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f", clamped);
+    std::string s = buf;
+    for (char& c : s) {
+      if (c == ',')
+        c = '.';
+    }
+    out += "\"cpuPercent\":" + s;
   }
   out.push_back('}');
   return out;
+}
+
+// --- API 72: capture_ex, cookies, Now Playing & media commands --------------
+
+int32_t ParseWebViewCaptureOptions(const std::string& json,
+                                   WebViewCaptureOptions* out,
+                                   std::string* error) {
+  WebViewCaptureOptions o;
+  if (json.empty() || json == "{}") {
+    *out = o;
+    return LAUFEY_WEBVIEW_OK;
+  }
+  JsonValue root;
+  std::string parse_err;
+  JsonReader reader(json);
+  if (!reader.ParseDocument(&root, &parse_err) ||
+      root.type != JsonValue::Type::kObject) {
+    *error =
+        parse_err.empty() ? "capture options must be a JSON object" : parse_err;
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  bool present = false;
+  std::string fmt;
+  if (!ReadOptionalString(root, "format", &fmt, &present, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  if (present) {
+    std::string low = Lower(fmt);
+    if (low == "png") {
+      o.format = LAUFEY_WEBVIEW_CAPTURE_PNG;
+    } else if (low == "jpeg" || low == "jpg") {
+      o.format = LAUFEY_WEBVIEW_CAPTURE_JPEG;
+    } else {
+      *error = "\"format\" must be \"png\" or \"jpeg\"";
+      return LAUFEY_WEBVIEW_INVALID;
+    }
+  }
+  if (const JsonValue* v = Field(root, "quality")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kNumber || !std::isfinite(v->number)) {
+        *error = "\"quality\" must be a number";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      int q = static_cast<int>(std::lround(v->number));
+      o.quality = std::clamp(q, 0, 100);
+    }
+  }
+  if (const JsonValue* v = Field(root, "scale")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kNumber || !std::isfinite(v->number) ||
+          v->number < 0.0 || v->number > 4.0) {
+        *error = "\"scale\" must be a finite number between 0 and 4";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      o.scale = v->number;
+    }
+  }
+  if (const JsonValue* v = Field(root, "fullPage")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"fullPage\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      o.full_page = v->boolean;
+    }
+  }
+  if (const JsonValue* v = Field(root, "clip")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kObject) {
+        *error = "\"clip\" must be an object with x, y, width, height";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      double x = 0, y = 0, w = 0, h = 0;
+      if (!ReadNumber(*v, "x", &x, error) || !ReadNumber(*v, "y", &y, error) ||
+          !ReadNumber(*v, "width", &w, error) ||
+          !ReadNumber(*v, "height", &h, error)) {
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) ||
+          !std::isfinite(h) || x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 ||
+          w > 16384.0 || h > 16384.0 || x > 1e6 || y > 1e6) {
+        *error =
+            "\"clip\" must have non-negative x/y and positive width/height "
+            "<= 16384";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      o.has_clip = true;
+      o.clip = {x, y, w, h};
+    }
+  }
+  *out = o;
+  return LAUFEY_WEBVIEW_OK;
+}
+
+namespace {
+std::string NormalizeCookieDomain(const std::string& d) {
+  std::string s = Lower(d);
+  while (!s.empty() && s.front() == '.')
+    s.erase(s.begin());
+  while (!s.empty() && s.back() == '.')
+    s.pop_back();
+  return s;
+}
+}  // namespace
+
+bool CookieDomainEquals(const std::string& a, const std::string& b) {
+  std::string na = NormalizeCookieDomain(a);
+  std::string nb = NormalizeCookieDomain(b);
+  return !na.empty() && na == nb;
+}
+
+bool CookieDomainMatches(const std::string& cookie_domain,
+                         const std::string& filter_domain) {
+  if (filter_domain.empty())
+    return true;
+  std::string f = NormalizeCookieDomain(filter_domain);
+  if (f.empty())
+    return true;
+  std::string c = NormalizeCookieDomain(cookie_domain);
+  if (c.empty())
+    return false;
+  if (c == f)
+    return true;
+  // Cookie on a subdomain of `filter_domain` (e.g. filter="github.com" matches
+  // cookie="api.github.com").
+  if (c.size() > f.size() && c[c.size() - f.size() - 1] == '.' &&
+      c.compare(c.size() - f.size(), f.size(), f) == 0) {
+    return true;
+  }
+  // Domain-wide parent cookie that applies to `filter_domain` (e.g.
+  // cookie=".github.com" matches filter="api.github.com").
+  if (!cookie_domain.empty() && cookie_domain.front() == '.' &&
+      f.size() > c.size() && f[f.size() - c.size() - 1] == '.' &&
+      f.compare(f.size() - c.size(), c.size(), c) == 0) {
+    return true;
+  }
+  return false;
+}
+
+std::string WebViewCookieListJson(
+    const std::vector<WebViewCookieFields>& cookies) {
+  std::string out = "[";
+  for (size_t i = 0; i < cookies.size(); ++i) {
+    if (i > 0)
+      out.push_back(',');
+    const auto& c = cookies[i];
+    out += "{\"name\":" + JsonQuote(c.name) +
+           ",\"value\":" + JsonQuote(c.value) +
+           ",\"domain\":" + JsonQuote(c.domain) +
+           ",\"path\":" + JsonQuote(c.path.empty() ? "/" : c.path);
+    if (c.has_expires && std::isfinite(c.expires)) {
+      out += ",\"expires\":" + Number(c.expires);
+    }
+    out += std::string(",\"httpOnly\":") + Bool(c.http_only) +
+           ",\"secure\":" + Bool(c.secure);
+    if (!c.same_site.empty()) {
+      out += ",\"sameSite\":" + JsonQuote(c.same_site);
+    }
+    out += std::string(",\"session\":") + Bool(c.session) + "}";
+  }
+  out.push_back(']');
+  return out;
+}
+
+int32_t ParseWebViewDeleteCookie(const std::string& json,
+                                 WebViewDeleteCookieRequest* out,
+                                 std::string* error) {
+  JsonValue root;
+  std::string parse_err;
+  JsonReader reader(json);
+  if (!reader.ParseDocument(&root, &parse_err) ||
+      root.type != JsonValue::Type::kObject) {
+    *error = parse_err.empty() ? "cookie descriptor must be a JSON object"
+                               : parse_err;
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  WebViewDeleteCookieRequest r;
+  bool present = false;
+  if (!ReadOptionalString(root, "name", &r.name, &present, error) || !present ||
+      r.name.empty()) {
+    if (error->empty())
+      *error = "\"name\" must be a non-empty string";
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  present = false;
+  if (!ReadOptionalString(root, "domain", &r.domain, &present, error) ||
+      !present || r.domain.empty()) {
+    if (error->empty())
+      *error = "\"domain\" must be a non-empty string";
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  present = false;
+  if (!ReadOptionalString(root, "path", &r.path, &present, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  *out = std::move(r);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t ParseWebViewNowPlaying(const std::string& json,
+                               WebViewNowPlayingFields* out,
+                               std::string* error) {
+  WebViewNowPlayingFields f;
+  if (json.empty() || json == "null") {
+    f.active = false;
+    *out = std::move(f);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  JsonValue root;
+  std::string parse_err;
+  JsonReader reader(json);
+  if (!reader.ParseDocument(&root, &parse_err) ||
+      root.type != JsonValue::Type::kObject) {
+    *error = parse_err.empty() ? "nowPlaying metadata must be a JSON object"
+                               : parse_err;
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  if (const JsonValue* v = Field(root, "active")) {
+    if (v->type != JsonValue::Type::kNull) {
+      if (v->type != JsonValue::Type::kBool) {
+        *error = "\"active\" must be a boolean";
+        return LAUFEY_WEBVIEW_INVALID;
+      }
+      f.active = v->boolean;
+    }
+  }
+  if (!ReadOptionalString(root, "title", &f.title, &f.has_title, error) ||
+      !ReadOptionalString(root, "artist", &f.artist, &f.has_artist, error) ||
+      !ReadOptionalString(root, "album", &f.album, &f.has_album, error) ||
+      !ReadOptionalString(root, "artwork", &f.artwork, &f.has_artwork, error)) {
+    return LAUFEY_WEBVIEW_INVALID;
+  }
+  for (auto [key, has_b, b] :
+       {std::tuple<const char*, bool*, bool*>{"playing", &f.has_playing,
+                                              &f.playing},
+        {"canNext", &f.has_can_next, &f.can_next},
+        {"canPrevious", &f.has_can_previous, &f.can_previous}}) {
+    if (const JsonValue* v = Field(root, key)) {
+      if (v->type != JsonValue::Type::kNull) {
+        if (v->type != JsonValue::Type::kBool) {
+          *error = std::string("\"") + key + "\" must be a boolean";
+          return LAUFEY_WEBVIEW_INVALID;
+        }
+        *has_b = true;
+        *b = v->boolean;
+      }
+    }
+  }
+  for (auto [key, has_d, d] :
+       {std::tuple<const char*, bool*, double*>{"durationSec", &f.has_duration,
+                                                &f.duration_sec},
+        {"positionSec", &f.has_position, &f.position_sec}}) {
+    if (const JsonValue* v = Field(root, key)) {
+      if (v->type != JsonValue::Type::kNull) {
+        if (v->type != JsonValue::Type::kNumber || !std::isfinite(v->number) ||
+            v->number < 0.0) {
+          *error = std::string("\"") + key + "\" must be a non-negative number";
+          return LAUFEY_WEBVIEW_INVALID;
+        }
+        *has_d = true;
+        *d = v->number;
+      }
+    }
+  }
+  *out = std::move(f);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+std::string WebViewMediaCommandJson(const char* command, bool has_position,
+                                    double position_sec) {
+  std::string out = std::string("{\"command\":") +
+                    JsonQuote(command && *command ? command : "toggle");
+  if (has_position && std::isfinite(position_sec)) {
+    out +=
+        ",\"positionSec\":" + Number(position_sec < 0.0 ? 0.0 : position_sec);
+  }
+  out.push_back('}');
+  return out;
+}
+
+std::string WebViewSuspendedJson(bool suspended) {
+  return std::string("{\"suspended\":") + Bool(suspended) + "}";
 }
 
 std::string WebViewMediaStateJson(const WebViewMediaStateFields& f) {

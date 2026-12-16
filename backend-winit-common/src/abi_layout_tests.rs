@@ -335,7 +335,13 @@ fn vtable_layout_matches_the_header() {
     webview_extension_respond_permission,
     speech_recognition_start,
     speech_recognition_stop,
-    speech_recognition_locales_json
+    speech_recognition_locales_json,
+    webview_set_suspended,
+    webview_is_suspended,
+    webview_capture_ex,
+    webview_list_cookies,
+    webview_delete_cookie,
+    webview_set_now_playing
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

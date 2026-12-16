@@ -574,6 +574,25 @@ class WKWebViewBackend : public LaufeyBackend {
                                     uint32_t webview_id) override;
   int32_t WebViewExtensionRespondPermission(uint64_t request_id,
                                             bool allow) override;
+  int32_t WebViewSetSuspended(uint32_t webview_id, bool suspended,
+                              laufey_webview_eval_fn callback,
+                              void* user_data) override;
+  int32_t WebViewIsSuspended(uint32_t webview_id) override;
+  int32_t WebViewCaptureEx(uint32_t webview_id,
+                           const laufey_common::WebViewCaptureOptions& opts,
+                           laufey_webview_capture_fn callback,
+                           void* user_data) override;
+  int32_t WebViewListCookies(const std::string& partition,
+                             const std::string& domain,
+                             laufey_webview_eval_fn callback,
+                             void* user_data) override;
+  int32_t WebViewDeleteCookie(
+      const std::string& partition,
+      const laufey_common::WebViewDeleteCookieRequest& req,
+      laufey_webview_eval_fn callback, void* user_data) override;
+  int32_t WebViewSetNowPlaying(
+      uint32_t webview_id,
+      const laufey_common::WebViewNowPlayingFields& meta) override;
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -3311,6 +3330,76 @@ int32_t WKWebViewBackend::WebViewExtensionRespondPermission(uint64_t request_id,
   laufey_common::RunOnMainSync(^{
     status =
         laufey_child_webview_mac::ExtensionRespondPermission(request_id, allow);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewSetSuspended(uint32_t webview_id,
+                                              bool suspended,
+                                              laufey_webview_eval_fn callback,
+                                              void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::SetSuspended(webview_id, suspended,
+                                                    callback, user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewIsSuspended(uint32_t webview_id) {
+  __block int32_t res = -1;
+  laufey_common::RunOnMainSync(^{
+    res = laufey_child_webview_mac::IsSuspended(webview_id);
+  });
+  return res;
+}
+
+int32_t WKWebViewBackend::WebViewCaptureEx(
+    uint32_t webview_id, const laufey_common::WebViewCaptureOptions& opts,
+    laufey_webview_capture_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  laufey_common::WebViewCaptureOptions copy = opts;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::CaptureEx(webview_id, copy, callback,
+                                                 user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewListCookies(const std::string& partition,
+                                             const std::string& domain,
+                                             laufey_webview_eval_fn callback,
+                                             void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  std::string dom = domain;
+  laufey_common::RunOnMainSync(^{
+    status =
+        laufey_child_webview_mac::ListCookies(part, dom, callback, user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewDeleteCookie(
+    const std::string& partition,
+    const laufey_common::WebViewDeleteCookieRequest& req,
+    laufey_webview_eval_fn callback, void* user_data) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  std::string part = partition;
+  laufey_common::WebViewDeleteCookieRequest copy = req;
+  laufey_common::RunOnMainSync(^{
+    status =
+        laufey_child_webview_mac::DeleteCookie(part, copy, callback, user_data);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewSetNowPlaying(
+    uint32_t webview_id, const laufey_common::WebViewNowPlayingFields& meta) {
+  __block int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  laufey_common::WebViewNowPlayingFields copy = meta;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::SetNowPlaying(webview_id, copy);
   });
   return status;
 }

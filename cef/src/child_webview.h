@@ -138,6 +138,18 @@ int32_t CdpSend(uint32_t id, const std::string& method,
 int32_t CdpSubscribe(uint32_t id, const std::string& event_name);
 int32_t CdpUnsubscribe(uint32_t id, const std::string& event_name);
 
+// API 72: tab suspension, extended capture & cookies.
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data);
+int32_t IsSuspended(uint32_t id);
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data);
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data);
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data);
+
 }  // namespace laufey_cef_child_webview
 
 // Shows a message dialog for window `window_id` (runtime_loader.cc's

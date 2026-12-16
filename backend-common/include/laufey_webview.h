@@ -102,6 +102,8 @@ struct WebViewOptions {
   bool block_third_party_cookies = false;
   bool has_global_privacy_control = false;
   bool global_privacy_control = false;
+  // API 72 creation-time options.
+  bool isolated_process = false;
 };
 
 // "forwardKeys" limits: entries, and characters per entry.
@@ -178,6 +180,8 @@ struct WebViewPrivacyPolicy {
   bool block_third_party_cookies = false;
   bool has_global_privacy_control = false;
   bool global_privacy_control = false;
+  // API 72 creation-time options.
+  bool isolated_process = false;
 };
 int32_t ParseWebViewPrivacyPolicy(const std::string& json,
                                   WebViewPrivacyPolicy* out,
@@ -214,8 +218,83 @@ std::string WebViewCertErrorJson(uint64_t id, const char* state,
                                  const std::vector<std::string>& errors,
                                  const std::vector<std::string>& chain_der_b64);
 std::string WebViewProcessInfoJson(bool has_pid, uint32_t pid,
-                                   bool has_memory_bytes,
-                                   uint64_t memory_bytes);
+                                   bool has_memory_bytes, uint64_t memory_bytes,
+                                   bool has_cpu_percent = false,
+                                   double cpu_percent = 0.0);
+
+// API 72: extended capture options, cookies, Now Playing & media commands.
+struct WebViewCaptureClip {
+  double x = 0;
+  double y = 0;
+  double width = 0;
+  double height = 0;
+};
+struct WebViewCaptureOptions {
+  int32_t format = LAUFEY_WEBVIEW_CAPTURE_PNG;
+  int32_t quality = 85;
+  double scale = 0.0;
+  bool full_page = false;
+  bool has_clip = false;
+  WebViewCaptureClip clip;
+};
+int32_t ParseWebViewCaptureOptions(const std::string& json,
+                                   WebViewCaptureOptions* out,
+                                   std::string* error);
+
+struct WebViewCookieFields {
+  std::string name;
+  std::string value;
+  std::string domain;
+  std::string path;
+  bool has_expires = false;
+  double expires = 0.0;  // Unix seconds
+  bool http_only = false;
+  bool secure = false;
+  std::string same_site;  // "none" | "lax" | "strict" | ""
+  bool session = false;
+};
+std::string WebViewCookieListJson(
+    const std::vector<WebViewCookieFields>& cookies);
+struct WebViewDeleteCookieRequest {
+  std::string name;
+  std::string domain;
+  std::string path;  // empty matches any path
+};
+int32_t ParseWebViewDeleteCookie(const std::string& json,
+                                 WebViewDeleteCookieRequest* out,
+                                 std::string* error);
+bool CookieDomainMatches(const std::string& cookie_domain,
+                         const std::string& filter_domain);
+bool CookieDomainEquals(const std::string& a, const std::string& b);
+
+struct WebViewNowPlayingFields {
+  bool active = true;
+  bool has_title = false;
+  std::string title;
+  bool has_artist = false;
+  std::string artist;
+  bool has_album = false;
+  std::string album;
+  bool has_artwork = false;
+  std::string artwork;
+  bool has_playing = false;
+  bool playing = false;
+  bool has_duration = false;
+  double duration_sec = 0.0;
+  bool has_position = false;
+  double position_sec = 0.0;
+  bool has_can_next = false;
+  bool can_next = false;
+  bool has_can_previous = false;
+  bool can_previous = false;
+};
+int32_t ParseWebViewNowPlaying(const std::string& json,
+                               WebViewNowPlayingFields* out,
+                               std::string* error);
+std::string WebViewMediaCommandJson(const char* command,
+                                    bool has_position = false,
+                                    double position_sec = 0.0);
+std::string WebViewSuspendedJson(bool suspended);
 
 // API 71: media state (Wave 2), CDP event (Wave 3), and extension info/events
 // (Wave 4).

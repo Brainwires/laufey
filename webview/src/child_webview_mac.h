@@ -136,6 +136,20 @@ int32_t ExtensionOpenPopup(const std::string& partition,
                            const std::string& extension_id, uint32_t view_id);
 int32_t ExtensionRespondPermission(uint64_t request_id, bool allow);
 
+// API 72: tab suspension, extended capture, cookies & Now Playing.
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data);
+int32_t IsSuspended(uint32_t id);
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data);
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data);
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data);
+int32_t SetNowPlaying(uint32_t id,
+                      const laufey_common::WebViewNowPlayingFields& meta);
+
 }  // namespace laufey_child_webview_mac
 
 #endif  // LAUFEY_CHILD_WEBVIEW_MAC_H_

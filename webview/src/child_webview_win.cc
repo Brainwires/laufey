@@ -84,8 +84,12 @@
 #include "webauthn_bridge_win.h"
 
 #include <psapi.h>
+#include <roapi.h>
 #include <shellapi.h>
+#include <systemmediatransportcontrolsinterop.h>
+#include <windows.media.h>
 #include <wrl.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <atomic>
 #include <chrono>
@@ -255,7 +259,18 @@ struct ChildView {
     EventRegistrationToken token = {};
   };
   std::map<std::string, CdpSub> cdp_subs;
+  // API 72 state: tab suspension & PID CPU delta sampling.
+  bool suspended = false;
+  uint32_t last_cpu_pid = 0;
+  uint64_t last_cpu_ns = 0;
+  std::chrono::steady_clock::time_point last_cpu_wall;
+  bool has_cpu_sample = false;
+  double last_cpu_percent = 0.0;
 };
+
+constexpr UINT kSmtcCommandMsg = WM_APP + 0x42;
+void HandleWinSmtcCommand(uint32_t view_id, UINT cmd);
+void ClearWinSmtcIfOwned(uint32_t view_id);
 
 void EmitWinMediaState(ChildView* v, bool force = false);
 
@@ -1055,6 +1070,15 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT msg, WPARAM wParam,
     KillTimer(hwnd, kHeldKeyTimer);
     return 0;
   }
+  if (msg == kSmtcCommandMsg) {
+    for (auto& kv : Views()) {
+      if (kv.second->host == hwnd) {
+        HandleWinSmtcCommand(kv.first, static_cast<UINT>(wParam));
+        return 0;
+      }
+    }
+    return 0;
+  }
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -1125,10 +1149,11 @@ void ApplyBounds(ChildView* v) {
 }
 
 void ApplyVisible(ChildView* v) {
+  bool show = v->visible && !v->suspended;
   if (v->host)
-    ShowWindow(v->host, v->visible ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(v->host, show ? SW_SHOWNA : SW_HIDE);
   if (v->controller)
-    v->controller->put_IsVisible(v->visible ? TRUE : FALSE);
+    v->controller->put_IsVisible(show ? TRUE : FALSE);
 }
 
 // Gives the keyboard focus back to the window's page (the view is hidden,
@@ -3448,6 +3473,7 @@ bool CloseView(uint32_t id, bool close_popup_window) {
       kv.second.receiver->remove_DevToolsProtocolEventReceived(kv.second.token);
   }
   v->cdp_subs.clear();
+  ClearWinSmtcIfOwned(id);
   ReturnFocus(v.get());
   laufey_webauthn_win::Detach(v->window_id, id);
   if (v->controller)
@@ -3634,7 +3660,10 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE |
          LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
          LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION |
-         LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS;
+         LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS |
+         LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
+         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
+         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,
@@ -3719,6 +3748,8 @@ int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
   uint32_t pid_out = 0;
   bool has_mem = false;
   uint64_t mem_out = 0;
+  bool has_cpu = false;
+  double cpu_out = 0.0;
   if (v->webview) {
     UINT32 pid = 0;
     if (SUCCEEDED(v->webview->get_BrowserProcessId(&pid)) && pid > 0) {
@@ -3733,12 +3764,45 @@ int32_t GetProcessInfo(uint32_t id, laufey_webview_eval_fn callback,
           has_mem = true;
           mem_out = static_cast<uint64_t>(pmc.WorkingSetSize);
         }
+        FILETIME ft_create = {}, ft_exit = {}, ft_kernel = {}, ft_user = {};
+        if (GetProcessTimes(proc, &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+          ULARGE_INTEGER k = {}, u = {};
+          k.LowPart = ft_kernel.dwLowDateTime;
+          k.HighPart = ft_kernel.dwHighDateTime;
+          u.LowPart = ft_user.dwLowDateTime;
+          u.HighPart = ft_user.dwHighDateTime;
+          uint64_t cpu_ns = (k.QuadPart + u.QuadPart) * 100ULL;
+          auto now = std::chrono::steady_clock::now();
+          if (v->has_cpu_sample && v->last_cpu_pid == pid_out) {
+            auto dt_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             now - v->last_cpu_wall)
+                             .count();
+            if (dt_ns >= 10'000'000 && cpu_ns >= v->last_cpu_ns) {
+              double pct = (static_cast<double>(cpu_ns - v->last_cpu_ns) /
+                            static_cast<double>(dt_ns)) *
+                           100.0;
+              v->last_cpu_percent = pct;
+              v->last_cpu_ns = cpu_ns;
+              v->last_cpu_wall = now;
+            }
+            has_cpu = true;
+            cpu_out = v->last_cpu_percent;
+          } else {
+            v->last_cpu_pid = pid_out;
+            v->last_cpu_ns = cpu_ns;
+            v->last_cpu_wall = now;
+            v->has_cpu_sample = true;
+            v->last_cpu_percent = 0.0;
+            has_cpu = true;
+            cpu_out = 0.0;
+          }
+        }
         CloseHandle(proc);
       }
     }
   }
-  std::string json =
-      laufey_common::WebViewProcessInfoJson(has_pid, pid_out, has_mem, mem_out);
+  std::string json = laufey_common::WebViewProcessInfoJson(
+      has_pid, pid_out, has_mem, mem_out, has_cpu, cpu_out);
   callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
   return LAUFEY_WEBVIEW_OK;
 }
@@ -4263,6 +4327,492 @@ int32_t ExtensionRemove(const std::string& partition,
           })
           .Get());
   return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+// --- API 72 implementations (suspend, capture_ex, cookies, Windows SMTC) ----
+
+namespace {
+
+ComPtr<ICoreWebView2CookieManager> FindCookieManagerForPartition(
+    const std::string& partition) {
+  for (auto& kv : Views()) {
+    if (kv.second->options.partition == partition && kv.second->webview) {
+      ComPtr<ICoreWebView2_2> w2;
+      ComPtr<ICoreWebView2CookieManager> cm;
+      if (SUCCEEDED(kv.second->webview.As(&w2)) && w2 &&
+          SUCCEEDED(w2->get_CookieManager(&cm)) && cm) {
+        return cm;
+      }
+    }
+  }
+  return nullptr;
+}
+
+namespace WM = ABI::Windows::Media;
+namespace WF = ABI::Windows::Foundation;
+using Microsoft::WRL::Wrappers::HStringReference;
+
+enum WinSmtcCmd : UINT {
+  kWinSmtcPlay = 1,
+  kWinSmtcPause = 2,
+  kWinSmtcStop = 3,
+  kWinSmtcNext = 4,
+  kWinSmtcPrevious = 5,
+};
+
+struct WinSmtcState {
+  HWND root_hwnd = nullptr;
+  uint32_t active_view_id = 0;
+  HWND active_host_hwnd = nullptr;
+  ComPtr<WM::ISystemMediaTransportControls> smtc;
+  EventRegistrationToken button_token = {};
+  bool subscribed = false;
+};
+
+WinSmtcState& SmtcState() {
+  static auto* s = new WinSmtcState();
+  return *s;
+}
+
+void ClearWinSmtcIfOwned(uint32_t view_id) {
+  auto& s = SmtcState();
+  if (s.active_view_id != view_id)
+    return;
+  s.active_view_id = 0;
+  s.active_host_hwnd = nullptr;
+  if (s.smtc) {
+    s.smtc->put_PlaybackStatus(WM::MediaPlaybackStatus_Stopped);
+    ComPtr<WM::ISystemMediaTransportControlsDisplayUpdater> updater;
+    if (SUCCEEDED(s.smtc->get_DisplayUpdater(&updater)) && updater) {
+      updater->ClearAll();
+      updater->Update();
+    }
+  }
+}
+
+void HandleWinSmtcCommand(uint32_t view_id, UINT cmd) {
+  ChildView* v = Find(view_id);
+  if (!v)
+    return;
+  const char* name = "toggle";
+  switch (cmd) {
+    case kWinSmtcPlay:
+      name = "play";
+      break;
+    case kWinSmtcPause:
+      name = "pause";
+      break;
+    case kWinSmtcStop:
+      name = "stop";
+      break;
+    case kWinSmtcNext:
+      name = "next";
+      break;
+    case kWinSmtcPrevious:
+      name = "previous";
+      break;
+    default:
+      return;
+  }
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+       laufey_common::WebViewMediaCommandJson(name));
+  if (!v->webview)
+    return;
+  if (cmd == kWinSmtcPlay) {
+    v->webview->ExecuteScript(
+        L"document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()"
+        L"=>{}))",
+        nullptr);
+  } else if (cmd == kWinSmtcPause) {
+    v->webview->ExecuteScript(
+        L"document.querySelectorAll('video,audio').forEach(e=>e.pause())",
+        nullptr);
+  } else if (cmd == kWinSmtcStop) {
+    v->webview->ExecuteScript(
+        L"document.querySelectorAll('video,audio').forEach(e=>{e.pause();try{e."
+        L"currentTime=0;}catch(_){}})",
+        nullptr);
+  }
+}
+
+bool EnsureSmtcForWindow(HWND root_hwnd) {
+  if (!root_hwnd || !IsWindow(root_hwnd))
+    return false;
+  auto& s = SmtcState();
+  if (s.smtc && s.root_hwnd == root_hwnd)
+    return true;
+  if (s.smtc && s.subscribed) {
+    s.smtc->remove_ButtonPressed(s.button_token);
+    s.subscribed = false;
+  }
+  s.smtc.Reset();
+  s.root_hwnd = root_hwnd;
+  ComPtr<ISystemMediaTransportControlsInterop> interop;
+  HRESULT hr = RoGetActivationFactory(
+      HStringReference(RuntimeClass_Windows_Media_SystemMediaTransportControls)
+          .Get(),
+      IID_PPV_ARGS(&interop));
+  if (FAILED(hr) || !interop)
+    return false;
+  hr = interop->GetForWindow(root_hwnd, IID_PPV_ARGS(&s.smtc));
+  if (FAILED(hr) || !s.smtc)
+    return false;
+  s.smtc->put_IsEnabled(TRUE);
+  s.smtc->put_IsPlayEnabled(TRUE);
+  s.smtc->put_IsPauseEnabled(TRUE);
+  s.smtc->put_IsStopEnabled(TRUE);
+  s.smtc->put_IsNextEnabled(TRUE);
+  s.smtc->put_IsPreviousEnabled(TRUE);
+  auto handler = Callback<WF::ITypedEventHandler<
+      WM::SystemMediaTransportControls*,
+      WM::SystemMediaTransportControlsButtonPressedEventArgs*>>(
+      [](WM::ISystemMediaTransportControls*,
+         WM::ISystemMediaTransportControlsButtonPressedEventArgs* args)
+          -> HRESULT {
+        if (!args)
+          return S_OK;
+        WM::SystemMediaTransportControlsButton btn;
+        if (FAILED(args->get_Button(&btn)))
+          return S_OK;
+        UINT cmd = 0;
+        switch (btn) {
+          case WM::SystemMediaTransportControlsButton_Play:
+            cmd = kWinSmtcPlay;
+            break;
+          case WM::SystemMediaTransportControlsButton_Pause:
+            cmd = kWinSmtcPause;
+            break;
+          case WM::SystemMediaTransportControlsButton_Stop:
+            cmd = kWinSmtcStop;
+            break;
+          case WM::SystemMediaTransportControlsButton_Next:
+            cmd = kWinSmtcNext;
+            break;
+          case WM::SystemMediaTransportControlsButton_Previous:
+            cmd = kWinSmtcPrevious;
+            break;
+          default:
+            return S_OK;
+        }
+        HWND host = SmtcState().active_host_hwnd;
+        if (host && IsWindow(host))
+          PostMessageW(host, kSmtcCommandMsg, cmd, 0);
+        return S_OK;
+      });
+  if (SUCCEEDED(s.smtc->add_ButtonPressed(handler.Get(), &s.button_token)))
+    s.subscribed = true;
+  return true;
+}
+
+}  // namespace
+
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview) {
+    v->suspended = suspended;
+    ApplyVisible(v);
+    std::string json = laufey_common::WebViewSuspendedJson(suspended);
+    callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+    return LAUFEY_WEBVIEW_OK;
+  }
+  ComPtr<ICoreWebView2_3> w3;
+  v->webview.As(&w3);
+  if (suspended) {
+    v->suspended = true;
+    ReturnFocus(v, laufey_common::kWebViewFocusHidden);
+    ApplyVisible(v);
+    if (w3) {
+      HRESULT hr = w3->TrySuspend(
+          Callback<ICoreWebView2TrySuspendCompletedHandler>(
+              [id, callback, user_data](HRESULT error_code,
+                                        BOOL is_successful) -> HRESULT {
+                bool ok = SUCCEEDED(error_code) && is_successful != FALSE;
+                if (ChildView* still = Find(id)) {
+                  if (!ok) {
+                    still->suspended = false;
+                    ApplyVisible(still);
+                  }
+                }
+                std::string json = laufey_common::WebViewSuspendedJson(ok);
+                callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+                return S_OK;
+              })
+              .Get());
+      if (SUCCEEDED(hr))
+        return LAUFEY_WEBVIEW_OK;
+    }
+    std::string json = laufey_common::WebViewSuspendedJson(true);
+    callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+    return LAUFEY_WEBVIEW_OK;
+  }
+  v->suspended = false;
+  if (w3)
+    w3->Resume();
+  ApplyVisible(v);
+  std::string json = laufey_common::WebViewSuspendedJson(false);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsSuspended(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  if (v->webview) {
+    ComPtr<ICoreWebView2_3> w3;
+    BOOL susp = FALSE;
+    if (SUCCEEDED(v->webview.As(&w3)) && w3 &&
+        SUCCEEDED(w3->get_IsSuspended(&susp))) {
+      return (susp != FALSE || v->suspended) ? 1 : 0;
+    }
+  }
+  return v->suspended ? 1 : 0;
+}
+
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data) {
+  if (!Find(id))
+    return LAUFEY_WEBVIEW_CLOSED;
+  bool jpeg = opts.format == LAUFEY_WEBVIEW_CAPTURE_JPEG;
+  std::string params =
+      std::string("{\"format\":\"") + (jpeg ? "jpeg" : "png") + "\"" +
+      (jpeg ? ",\"quality\":" + std::to_string(opts.quality) : "") +
+      ",\"fromSurface\":true";
+  if (!opts.full_page && !opts.has_clip && !(opts.scale > 0.0)) {
+    CaptureWith(id, params, callback, user_data);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  laufey_common::WebViewCaptureOptions copy = opts;
+  SendDevTools(
+      id, "Page.getLayoutMetrics", "{}",
+      [id, params, copy, callback, user_data](bool ok, laufey::ValuePtr r) {
+        std::string p = params;
+        laufey::ValuePtr css = ok ? Field(r, "cssVisualViewport") : nullptr;
+        laufey::ValuePtr device = ok ? Field(r, "visualViewport") : nullptr;
+        laufey::ValuePtr content = ok ? Field(r, "cssContentSize") : nullptr;
+        double vw = NumberField(css, "clientWidth");
+        double vh = NumberField(css, "clientHeight");
+        double dpr =
+            (vw > 0.0) ? (NumberField(device, "clientWidth") / vw) : 1.0;
+        if (!(dpr > 0.0))
+          dpr = 1.0;
+        double clip_scale = (copy.scale > 0.0) ? (copy.scale / dpr) : 1.0;
+        if (copy.has_clip) {
+          p += ",\"captureBeyondViewport\":true,\"clip\":{\"x\":" +
+               JsonNumber(copy.clip.x) + ",\"y\":" + JsonNumber(copy.clip.y) +
+               ",\"width\":" + JsonNumber(copy.clip.width) +
+               ",\"height\":" + JsonNumber(copy.clip.height) +
+               ",\"scale\":" + JsonNumber(clip_scale) + "}";
+        } else if (copy.full_page) {
+          double cw = NumberField(content, "width");
+          double ch = NumberField(content, "height");
+          if (!(cw > 0.0))
+            cw = vw > 0.0 ? vw : 1.0;
+          if (!(ch > 0.0))
+            ch = vh > 0.0 ? vh : 1.0;
+          cw = std::min(cw, 16384.0);
+          ch = std::min(ch, 16384.0);
+          p += ",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,"
+               "\"width\":" +
+               JsonNumber(cw) + ",\"height\":" + JsonNumber(ch) +
+               ",\"scale\":" + JsonNumber(clip_scale) + "}";
+        } else if (vw > 0.0 && vh > 0.0) {
+          p += ",\"clip\":{\"x\":" + JsonNumber(NumberField(css, "pageX")) +
+               ",\"y\":" + JsonNumber(NumberField(css, "pageY")) +
+               ",\"width\":" + JsonNumber(vw) +
+               ",\"height\":" + JsonNumber(vh) +
+               ",\"scale\":" + JsonNumber(clip_scale) + "}";
+        }
+        CaptureWith(id, p, callback, user_data);
+      });
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data) {
+  ComPtr<ICoreWebView2CookieManager> cm =
+      FindCookieManagerForPartition(partition);
+  if (!cm) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "[]");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  std::string filter = domain;
+  HRESULT hr = cm->GetCookies(
+      L"",
+      Callback<ICoreWebView2GetCookiesCompletedHandler>(
+          [filter, callback, user_data](
+              HRESULT error_code, ICoreWebView2CookieList* list) -> HRESULT {
+            if (FAILED(error_code) || !list) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED, "GetCookies failed");
+              return S_OK;
+            }
+            UINT count = 0;
+            list->get_Count(&count);
+            std::vector<laufey_common::WebViewCookieFields> out;
+            out.reserve(count);
+            for (UINT i = 0; i < count; ++i) {
+              ComPtr<ICoreWebView2Cookie> c;
+              if (FAILED(list->GetValueAtIndex(i, &c)) || !c)
+                continue;
+              auto read_str = [&](auto getter) -> std::string {
+                LPWSTR raw = nullptr;
+                std::string s;
+                if (SUCCEEDED((c.Get()->*getter)(&raw)) && raw) {
+                  s = Utf8(raw);
+                  CoTaskMemFree(raw);
+                }
+                return s;
+              };
+              std::string cdom = read_str(&ICoreWebView2Cookie::get_Domain);
+              if (!laufey_common::CookieDomainMatches(cdom, filter))
+                continue;
+              laufey_common::WebViewCookieFields f;
+              f.name = read_str(&ICoreWebView2Cookie::get_Name);
+              f.value = read_str(&ICoreWebView2Cookie::get_Value);
+              f.domain = cdom;
+              f.path = read_str(&ICoreWebView2Cookie::get_Path);
+              BOOL b = FALSE;
+              if (SUCCEEDED(c->get_IsHttpOnly(&b)))
+                f.http_only = b != FALSE;
+              if (SUCCEEDED(c->get_IsSecure(&b)))
+                f.secure = b != FALSE;
+              if (SUCCEEDED(c->get_IsSession(&b)))
+                f.session = b != FALSE;
+              double exp = 0.0;
+              if (SUCCEEDED(c->get_Expires(&exp)) && !f.session && exp > 0.0) {
+                f.has_expires = true;
+                f.expires = exp;
+              }
+              COREWEBVIEW2_COOKIE_SAME_SITE_KIND ss =
+                  COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE;
+              if (SUCCEEDED(c->get_SameSite(&ss))) {
+                if (ss == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX)
+                  f.same_site = "lax";
+                else if (ss == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT)
+                  f.same_site = "strict";
+                else if (ss == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE)
+                  f.same_site = "none";
+              }
+              out.push_back(std::move(f));
+            }
+            std::string json = laufey_common::WebViewCookieListJson(out);
+            callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  ComPtr<ICoreWebView2CookieManager> cm =
+      FindCookieManagerForPartition(partition);
+  if (!cm) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "{\"deleted\":0}");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  laufey_common::WebViewDeleteCookieRequest target = req;
+  HRESULT hr = cm->GetCookies(
+      L"",
+      Callback<ICoreWebView2GetCookiesCompletedHandler>(
+          [cm, target, callback, user_data](
+              HRESULT error_code, ICoreWebView2CookieList* list) -> HRESULT {
+            if (FAILED(error_code) || !list) {
+              callback(user_data, LAUFEY_WEBVIEW_FAILED, "GetCookies failed");
+              return S_OK;
+            }
+            UINT count = 0;
+            list->get_Count(&count);
+            size_t deleted = 0;
+            for (UINT i = 0; i < count; ++i) {
+              ComPtr<ICoreWebView2Cookie> c;
+              if (FAILED(list->GetValueAtIndex(i, &c)) || !c)
+                continue;
+              auto read_str = [&](auto getter) -> std::string {
+                LPWSTR raw = nullptr;
+                std::string s;
+                if (SUCCEEDED((c.Get()->*getter)(&raw)) && raw) {
+                  s = Utf8(raw);
+                  CoTaskMemFree(raw);
+                }
+                return s;
+              };
+              if (read_str(&ICoreWebView2Cookie::get_Name) != target.name)
+                continue;
+              if (!laufey_common::CookieDomainEquals(
+                      read_str(&ICoreWebView2Cookie::get_Domain),
+                      target.domain))
+                continue;
+              if (!target.path.empty() &&
+                  read_str(&ICoreWebView2Cookie::get_Path) != target.path)
+                continue;
+              if (SUCCEEDED(cm->DeleteCookie(c.Get())))
+                ++deleted;
+            }
+            std::string json = "{\"deleted\":" + std::to_string(deleted) + "}";
+            callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+            return S_OK;
+          })
+          .Get());
+  return SUCCEEDED(hr) ? LAUFEY_WEBVIEW_OK : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t SetNowPlaying(uint32_t id,
+                      const laufey_common::WebViewNowPlayingFields& meta) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!meta.active) {
+    ClearWinSmtcIfOwned(id);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  HWND root = v->parent ? GetAncestor(v->parent, GA_ROOT) : v->host;
+  if (!EnsureSmtcForWindow(root))
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  auto& s = SmtcState();
+  s.active_view_id = id;
+  s.active_host_hwnd = v->host;
+  auto ms = BuildWinMediaState(v);
+  bool playing = meta.has_playing ? meta.playing : ms.playing;
+  s.smtc->put_PlaybackStatus(playing ? WM::MediaPlaybackStatus_Playing
+                                     : WM::MediaPlaybackStatus_Paused);
+  if (meta.has_can_next)
+    s.smtc->put_IsNextEnabled(meta.can_next ? TRUE : FALSE);
+  if (meta.has_can_previous)
+    s.smtc->put_IsPreviousEnabled(meta.can_previous ? TRUE : FALSE);
+  ComPtr<WM::ISystemMediaTransportControlsDisplayUpdater> updater;
+  if (SUCCEEDED(s.smtc->get_DisplayUpdater(&updater)) && updater) {
+    updater->put_Type(WM::MediaPlaybackType_Music);
+    ComPtr<WM::IMusicDisplayProperties> music;
+    if (SUCCEEDED(updater->get_MusicProperties(&music)) && music) {
+      std::wstring wtitle = Wide(meta.has_title ? meta.title : ms.title);
+      if (!wtitle.empty())
+        music->put_Title(
+            HStringReference(wtitle.c_str(), static_cast<UINT32>(wtitle.size()))
+                .Get());
+      if (meta.has_artist && !meta.artist.empty()) {
+        std::wstring wart = Wide(meta.artist);
+        music->put_Artist(
+            HStringReference(wart.c_str(), static_cast<UINT32>(wart.size()))
+                .Get());
+      }
+      if (meta.has_album && !meta.album.empty()) {
+        ComPtr<WM::IMusicDisplayProperties2> music2;
+        if (SUCCEEDED(music.As(&music2)) && music2) {
+          std::wstring walb = Wide(meta.album);
+          music2->put_AlbumTitle(
+              HStringReference(walb.c_str(), static_cast<UINT32>(walb.size()))
+                  .Get());
+        }
+      }
+    }
+    updater->Update();
+  }
+  return LAUFEY_WEBVIEW_OK;
 }
 
 }  // namespace laufey_child_webview_win

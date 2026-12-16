@@ -1165,6 +1165,39 @@ class LaufeyBackend {
                                                     bool /*allow*/) {
     return LAUFEY_WEBVIEW_UNSUPPORTED;
   }
+  // API 72: tab suspension, extended capture, cookies & Now Playing.
+  virtual int32_t WebViewSetSuspended(uint32_t /*webview_id*/,
+                                      bool /*suspended*/,
+                                      laufey_webview_eval_fn /*callback*/,
+                                      void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewIsSuspended(uint32_t /*webview_id*/) {
+    return -1;
+  }
+  virtual int32_t WebViewCaptureEx(
+      uint32_t /*webview_id*/,
+      const laufey_common::WebViewCaptureOptions& /*opts*/,
+      laufey_webview_capture_fn /*callback*/, void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewListCookies(const std::string& /*partition*/,
+                                     const std::string& /*domain*/,
+                                     laufey_webview_eval_fn /*callback*/,
+                                     void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewDeleteCookie(
+      const std::string& /*partition*/,
+      const laufey_common::WebViewDeleteCookieRequest& /*req*/,
+      laufey_webview_eval_fn /*callback*/, void* /*user_data*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewSetNowPlaying(
+      uint32_t /*webview_id*/,
+      const laufey_common::WebViewNowPlayingFields& /*meta*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.
   virtual std::string MenuSnapshot(int32_t /*kind*/, uint32_t /*id*/) {

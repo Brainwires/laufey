@@ -250,6 +250,21 @@ impl WebViewCapabilitiesEx {
   pub fn extensions(&self) -> bool {
     self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS)
   }
+  pub fn suspend(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_SUSPEND)
+  }
+  pub fn capture_full_page(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE)
+  }
+  pub fn capture_clip(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP)
+  }
+  pub fn cookies(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_COOKIES)
+  }
+  pub fn isolated_process(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS)
+  }
 }
 
 /// Extended capabilities for child web views (API >= 69). Any thread.
@@ -328,6 +343,9 @@ pub struct WebViewOptions {
   pub block_third_party_cookies: Option<bool>,
   /// Per-view initial Global Privacy Control override (API >= 69).
   pub global_privacy_control: Option<bool>,
+  /// Strict per-tab process isolation (API >= 72): unrelated tabs never share
+  /// a web content process (only `window.opener` popups share).
+  pub isolated_process: Option<bool>,
 }
 
 /// A JSON array of strings.
@@ -392,6 +410,7 @@ impl WebViewOptions {
       ("inspectable", self.inspectable),
       ("blockThirdPartyCookies", self.block_third_party_cookies),
       ("globalPrivacyControl", self.global_privacy_control),
+      ("isolatedProcess", self.isolated_process),
     ] {
       if let Some(v) = value {
         parts.push(format!("\"{key}\":{v}"));
@@ -437,6 +456,8 @@ pub enum WebViewEventKind {
   CdpEvent,
   /// A browser extension action or permission event (API 71).
   ExtensionEvent,
+  /// An OS hardware media key / Now Playing remote command (API 72).
+  MediaCommand,
 }
 
 impl WebViewEventKind {
@@ -469,6 +490,7 @@ impl WebViewEventKind {
       ffi::LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT => {
         WebViewEventKind::ExtensionEvent
       }
+      ffi::LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND => WebViewEventKind::MediaCommand,
       _ => return None,
     })
   }
@@ -498,6 +520,7 @@ impl WebViewEventKind {
       WebViewEventKind::MediaState => "media-state",
       WebViewEventKind::CdpEvent => "cdp-event",
       WebViewEventKind::ExtensionEvent => "extension-event",
+      WebViewEventKind::MediaCommand => "media-command",
     }
   }
 }
@@ -1334,6 +1357,121 @@ impl WebView {
     }
   }
 
+  /// Suspend (`suspended == true`) or resume this web view (API >= 72).
+  /// Callback receives JSON `{"suspended": bool}`.
+  pub fn set_suspended<F>(&self, suspended: bool, callback: F)
+  where
+    F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_set_suspended else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not support tab suspension".into(),
+      }));
+      return;
+    };
+    let boxed: Box<EvalCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status = unsafe {
+      f(
+        api.backend_data,
+        self.id,
+        if suspended { 1 } else { 0 },
+        Some(eval_trampoline),
+        ud,
+      )
+    };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_set_suspended refused".into(),
+      }));
+    }
+  }
+
+  /// Whether this web view is currently suspended (API >= 72).
+  pub fn is_suspended(&self) -> Result<bool, WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_is_suspended else {
+      return Err(WebViewError::Unsupported);
+    };
+    let res = unsafe { f(api.backend_data, self.id) };
+    if res < 0 {
+      Err(WebViewError::Closed)
+    } else {
+      Ok(res != 0)
+    }
+  }
+
+  /// Extended screenshot capture (`options_json`: `format`, `quality`,
+  /// `scale`, `fullPage`, `clip`) (API >= 72).
+  pub fn capture_ex<F>(&self, options_json: Option<&str>, callback: F)
+  where
+    F: FnOnce(Result<Vec<u8>, WebViewFailure>) + Send + 'static,
+  {
+    let api = api();
+    let Some(f) = api.webview_capture_ex else {
+      callback(Err(WebViewFailure {
+        code: "unsupported",
+        message: "this backend does not support extended capture".into(),
+      }));
+      return;
+    };
+    let Ok(opts) = CString::new(options_json.unwrap_or("{}")) else {
+      callback(Err(WebViewFailure {
+        code: "invalid",
+        message: "capture options contain a NUL byte".into(),
+      }));
+      return;
+    };
+    let boxed: Box<CaptureCallback> = Box::new(Box::new(callback));
+    let ud = Box::into_raw(boxed) as *mut c_void;
+    let status = unsafe {
+      f(
+        api.backend_data,
+        self.id,
+        opts.as_ptr(),
+        Some(capture_trampoline),
+        ud,
+      )
+    };
+    if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+      let cb = unsafe { Box::from_raw(ud as *mut CaptureCallback) };
+      cb(Err(WebViewFailure {
+        code: failure_code(status),
+        message: "webview_capture_ex refused".into(),
+      }));
+    }
+  }
+
+  /// Updates OS Now Playing metadata / playback state for this web view
+  /// (API >= 72). Pass `None` (or `"{\"active\":false}"`) to clear.
+  pub fn set_now_playing(
+    &self,
+    metadata_json: Option<&str>,
+  ) -> Result<(), WebViewError> {
+    let api = api();
+    let Some(f) = api.webview_set_now_playing else {
+      return Err(WebViewError::Unsupported);
+    };
+    let meta_c = match metadata_json {
+      Some(s) => Some(CString::new(s).map_err(|_| WebViewError::Invalid)?),
+      None => None,
+    };
+    let ptr = meta_c
+      .as_ref()
+      .map(|c| c.as_ptr())
+      .unwrap_or(std::ptr::null());
+    let status = unsafe { f(api.backend_data, self.id, ptr) };
+    if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+      Ok(())
+    } else {
+      Err(WebViewError::from_status(status))
+    }
+  }
+
   /// Close it ([`WebViewEventKind::Closed`] follows). False when already
   /// closed.
   pub fn close(&self) -> bool {
@@ -1858,6 +1996,101 @@ pub fn webview_extension_respond_permission(
     Ok(())
   } else {
     Err(WebViewError::from_status(status))
+  }
+}
+
+/// Lists cookies in `partition` (`None`: `"webview:default"`), optionally
+/// filtered to `domain`, returning a JSON array (API >= 72).
+pub fn webview_list_cookies<F>(
+  partition: Option<&str>,
+  domain: Option<&str>,
+  done: F,
+) where
+  F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_list_cookies else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support cookie inspection".into(),
+    }));
+    return;
+  };
+  let (Ok(part_c), Ok(dom_c)) = (
+    CString::new(partition.unwrap_or("")),
+    CString::new(domain.unwrap_or("")),
+  ) else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition or domain contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> = Box::new(Box::new(done));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      part_c.as_ptr(),
+      dom_c.as_ptr(),
+      Some(eval_trampoline),
+      ud,
+    )
+  };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_list_cookies refused".into(),
+    }));
+  }
+}
+
+/// Deletes matching cookie(s) in `partition` (`cookie_json`:
+/// `{"name": string, "domain": string, "path"?: string}`). Callback receives
+/// JSON `{"deleted": number}` (API >= 72).
+pub fn webview_delete_cookie<F>(
+  partition: Option<&str>,
+  cookie_json: &str,
+  done: F,
+) where
+  F: FnOnce(Result<String, WebViewFailure>) + Send + 'static,
+{
+  let api = api();
+  let Some(f) = api.webview_delete_cookie else {
+    done(Err(WebViewFailure {
+      code: "unsupported",
+      message: "this backend does not support cookie deletion".into(),
+    }));
+    return;
+  };
+  let (Ok(part_c), Ok(cookie_c)) = (
+    CString::new(partition.unwrap_or("")),
+    CString::new(cookie_json),
+  ) else {
+    done(Err(WebViewFailure {
+      code: "invalid",
+      message: "partition or cookie descriptor contains a NUL byte".into(),
+    }));
+    return;
+  };
+  let boxed: Box<EvalCallback> = Box::new(Box::new(done));
+  let ud = Box::into_raw(boxed) as *mut c_void;
+  let status = unsafe {
+    f(
+      api.backend_data,
+      part_c.as_ptr(),
+      cookie_c.as_ptr(),
+      Some(eval_trampoline),
+      ud,
+    )
+  };
+  if status as u32 != ffi::LAUFEY_WEBVIEW_OK {
+    let cb = unsafe { Box::from_raw(ud as *mut EvalCallback) };
+    cb(Err(WebViewFailure {
+      code: failure_code(status),
+      message: "webview_delete_cookie refused".into(),
+    }));
   }
 }
 

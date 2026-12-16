@@ -240,6 +240,9 @@ struct ChildView {
   // API 71 state.
   std::set<std::string> cdp_events;
   std::string last_media_json;
+  // API 72 state.
+  bool suspended = false;
+  bool pre_suspend_muted = false;
 };
 
 struct PartitionPrivacyState {
@@ -2796,7 +2799,7 @@ bool SetVisible(uint32_t id, bool visible) {
       return false;
   }
   if (v->overlay && v->overlay->IsValid())
-    v->overlay->SetVisible(visible);
+    v->overlay->SetVisible(visible && !v->suspended);
   return true;
 }
 
@@ -3407,7 +3410,9 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE |
          LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
          LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
-         LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE;
+         LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
+         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
+         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,
@@ -3644,6 +3649,279 @@ int32_t CdpUnsubscribe(uint32_t id, const std::string& event_name) {
   if (!v)
     return LAUFEY_WEBVIEW_CLOSED;
   v->cdp_events.erase(event_name);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 72 implementations (suspend, capture_ex, cookies) ------------------
+
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (suspended && !v->suspended) {
+    v->suspended = true;
+    ReturnFocusToPage(v, laufey_common::kWebViewFocusHidden);
+    v = Find(id);
+    if (!v)
+      return LAUFEY_WEBVIEW_CLOSED;
+    if (v->overlay && v->overlay->IsValid())
+      v->overlay->SetVisible(false);
+    if (v->browser) {
+      v->pre_suspend_muted = v->browser->GetHost()->IsAudioMuted();
+      v->browser->GetHost()->SetAudioMuted(true);
+      v->browser->GetHost()->WasHidden(true);
+      CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+      p->SetString("state", "frozen");
+      v->browser->GetHost()->ExecuteDevToolsMethod(
+          0, "Page.setWebLifecycleState", p);
+    }
+  } else if (!suspended && v->suspended) {
+    v->suspended = false;
+    if (v->overlay && v->overlay->IsValid())
+      v->overlay->SetVisible(v->visible);
+    if (v->browser) {
+      CefRefPtr<CefDictionaryValue> p = CefDictionaryValue::Create();
+      p->SetString("state", "active");
+      v->browser->GetHost()->ExecuteDevToolsMethod(
+          0, "Page.setWebLifecycleState", p);
+      v->browser->GetHost()->WasHidden(!v->visible);
+      v->browser->GetHost()->SetAudioMuted(v->pre_suspend_muted);
+    }
+  }
+  std::string json = laufey_common::WebViewSuspendedJson(v->suspended);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsSuspended(uint32_t id) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  return v->suspended ? 1 : 0;
+}
+
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!Find(id))
+    return LAUFEY_WEBVIEW_CLOSED;
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  bool jpeg = opts.format == LAUFEY_WEBVIEW_CAPTURE_JPEG;
+  params->SetString("format", jpeg ? "jpeg" : "png");
+  if (jpeg)
+    params->SetInt("quality", opts.quality);
+  params->SetBool("fromSurface", true);
+  if (!opts.full_page && !opts.has_clip && !(opts.scale > 0.0)) {
+    CaptureWith(id, params, callback, user_data);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  laufey_common::WebViewCaptureOptions copy = opts;
+  SendDevTools(
+      id, "Page.getLayoutMetrics", CefDictionaryValue::Create(),
+      [id, params, copy, callback, user_data](bool ok,
+                                              CefRefPtr<CefDictionaryValue> r) {
+        auto viewport = [&](const char* key) {
+          return ok && r && r->GetType(key) == VTYPE_DICTIONARY
+                     ? r->GetDictionary(key)
+                     : nullptr;
+        };
+        auto number = [](CefRefPtr<CefDictionaryValue> d, const char* key) {
+          if (!d)
+            return 0.0;
+          if (d->GetType(key) == VTYPE_DOUBLE)
+            return d->GetDouble(key);
+          if (d->GetType(key) == VTYPE_INT)
+            return static_cast<double>(d->GetInt(key));
+          return 0.0;
+        };
+        CefRefPtr<CefDictionaryValue> css = viewport("cssVisualViewport");
+        CefRefPtr<CefDictionaryValue> device = viewport("visualViewport");
+        CefRefPtr<CefDictionaryValue> content = viewport("cssContentSize");
+        double vw = number(css, "clientWidth");
+        double vh = number(css, "clientHeight");
+        double dpr = vw > 0.0 ? number(device, "clientWidth") / vw : 1.0;
+        if (!(dpr > 0.0))
+          dpr = 1.0;
+        double clip_scale = copy.scale > 0.0 ? copy.scale / dpr : 1.0;
+        if (copy.has_clip) {
+          params->SetBool("captureBeyondViewport", true);
+          CefRefPtr<CefDictionaryValue> clip = CefDictionaryValue::Create();
+          clip->SetDouble("x", copy.clip.x);
+          clip->SetDouble("y", copy.clip.y);
+          clip->SetDouble("width", copy.clip.width);
+          clip->SetDouble("height", copy.clip.height);
+          clip->SetDouble("scale", clip_scale);
+          params->SetDictionary("clip", clip);
+        } else if (copy.full_page) {
+          double cw = number(content, "width");
+          double ch = number(content, "height");
+          if (!(cw > 0.0))
+            cw = vw > 0.0 ? vw : 1.0;
+          if (!(ch > 0.0))
+            ch = vh > 0.0 ? vh : 1.0;
+          cw = std::min(cw, 16384.0);
+          ch = std::min(ch, 16384.0);
+          params->SetBool("captureBeyondViewport", true);
+          CefRefPtr<CefDictionaryValue> clip = CefDictionaryValue::Create();
+          clip->SetDouble("x", 0.0);
+          clip->SetDouble("y", 0.0);
+          clip->SetDouble("width", cw);
+          clip->SetDouble("height", ch);
+          clip->SetDouble("scale", clip_scale);
+          params->SetDictionary("clip", clip);
+        } else if (vw > 0.0 && vh > 0.0) {
+          CefRefPtr<CefDictionaryValue> clip = CefDictionaryValue::Create();
+          clip->SetDouble("x", number(css, "pageX"));
+          clip->SetDouble("y", number(css, "pageY"));
+          clip->SetDouble("width", vw);
+          clip->SetDouble("height", vh);
+          clip->SetDouble("scale", clip_scale);
+          params->SetDictionary("clip", clip);
+        }
+        CaptureWith(id, params, callback, user_data);
+      });
+  return LAUFEY_WEBVIEW_OK;
+}
+
+namespace {
+
+class ListCookiesVisitor : public CefCookieVisitor {
+ public:
+  ListCookiesVisitor(std::string filter, laufey_webview_eval_fn callback,
+                     void* user_data)
+      : filter_(std::move(filter)),
+        callback_(callback),
+        user_data_(user_data) {}
+
+  ~ListCookiesVisitor() override {
+    std::string json = laufey_common::WebViewCookieListJson(cookies_);
+    callback_(user_data_, LAUFEY_WEBVIEW_OK, json.c_str());
+  }
+
+  bool Visit(const CefCookie& cookie, int /*count*/, int /*total*/,
+             bool& deleteCookie) override {
+    deleteCookie = false;
+    std::string cdom = CefString(&cookie.domain).ToString();
+    if (!laufey_common::CookieDomainMatches(cdom, filter_))
+      return true;
+    laufey_common::WebViewCookieFields f;
+    f.name = CefString(&cookie.name).ToString();
+    f.value = CefString(&cookie.value).ToString();
+    f.domain = cdom;
+    f.path = CefString(&cookie.path).ToString();
+    f.http_only = cookie.httponly != 0;
+    f.secure = cookie.secure != 0;
+    f.session = cookie.has_expires == 0;
+    if (cookie.has_expires != 0) {
+      constexpr int64_t kWinToUnixEpochUs = 11644473600000000LL;
+      f.has_expires = true;
+      f.expires =
+          static_cast<double>(cookie.expires.val - kWinToUnixEpochUs) / 1e6;
+    }
+    if (cookie.same_site == CEF_COOKIE_SAME_SITE_LAX_MODE)
+      f.same_site = "lax";
+    else if (cookie.same_site == CEF_COOKIE_SAME_SITE_STRICT_MODE)
+      f.same_site = "strict";
+    else if (cookie.same_site == CEF_COOKIE_SAME_SITE_NO_RESTRICTION)
+      f.same_site = "none";
+    cookies_.push_back(std::move(f));
+    return true;
+  }
+
+ private:
+  std::string filter_;
+  laufey_webview_eval_fn callback_;
+  void* user_data_;
+  std::vector<laufey_common::WebViewCookieFields> cookies_;
+  IMPLEMENT_REFCOUNTING(ListCookiesVisitor);
+};
+
+class DeleteCookiesVisitor : public CefCookieVisitor {
+ public:
+  DeleteCookiesVisitor(laufey_common::WebViewDeleteCookieRequest target,
+                       laufey_webview_eval_fn callback, void* user_data)
+      : target_(std::move(target)),
+        callback_(callback),
+        user_data_(user_data) {}
+
+  ~DeleteCookiesVisitor() override {
+    std::string json = "{\"deleted\":" + std::to_string(deleted_) + "}";
+    callback_(user_data_, LAUFEY_WEBVIEW_OK, json.c_str());
+  }
+
+  bool Visit(const CefCookie& cookie, int /*count*/, int /*total*/,
+             bool& deleteCookie) override {
+    deleteCookie = false;
+    if (CefString(&cookie.name).ToString() != target_.name)
+      return true;
+    if (!laufey_common::CookieDomainEquals(CefString(&cookie.domain).ToString(),
+                                           target_.domain))
+      return true;
+    if (!target_.path.empty() &&
+        CefString(&cookie.path).ToString() != target_.path)
+      return true;
+    deleteCookie = true;
+    ++deleted_;
+    return true;
+  }
+
+ private:
+  laufey_common::WebViewDeleteCookieRequest target_;
+  laufey_webview_eval_fn callback_;
+  void* user_data_;
+  size_t deleted_ = 0;
+  IMPLEMENT_REFCOUNTING(DeleteCookiesVisitor);
+};
+
+}  // namespace
+
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  auto it = Contexts().find(partition);
+  CefRefPtr<CefRequestContext> ctx;
+  if (it != Contexts().end()) {
+    ctx = it->second;
+  } else if (!laufey_common::IsEphemeralPartition(partition) &&
+             !RootCachePath().empty()) {
+    ctx = ContextFor(partition);
+  }
+  if (!ctx) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "[]");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  CefRefPtr<CefCookieManager> cm = ctx->GetCookieManager(nullptr);
+  if (!cm || !cm->VisitAllCookies(
+                 new ListCookiesVisitor(domain, callback, user_data))) {
+    callback(user_data, LAUFEY_WEBVIEW_FAILED, "VisitAllCookies failed");
+  }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  CEF_REQUIRE_UI_THREAD();
+  auto it = Contexts().find(partition);
+  CefRefPtr<CefRequestContext> ctx;
+  if (it != Contexts().end()) {
+    ctx = it->second;
+  } else if (!laufey_common::IsEphemeralPartition(partition) &&
+             !RootCachePath().empty()) {
+    ctx = ContextFor(partition);
+  }
+  if (!ctx) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "{\"deleted\":0}");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  CefRefPtr<CefCookieManager> cm = ctx->GetCookieManager(nullptr);
+  if (!cm || !cm->VisitAllCookies(
+                 new DeleteCookiesVisitor(req, callback, user_data))) {
+    callback(user_data, LAUFEY_WEBVIEW_FAILED, "VisitAllCookies failed");
+  }
   return LAUFEY_WEBVIEW_OK;
 }
 

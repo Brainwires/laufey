@@ -55,6 +55,7 @@
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #import <libproc.h>
+#import <mach/mach_time.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <signal.h>
@@ -156,7 +157,16 @@ struct ChildView {
   std::string media_artist;
   std::string media_artwork;
   std::string last_media_json;
+  // API 72 state: tab suspension & PID CPU delta sampling.
+  bool suspended = false;
+  uint32_t last_cpu_pid = 0;
+  uint64_t last_cpu_ns = 0;
+  std::chrono::steady_clock::time_point last_cpu_wall;
+  bool has_cpu_sample = false;
+  double last_cpu_percent = 0.0;
 };
+
+void ClearNowPlayingIfOwned(uint32_t view_id);
 
 struct PartitionPrivacyState {
   bool block_third_party_cookies = false;
@@ -2368,6 +2378,12 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   if (!config) {
     config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = StoreFor(options.partition);
+    if (options.isolated_process) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      config.processPool = [[WKProcessPool alloc] init];
+#pragma clang diagnostic pop
+    }
   } else {
     // A popup's own scripts and handlers (the opener's report to it).
     config.userContentController = [[WKUserContentController alloc] init];
@@ -2492,7 +2508,8 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
                                  block:^(NSTimer* timer) {
                                    (void)timer;
                                    ChildView* cv = Find(captured_id);
-                                   if (!cv || !cv->view || !cv->visible)
+                                   if (!cv || !cv->view || !cv->visible ||
+                                       cv->suspended)
                                      return;
                                    if (cv->heartbeat_in_flight) {
                                      cv->missed_heartbeats++;
@@ -2726,7 +2743,7 @@ bool SetVisible(uint32_t id, bool visible) {
     if (!v)
       return false;
   }
-  v->view.hidden = !visible;
+  v->view.hidden = v->suspended || !visible;
   return true;
 }
 
@@ -3036,6 +3053,7 @@ bool CloseView(uint32_t id, bool close_popup_window) {
     [v.view.configuration.userContentController
         removeScriptMessageHandlerForName:kMediaStateHandler];
     NotifyExtensionTabClosed(id, v.options.partition);
+    ClearNowPlayingIfOwned(id);
     laufey_webauthn_mac::Detach((__bridge void*)v.view);
     laufey_autofill_mac::Detach((__bridge void*)v.view);
     laufey_fedcm_mac::Detach((__bridge void*)v.view);
@@ -3325,10 +3343,13 @@ uint32_t CapabilitiesEx() {
       LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
       LAUFEY_WEBVIEW_CAP_EX_PROCESS_INFO |
       LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES | LAUFEY_WEBVIEW_CAP_EX_GPC_JS |
-      LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE;
+      LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
+      LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES |
+      LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS;
   if (@available(macOS 11.0, *)) {
     caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
-            LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+            LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
+            LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE;
   }
   caps |= LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE |
           LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
@@ -3422,6 +3443,8 @@ int32_t GetProcessInfo(uint32_t view_id, laufey_webview_eval_fn callback,
   uint32_t pid_out = 0;
   bool has_mem = false;
   uint64_t mem_out = 0;
+  bool has_cpu = false;
+  double cpu_out = 0.0;
   SEL pid_sel = NSSelectorFromString(@"_webProcessIdentifier");
   if ([v->view respondsToSelector:pid_sel]) {
     pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(v->view, pid_sel);
@@ -3434,11 +3457,43 @@ int32_t GetProcessInfo(uint32_t view_id, laufey_webview_eval_fn callback,
                           reinterpret_cast<rusage_info_t*>(&ri)) == 0) {
         has_mem = true;
         mem_out = ri.ri_phys_footprint;
+        mach_timebase_info_data_t tb = {0, 0};
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0) {
+          uint64_t ticks = ri.ri_user_time + ri.ri_system_time;
+          uint64_t cpu_ns =
+              static_cast<uint64_t>((static_cast<__uint128_t>(ticks) *
+                                     static_cast<__uint128_t>(tb.numer)) /
+                                    static_cast<__uint128_t>(tb.denom));
+          auto now = std::chrono::steady_clock::now();
+          if (v->has_cpu_sample && v->last_cpu_pid == pid_out) {
+            auto dt_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             now - v->last_cpu_wall)
+                             .count();
+            if (dt_ns >= 10'000'000 && cpu_ns >= v->last_cpu_ns) {
+              double pct = (static_cast<double>(cpu_ns - v->last_cpu_ns) /
+                            static_cast<double>(dt_ns)) *
+                           100.0;
+              v->last_cpu_percent = pct;
+              v->last_cpu_ns = cpu_ns;
+              v->last_cpu_wall = now;
+            }
+            has_cpu = true;
+            cpu_out = v->last_cpu_percent;
+          } else {
+            v->last_cpu_pid = pid_out;
+            v->last_cpu_ns = cpu_ns;
+            v->last_cpu_wall = now;
+            v->has_cpu_sample = true;
+            v->last_cpu_percent = 0.0;
+            has_cpu = true;
+            cpu_out = 0.0;
+          }
+        }
       }
     }
   }
-  std::string json =
-      laufey_common::WebViewProcessInfoJson(has_pid, pid_out, has_mem, mem_out);
+  std::string json = laufey_common::WebViewProcessInfoJson(
+      has_pid, pid_out, has_mem, mem_out, has_cpu, cpu_out);
   callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
   return LAUFEY_WEBVIEW_OK;
 }
@@ -3609,7 +3664,18 @@ void EmitMediaStateIfChanged(ChildView* v, bool force) {
 uint32_t g_active_media_view_id = 0;
 bool g_remote_commands_installed = false;
 
-void DispatchMediaCommandToActiveView(const char* action) {
+void ClearNowPlayingIfOwned(uint32_t view_id) {
+  if (g_active_media_view_id != view_id)
+    return;
+  g_active_media_view_id = 0;
+  MPNowPlayingInfoCenter* center = [MPNowPlayingInfoCenter defaultCenter];
+  center.playbackState = MPNowPlayingPlaybackStateStopped;
+  center.nowPlayingInfo = nil;
+}
+
+void DispatchMediaCommandToActiveView(const char* action,
+                                      bool has_position = false,
+                                      double position_sec = 0.0) {
   ChildView* target = Find(g_active_media_view_id);
   if (!target) {
     for (auto& kv : Views()) {
@@ -3622,6 +3688,9 @@ void DispatchMediaCommandToActiveView(const char* action) {
   }
   if (!target || !target->view)
     return;
+  Emit(target->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+       laufey_common::WebViewMediaCommandJson(action, has_position,
+                                              position_sec));
   if (std::strcmp(action, "play") == 0) {
     SEL sel =
         NSSelectorFromString(@"_playPredominantOrNowPlayingMediaSession:");
@@ -3644,10 +3713,39 @@ void DispatchMediaCommandToActiveView(const char* action) {
          completionHandler:nil];
   } else if (std::strcmp(action, "toggle") == 0) {
     if (target->media_playing || ReadNativePlayingAudio(target->view)) {
-      DispatchMediaCommandToActiveView("pause");
+      SEL sel = NSSelectorFromString(@"_pauseNowPlayingMediaSession:");
+      if ([target->view respondsToSelector:sel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(target->view, sel, nil);
+      } else {
+        [target->view evaluateJavaScript:@"document.querySelectorAll('video,"
+                                         @"audio').forEach(e=>e.pause())"
+                       completionHandler:nil];
+      }
     } else {
-      DispatchMediaCommandToActiveView("play");
+      SEL sel =
+          NSSelectorFromString(@"_playPredominantOrNowPlayingMediaSession:");
+      if ([target->view respondsToSelector:sel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(target->view, sel, nil);
+      } else {
+        [target->view
+            evaluateJavaScript:@"document.querySelectorAll('video,audio')"
+                               @".forEach(e=>e.play().catch(()=>{}))"
+             completionHandler:nil];
+      }
     }
+  } else if (std::strcmp(action, "stop") == 0) {
+    [target->view
+        evaluateJavaScript:@"document.querySelectorAll('video,audio').forEach("
+                           @"e=>{e.pause();try{e.currentTime=0;}catch(_){}})"
+         completionHandler:nil];
+  } else if (std::strcmp(action, "seek") == 0 && has_position &&
+             std::isfinite(position_sec)) {
+    NSString* js = [NSString
+        stringWithFormat:
+            @"document.querySelectorAll('video,audio').forEach(e=>{if(!e."
+            @"paused||e.readyState>0){try{e.currentTime=%.3f;}catch(_){}}})",
+            std::max(0.0, position_sec)];
+    [target->view evaluateJavaScript:js completionHandler:nil];
   }
 }
 
@@ -3674,6 +3772,37 @@ void EnsureRemoteCommandCenter() {
     DispatchMediaCommandToActiveView("toggle");
     return MPRemoteCommandHandlerStatusSuccess;
   }];
+  cc.stopCommand.enabled = YES;
+  [cc.stopCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+                      MPRemoteCommandEvent*) {
+    DispatchMediaCommandToActiveView("stop");
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  cc.nextTrackCommand.enabled = YES;
+  [cc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+                           MPRemoteCommandEvent*) {
+    DispatchMediaCommandToActiveView("next");
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  cc.previousTrackCommand.enabled = YES;
+  [cc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+                               MPRemoteCommandEvent*) {
+    DispatchMediaCommandToActiveView("previous");
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  cc.changePlaybackPositionCommand.enabled = YES;
+  [cc.changePlaybackPositionCommand
+      addTargetWithHandler:^MPRemoteCommandHandlerStatus(
+          MPRemoteCommandEvent* event) {
+        double pos = 0.0;
+        if ([event
+                isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
+          pos = static_cast<MPChangePlaybackPositionCommandEvent*>(event)
+                    .positionTime;
+        }
+        DispatchMediaCommandToActiveView("seek", true, pos);
+        return MPRemoteCommandHandlerStatusSuccess;
+      }];
 }
 
 void UpdateNowPlayingForActiveView() {
@@ -4450,6 +4579,334 @@ int32_t ExtensionRespondPermission(uint64_t request_id, bool allow) {
   (void)allow;
 #endif
   return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+// --- API 72 implementations -------------------------------------------------
+
+namespace {
+
+NSData* RasterizePdfToImage(NSData* pdf_data, double scale, bool jpeg,
+                            int32_t quality) {
+  if (!pdf_data || pdf_data.length == 0)
+    return nil;
+  CGDataProviderRef provider =
+      CGDataProviderCreateWithCFData((__bridge CFDataRef)pdf_data);
+  if (!provider)
+    return nil;
+  CGPDFDocumentRef doc = CGPDFDocumentCreateWithProvider(provider);
+  CGDataProviderRelease(provider);
+  if (!doc)
+    return nil;
+  CGPDFPageRef page = CGPDFDocumentGetPage(doc, 1);
+  if (!page) {
+    CGPDFDocumentRelease(doc);
+    return nil;
+  }
+  CGRect media = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+  if (media.size.width <= 0 || media.size.height <= 0) {
+    CGPDFDocumentRelease(doc);
+    return nil;
+  }
+  double eff = (scale > 0.0) ? scale : 1.0;
+  double raw_w = media.size.width * eff;
+  double raw_h = media.size.height * eff;
+  constexpr double kMaxDim = 16384.0;
+  constexpr double kMaxPixels = 64.0 * 1024.0 * 1024.0;
+  if (raw_w > kMaxDim || raw_h > kMaxDim) {
+    double f = std::min(kMaxDim / raw_w, kMaxDim / raw_h);
+    raw_w *= f;
+    raw_h *= f;
+  }
+  if (raw_w * raw_h > kMaxPixels) {
+    double f = std::sqrt(kMaxPixels / (raw_w * raw_h));
+    raw_w *= f;
+    raw_h *= f;
+  }
+  size_t pw = static_cast<size_t>(std::max<long>(1L, std::lround(raw_w)));
+  size_t ph = static_cast<size_t>(std::max<long>(1L, std::lround(raw_h)));
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(
+      nullptr, pw, ph, 8, 0, cs,
+      kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+  CGColorSpaceRelease(cs);
+  if (!ctx) {
+    CGPDFDocumentRelease(doc);
+    return nil;
+  }
+  CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+  CGContextFillRect(ctx, CGRectMake(0, 0, pw, ph));
+  CGContextScaleCTM(ctx, static_cast<CGFloat>(pw) / media.size.width,
+                    static_cast<CGFloat>(ph) / media.size.height);
+  CGContextTranslateCTM(ctx, -media.origin.x, -media.origin.y);
+  CGContextDrawPDFPage(ctx, page);
+  CGImageRef cg = CGBitmapContextCreateImage(ctx);
+  CGContextRelease(ctx);
+  CGPDFDocumentRelease(doc);
+  if (!cg)
+    return nil;
+  NSData* out = EncodeImage(cg, jpeg, quality);
+  CGImageRelease(cg);
+  return out;
+}
+
+WKWebsiteDataStore* CookieStoreForPartition(const std::string& partition) {
+  WKWebsiteDataStore* store = Stores()[NS(partition)];
+  if (store)
+    return store;
+  if (laufey_common::IsEphemeralPartition(partition) || !HasPersistentStores())
+    return nil;
+  return StoreFor(partition);
+}
+
+}  // namespace
+
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  v->suspended = suspended;
+  if (suspended) {
+    ReturnFocusToPage(v, laufey_common::kWebViewFocusHidden);
+    v = Find(id);
+    if (!v)
+      return LAUFEY_WEBVIEW_CLOSED;
+    v->view.hidden = YES;
+  } else {
+    v->view.hidden = !v->visible;
+  }
+  if (@available(macOS 12.0, *)) {
+    [v->view setAllMediaPlaybackSuspended:suspended ? YES : NO
+                        completionHandler:^{
+                          std::string json =
+                              laufey_common::WebViewSuspendedJson(suspended);
+                          callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+                        }];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  std::string json = laufey_common::WebViewSuspendedJson(suspended);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsSuspended(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return -1;
+  return v->suspended ? 1 : 0;
+}
+
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  bool jpeg = opts.format == LAUFEY_WEBVIEW_CAPTURE_JPEG;
+  CGFloat backing = v->view.window ? v->view.window.backingScaleFactor : 1.0;
+  bool clip_within_viewport =
+      !opts.has_clip ||
+      (opts.clip.x + opts.clip.width <= v->bounds.width + 1.0 &&
+       opts.clip.y + opts.clip.height <= v->bounds.height + 1.0);
+  if (!opts.full_page && clip_within_viewport) {
+    WKSnapshotConfiguration* config = [[WKSnapshotConfiguration alloc] init];
+    config.afterScreenUpdates = NO;
+    if (opts.has_clip) {
+      config.rect = CGRectMake(opts.clip.x, opts.clip.y, opts.clip.width,
+                               opts.clip.height);
+    }
+    if (opts.scale > 0.0) {
+      double w_pts = opts.has_clip ? opts.clip.width : v->bounds.width;
+      config.snapshotWidth = @(std::max(1.0, w_pts * opts.scale / backing));
+    }
+    int32_t quality = opts.quality;
+    [v->view takeSnapshotWithConfiguration:config
+                         completionHandler:^(NSImage* image, NSError* error) {
+                           if (!image) {
+                             std::string msg =
+                                 error ? Utf8(error.localizedDescription)
+                                       : std::string("nothing to capture");
+                             callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr,
+                                      0, msg.c_str());
+                             return;
+                           }
+                           CGImageRef cg = [image CGImageForProposedRect:nullptr
+                                                                 context:nil
+                                                                   hints:nil];
+                           NSData* data =
+                               cg ? EncodeImage(cg, jpeg, quality) : nil;
+                           if (!data) {
+                             callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr,
+                                      0, "the image could not be encoded");
+                             return;
+                           }
+                           callback(user_data, LAUFEY_WEBVIEW_OK,
+                                    static_cast<const uint8_t*>(data.bytes),
+                                    data.length, nullptr);
+                         }];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  if (@available(macOS 11.0, *)) {
+    WKPDFConfiguration* pdf_cfg = [[WKPDFConfiguration alloc] init];
+    if (opts.has_clip) {
+      pdf_cfg.rect = CGRectMake(opts.clip.x, opts.clip.y, opts.clip.width,
+                                opts.clip.height);
+    }
+    double eff_scale = opts.scale > 0.0 ? opts.scale : backing;
+    int32_t quality = opts.quality;
+    [v->view createPDFWithConfiguration:pdf_cfg
+                      completionHandler:^(NSData* pdf_data, NSError* error) {
+                        if (error || !pdf_data) {
+                          std::string msg =
+                              error ? Utf8(error.localizedDescription)
+                                    : std::string("full-page capture failed");
+                          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                                   msg.c_str());
+                          return;
+                        }
+                        NSData* img = RasterizePdfToImage(pdf_data, eff_scale,
+                                                          jpeg, quality);
+                        if (!img) {
+                          callback(user_data, LAUFEY_WEBVIEW_FAILED, nullptr, 0,
+                                   "full-page capture rasterization failed");
+                          return;
+                        }
+                        callback(user_data, LAUFEY_WEBVIEW_OK,
+                                 static_cast<const uint8_t*>(img.bytes),
+                                 img.length, nullptr);
+                      }];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data) {
+  WKWebsiteDataStore* store = CookieStoreForPartition(partition);
+  if (!store) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "[]");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  std::string filter = domain;
+  [store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie*>* cookies) {
+    std::vector<laufey_common::WebViewCookieFields> out;
+    out.reserve(cookies.count);
+    for (NSHTTPCookie* c in cookies) {
+      std::string cdom = Utf8(c.domain);
+      if (!laufey_common::CookieDomainMatches(cdom, filter))
+        continue;
+      laufey_common::WebViewCookieFields f;
+      f.name = Utf8(c.name);
+      f.value = Utf8(c.value);
+      f.domain = cdom;
+      f.path = Utf8(c.path);
+      f.http_only = c.isHTTPOnly != NO;
+      f.secure = c.isSecure != NO;
+      f.session = c.isSessionOnly != NO || c.expiresDate == nil;
+      if (c.expiresDate) {
+        f.has_expires = true;
+        f.expires = c.expiresDate.timeIntervalSince1970;
+      }
+      if (@available(macOS 10.15, *)) {
+        if ([c.sameSitePolicy isEqualToString:NSHTTPCookieSameSiteLax]) {
+          f.same_site = "lax";
+        } else if ([c.sameSitePolicy
+                       isEqualToString:NSHTTPCookieSameSiteStrict]) {
+          f.same_site = "strict";
+        }
+      }
+      out.push_back(std::move(f));
+    }
+    std::string json = laufey_common::WebViewCookieListJson(out);
+    callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  }];
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  WKWebsiteDataStore* store = CookieStoreForPartition(partition);
+  if (!store) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "{\"deleted\":0}");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  laufey_common::WebViewDeleteCookieRequest target = req;
+  WKHTTPCookieStore* cookie_store = store.httpCookieStore;
+  [cookie_store getAllCookies:^(NSArray<NSHTTPCookie*>* cookies) {
+    NSMutableArray<NSHTTPCookie*>* matches = [NSMutableArray array];
+    for (NSHTTPCookie* c in cookies) {
+      if (Utf8(c.name) != target.name)
+        continue;
+      if (!laufey_common::CookieDomainEquals(Utf8(c.domain), target.domain))
+        continue;
+      if (!target.path.empty() && Utf8(c.path) != target.path)
+        continue;
+      [matches addObject:c];
+    }
+    if (matches.count == 0) {
+      callback(user_data, LAUFEY_WEBVIEW_OK, "{\"deleted\":0}");
+      return;
+    }
+    size_t count = matches.count;
+    dispatch_group_t grp = dispatch_group_create();
+    for (NSHTTPCookie* c in matches) {
+      dispatch_group_enter(grp);
+      [cookie_store deleteCookie:c
+               completionHandler:^{
+                 dispatch_group_leave(grp);
+               }];
+    }
+    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+      std::string json = "{\"deleted\":" + std::to_string(count) + "}";
+      callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+    });
+  }];
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t SetNowPlaying(uint32_t id,
+                      const laufey_common::WebViewNowPlayingFields& meta) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!meta.active) {
+    ClearNowPlayingIfOwned(id);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  EnsureRemoteCommandCenter();
+  g_active_media_view_id = id;
+  if (meta.has_title)
+    v->media_title = meta.title;
+  if (meta.has_artist)
+    v->media_artist = meta.artist;
+  if (meta.has_artwork)
+    v->media_artwork = meta.artwork;
+  auto ms = BuildMediaState(v);
+  bool playing = meta.has_playing ? meta.playing : ms.playing;
+  NSMutableDictionary* info = [NSMutableDictionary dictionary];
+  std::string title = meta.has_title ? meta.title : ms.title;
+  std::string artist = meta.has_artist ? meta.artist : ms.artist;
+  if (!title.empty())
+    info[MPMediaItemPropertyTitle] = NS(title);
+  if (!artist.empty())
+    info[MPMediaItemPropertyArtist] = NS(artist);
+  if (meta.has_album && !meta.album.empty())
+    info[MPMediaItemPropertyAlbumTitle] = NS(meta.album);
+  if (meta.has_duration)
+    info[MPMediaItemPropertyPlaybackDuration] = @(meta.duration_sec);
+  if (meta.has_position)
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(meta.position_sec);
+  info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? @1.0 : @0.0;
+  MPNowPlayingInfoCenter* center = [MPNowPlayingInfoCenter defaultCenter];
+  center.nowPlayingInfo = info;
+  center.playbackState = playing ? MPNowPlayingPlaybackStatePlaying
+                                 : MPNowPlayingPlaybackStatePaused;
+  MPRemoteCommandCenter* cc = [MPRemoteCommandCenter sharedCommandCenter];
+  if (meta.has_can_next)
+    cc.nextTrackCommand.enabled = meta.can_next ? YES : NO;
+  if (meta.has_can_previous)
+    cc.previousTrackCommand.enabled = meta.can_previous ? YES : NO;
+  return LAUFEY_WEBVIEW_OK;
 }
 
 }  // namespace laufey_child_webview_mac

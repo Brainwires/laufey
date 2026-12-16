@@ -2187,6 +2187,104 @@ static int32_t Backend_WebViewExtensionRespondPermission(void* data,
   return backend->WebViewExtensionRespondPermission(request_id, allow != 0);
 }
 
+// --- API 72 trampolines -----------------------------------------------------
+
+static int32_t Backend_WebViewSetSuspended(void* data, uint32_t webview_id,
+                                           int32_t suspended,
+                                           laufey_webview_eval_fn callback,
+                                           void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewSetSuspended(webview_id, suspended != 0, callback,
+                                      user_data);
+}
+
+static int32_t Backend_WebViewIsSuspended(void* data, uint32_t webview_id) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return -1;
+  return backend->WebViewIsSuspended(webview_id);
+}
+
+static int32_t Backend_WebViewCaptureEx(void* data, uint32_t webview_id,
+                                        const char* options_json,
+                                        laufey_webview_capture_fn callback,
+                                        void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  laufey_common::WebViewCaptureOptions opts;
+  std::string err;
+  int32_t parsed = laufey_common::ParseWebViewCaptureOptions(
+      options_json ? std::string(options_json) : std::string("{}"), &opts,
+      &err);
+  if (parsed != LAUFEY_WEBVIEW_OK)
+    return parsed;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewCaptureEx(webview_id, opts, callback, user_data);
+}
+
+static int32_t Backend_WebViewListCookies(void* data, const char* partition,
+                                          const char* domain,
+                                          laufey_webview_eval_fn callback,
+                                          void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewListCookies(
+      part, domain ? std::string(domain) : std::string(), callback, user_data);
+}
+
+static int32_t Backend_WebViewDeleteCookie(void* data, const char* partition,
+                                           const char* cookie_json,
+                                           laufey_webview_eval_fn callback,
+                                           void* user_data) {
+  if (!callback || !cookie_json || !*cookie_json)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part = NormalizeExtensionPartition(partition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  laufey_common::WebViewDeleteCookieRequest req;
+  std::string err;
+  int32_t parsed =
+      laufey_common::ParseWebViewDeleteCookie(cookie_json, &req, &err);
+  if (parsed != LAUFEY_WEBVIEW_OK)
+    return parsed;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewDeleteCookie(part, req, callback, user_data);
+}
+
+static int32_t Backend_WebViewSetNowPlaying(void* data, uint32_t webview_id,
+                                            const char* metadata_json) {
+  laufey_common::WebViewNowPlayingFields meta;
+  std::string err;
+  int32_t parsed = laufey_common::ParseWebViewNowPlaying(
+      metadata_json ? std::string(metadata_json) : std::string(), &meta, &err);
+  if (parsed != LAUFEY_WEBVIEW_OK)
+    return parsed;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewSetNowPlaying(webview_id, meta);
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* data,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -2870,6 +2968,13 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_extension_open_popup = Backend_WebViewExtensionOpenPopup;
   backend_api_.webview_extension_respond_permission =
       Backend_WebViewExtensionRespondPermission;
+  // API 72: tab suspension, extended capture, cookies & Now Playing.
+  backend_api_.webview_set_suspended = Backend_WebViewSetSuspended;
+  backend_api_.webview_is_suspended = Backend_WebViewIsSuspended;
+  backend_api_.webview_capture_ex = Backend_WebViewCaptureEx;
+  backend_api_.webview_list_cookies = Backend_WebViewListCookies;
+  backend_api_.webview_delete_cookie = Backend_WebViewDeleteCookie;
+  backend_api_.webview_set_now_playing = Backend_WebViewSetNowPlaying;
 #if defined(__linux__) || defined(_WIN32) || \
     (defined(__APPLE__) && !TARGET_OS_IPHONE)
   backend_api_.speech_recognition_start =
