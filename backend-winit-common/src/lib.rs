@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 71;
+pub const LAUFEY_API_VERSION: u32 = 72;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1397,6 +1397,47 @@ pub struct LaufeyBackendApi {
   pub speech_recognition_stop: Option<unsafe extern "C" fn(*mut c_void)>,
   pub speech_recognition_locales_json:
     Option<unsafe extern "C" fn(*mut c_void) -> *mut c_char>,
+  // --- Tab suspension, capture_ex, cookies & Now Playing (API >= 72) ---
+  pub webview_set_suspended: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      u32,
+      i32,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_is_suspended:
+    Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+  pub webview_capture_ex: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      u32,
+      *const c_char,
+      WebViewCaptureFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_list_cookies: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_delete_cookie: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      *const c_char,
+      *const c_char,
+      WebViewEvalFn,
+      *mut c_void,
+    ) -> i32,
+  >,
+  pub webview_set_now_playing:
+    Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char) -> i32>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2480,6 +2521,13 @@ pub fn create_api_base() -> LaufeyBackendApi {
     speech_recognition_start: None,
     speech_recognition_stop: None,
     speech_recognition_locales_json: None,
+    // API 72: Winit does not implement child web views.
+    webview_set_suspended: None,
+    webview_is_suspended: None,
+    webview_capture_ex: None,
+    webview_list_cookies: None,
+    webview_delete_cookie: None,
+    webview_set_now_playing: None,
   }
 }
 

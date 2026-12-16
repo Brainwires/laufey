@@ -121,6 +121,20 @@ int32_t IsMuted(uint32_t id);
 int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
                       void* user_data);
 
+// API 72: tab suspension, extended capture, cookies & Linux MPRIS2 Now Playing.
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data);
+int32_t IsSuspended(uint32_t id);
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data);
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data);
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data);
+int32_t SetNowPlaying(uint32_t id,
+                      const laufey_common::WebViewNowPlayingFields& meta);
+
 }  // namespace laufey_child_webview_linux
 
 #endif  // LAUFEY_CHILD_WEBVIEW_LINUX_H_

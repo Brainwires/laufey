@@ -1723,6 +1723,25 @@ class WebKitGTKBackend : public LaufeyBackend {
   int32_t WebViewGetMediaState(uint32_t webview_id,
                                laufey_webview_eval_fn callback,
                                void* user_data) override;
+  int32_t WebViewSetSuspended(uint32_t webview_id, bool suspended,
+                              laufey_webview_eval_fn callback,
+                              void* user_data) override;
+  int32_t WebViewIsSuspended(uint32_t webview_id) override;
+  int32_t WebViewCaptureEx(uint32_t webview_id,
+                           const laufey_common::WebViewCaptureOptions& opts,
+                           laufey_webview_capture_fn callback,
+                           void* user_data) override;
+  int32_t WebViewListCookies(const std::string& partition,
+                             const std::string& domain,
+                             laufey_webview_eval_fn callback,
+                             void* user_data) override;
+  int32_t WebViewDeleteCookie(
+      const std::string& partition,
+      const laufey_common::WebViewDeleteCookieRequest& req,
+      laufey_webview_eval_fn callback, void* user_data) override;
+  int32_t WebViewSetNowPlaying(
+      uint32_t webview_id,
+      const laufey_common::WebViewNowPlayingFields& meta) override;
 
   void HandleJsMessage(uint32_t window_id, const char* json);
   // The window's committed top-level origin, "" while a navigation is
@@ -2925,6 +2944,69 @@ int32_t WebKitGTKBackend::WebViewGetMediaState(uint32_t webview_id,
   bool ran = gtk_invoke_sync([&] {
     status = laufey_child_webview_linux::GetMediaState(webview_id, callback,
                                                        user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewSetSuspended(uint32_t webview_id,
+                                              bool suspended,
+                                              laufey_webview_eval_fn callback,
+                                              void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::SetSuspended(webview_id, suspended,
+                                                      callback, user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewIsSuspended(uint32_t webview_id) {
+  int32_t res = -1;
+  gtk_invoke_sync(
+      [&] { res = laufey_child_webview_linux::IsSuspended(webview_id); });
+  return res;
+}
+
+int32_t WebKitGTKBackend::WebViewCaptureEx(
+    uint32_t webview_id, const laufey_common::WebViewCaptureOptions& opts,
+    laufey_webview_capture_fn callback, void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::CaptureEx(webview_id, opts, callback,
+                                                   user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewListCookies(const std::string& partition,
+                                             const std::string& domain,
+                                             laufey_webview_eval_fn callback,
+                                             void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::ListCookies(partition, domain,
+                                                     callback, user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewDeleteCookie(
+    const std::string& partition,
+    const laufey_common::WebViewDeleteCookieRequest& req,
+    laufey_webview_eval_fn callback, void* user_data) {
+  int32_t status = LAUFEY_WEBVIEW_UNSUPPORTED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::DeleteCookie(partition, req, callback,
+                                                      user_data);
+  });
+  return ran ? status : LAUFEY_WEBVIEW_FAILED;
+}
+
+int32_t WebKitGTKBackend::WebViewSetNowPlaying(
+    uint32_t webview_id, const laufey_common::WebViewNowPlayingFields& meta) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  bool ran = gtk_invoke_sync([&] {
+    status = laufey_child_webview_linux::SetNowPlaying(webview_id, meta);
   });
   return ran ? status : LAUFEY_WEBVIEW_FAILED;
 }

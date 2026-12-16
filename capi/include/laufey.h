@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 71
+#define LAUFEY_API_VERSION 72
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1584,6 +1584,21 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // Browser extensions per partition (webview_extension_*, API >= 71: macOS
 // 15.4+ WKWebExtensionController, Windows WebView2 ICoreWebView2Profile7).
 #define LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS (1u << 15)
+// Native tab suspension (webview_set_suspended / webview_is_suspended,
+// API >= 72).
+#define LAUFEY_WEBVIEW_CAP_EX_SUSPEND (1u << 16)
+// Full-page screenshot capture beyond viewport (webview_capture_ex with
+// fullPage: true, API >= 72).
+#define LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE (1u << 17)
+// Clipped screenshot capture (webview_capture_ex with clip: {x,y,width,height},
+// API >= 72).
+#define LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP (1u << 18)
+// Per-cookie inspection & deletion per partition (webview_list_cookies /
+// webview_delete_cookie, API >= 72).
+#define LAUFEY_WEBVIEW_CAP_EX_COOKIES (1u << 19)
+// Strict per-tab process isolation on create_webview (isolatedProcess: true,
+// API >= 72).
+#define LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS (1u << 20)
 
 // Statuses: create_webview's *status_out, webview_navigate's return value,
 // and the result callbacks' `status`.
@@ -1760,6 +1775,10 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 #define LAUFEY_WEBVIEW_EVENT_MEDIA_STATE 17
 #define LAUFEY_WEBVIEW_EVENT_CDP_EVENT 18
 #define LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT 19
+//   MEDIA_COMMAND      (API >= 72) {"command": "play" | "pause" | "toggle" |
+//                      "next" | "previous" | "stop" | "seek",
+//                      "positionSec"?: number}
+#define LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND 20
 
 #define LAUFEY_WEBVIEW_MAX_PENDING_DOWNLOADS 16
 #define LAUFEY_WEBVIEW_MAX_PENDING_PERMISSIONS 16
@@ -4482,6 +4501,59 @@ struct laufey_backend_api {
   // Returns a heap-allocated UTF-8 JSON array of supported BCP-47 locale
   // strings (caller frees via free_string), or NULL if unsupported.
   char* (*speech_recognition_locales_json)(void* backend_data);
+
+  // --- Tab suspension, capture_ex, cookies & Now Playing (API >= 72) ---------
+  //
+  // Suspends (`suspended != 0`) or resumes (`suspended == 0`) web view
+  // `webview_id` to reclaim RAM while preserving scroll/form state. `callback`
+  // fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and JSON {"suspended": bool}, or
+  // an error status.
+  int32_t (*webview_set_suspended)(void* backend_data, uint32_t webview_id,
+                                   int32_t suspended,
+                                   laufey_webview_eval_fn callback,
+                                   void* user_data);
+  // Returns 1 if suspended, 0 if active, -1 if closed / unknown / unsupported.
+  int32_t (*webview_is_suspended)(void* backend_data, uint32_t webview_id);
+
+  // Extended screenshot capture for web view `webview_id`. `options_json` (may
+  // be NULL or "{}"): {"format"?: "png" | "jpeg", "quality"?: 0..100,
+  // "scale"?: number, "fullPage"?: bool,
+  // "clip"?: {"x": number, "y": number, "width": number, "height": number}}.
+  // `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and encoded image
+  // bytes, or an error status.
+  int32_t (*webview_capture_ex)(void* backend_data, uint32_t webview_id,
+                                const char* options_json,
+                                laufey_webview_capture_fn callback,
+                                void* user_data);
+
+  // Lists cookies in `partition` (NULL or "" is "webview:default"), optionally
+  // filtered to `domain` (NULL or "" returns all cookies in the partition).
+  // `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and a JSON array of
+  // {"name", "value", "domain", "path", "expires"?: number, "httpOnly": bool,
+  // "secure": bool, "sameSite"?: "none"|"lax"|"strict", "session": bool}.
+  int32_t (*webview_list_cookies)(void* backend_data, const char* partition,
+                                  const char* domain,
+                                  laufey_webview_eval_fn callback,
+                                  void* user_data);
+
+  // Deletes matching cookie(s) in `partition` (NULL or "" is
+  // "webview:default"). `cookie_json`: {"name": string, "domain": string,
+  // "path"?: string}. `callback` fires EXACTLY ONCE with LAUFEY_WEBVIEW_OK and
+  // JSON {"deleted": number}, or an error status.
+  int32_t (*webview_delete_cookie)(void* backend_data, const char* partition,
+                                   const char* cookie_json,
+                                   laufey_webview_eval_fn callback,
+                                   void* user_data);
+
+  // Updates OS Now Playing metadata / playback state for `webview_id` (making
+  // it the active Now Playing target unless `metadata_json` is NULL or has
+  // `"active": false`, which clears Now Playing if owned by this view).
+  // `metadata_json`: {"title"?: string, "artist"?: string, "album"?: string,
+  // "artwork"?: string, "playing"?: bool, "durationSec"?: number,
+  // "positionSec"?: number, "canNext"?: bool, "canPrevious"?: bool,
+  // "active"?: bool}.
+  int32_t (*webview_set_now_playing)(void* backend_data, uint32_t webview_id,
+                                     const char* metadata_json);
 };
 
 #ifdef __cplusplus

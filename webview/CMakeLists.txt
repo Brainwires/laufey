@@ -326,6 +326,7 @@ elseif(PLATFORM_WINDOWS)
     ole32
     oleaut32
     shlwapi
+    runtimeobject
     laufey_backend_common
   )
 endif()

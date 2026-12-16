@@ -52,6 +52,7 @@
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <gtk/gtkunixprint.h>
+#include <libsoup/soup.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <webkit2/webkit2.h>
@@ -176,7 +177,12 @@ struct ChildView {
   std::string last_media_json;
   bool gpc_applied = false;
   WebKitUserScript* gpc_script = nullptr;
+  // API 72 state.
+  bool suspended = false;
+  bool pre_suspend_muted = false;
 };
+
+void ClearLinuxMprisIfOwned(uint32_t view_id);
 
 struct PartitionPrivacyState {
   bool block_third_party_cookies = false;
@@ -2234,7 +2240,34 @@ struct CaptureCall {
   double scale;
   double css_width;
   double css_height;
+  // API 72 extended capture options.
+  bool full_page = false;
+  bool has_clip = false;
+  double clip_x = 0;
+  double clip_y = 0;
+  double clip_w = 0;
+  double clip_h = 0;
 };
+
+cairo_surface_t* CropSurface(cairo_surface_t* surface, int x, int y, int width,
+                             int height) {
+  cairo_surface_set_device_scale(surface, 1, 1);
+  int sw = cairo_image_surface_get_width(surface);
+  int sh = cairo_image_surface_get_height(surface);
+  if (sw <= 0 || sh <= 0)
+    return nullptr;
+  int cx = std::clamp(x, 0, sw - 1);
+  int cy = std::clamp(y, 0, sh - 1);
+  int cw = std::clamp(width, 1, sw - cx);
+  int ch = std::clamp(height, 1, sh - cy);
+  cairo_surface_t* out =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
+  cairo_t* cr = cairo_create(out);
+  cairo_set_source_surface(cr, surface, -cx, -cy);
+  cairo_paint(cr);
+  cairo_destroy(cr);
+  return out;
+}
 
 // The snapshot resampled to `width` x `height` pixels (a new surface; the
 // caller destroys both).
@@ -2322,15 +2355,40 @@ void OnSnapshotDone(GObject* source, GAsyncResult* res, gpointer data) {
     delete call;
     return;
   }
-  if (call->scale > 0 &&
-      cairo_surface_get_type(surface) == CAIRO_SURFACE_TYPE_IMAGE) {
-    int width =
-        std::max(1, static_cast<int>(call->css_width * call->scale + 0.5));
-    int height =
-        std::max(1, static_cast<int>(call->css_height * call->scale + 0.5));
-    if (cairo_surface_t* scaled = Rescale(surface, width, height)) {
-      cairo_surface_destroy(surface);
-      surface = scaled;
+  if (cairo_surface_get_type(surface) == CAIRO_SURFACE_TYPE_IMAGE) {
+    double sx = 1.0, sy = 1.0;
+    cairo_surface_get_device_scale(surface, &sx, &sy);
+    if (!(sx > 0.0))
+      sx = 1.0;
+    if (!(sy > 0.0))
+      sy = 1.0;
+    if (call->has_clip) {
+      int cx = static_cast<int>(std::lround(call->clip_x * sx));
+      int cy = static_cast<int>(std::lround(call->clip_y * sy));
+      int cw = std::max(1, static_cast<int>(std::lround(call->clip_w * sx)));
+      int ch = std::max(1, static_cast<int>(std::lround(call->clip_h * sy)));
+      if (cairo_surface_t* cropped = CropSurface(surface, cx, cy, cw, ch)) {
+        cairo_surface_destroy(surface);
+        surface = cropped;
+      }
+    }
+    if (call->scale > 0) {
+      double css_w = call->has_clip
+                         ? call->clip_w
+                         : (call->full_page
+                                ? cairo_image_surface_get_width(surface) / sx
+                                : call->css_width);
+      double css_h = call->has_clip
+                         ? call->clip_h
+                         : (call->full_page
+                                ? cairo_image_surface_get_height(surface) / sy
+                                : call->css_height);
+      int width = std::max(1, static_cast<int>(css_w * call->scale + 0.5));
+      int height = std::max(1, static_cast<int>(css_h * call->scale + 0.5));
+      if (cairo_surface_t* scaled = Rescale(surface, width, height)) {
+        cairo_surface_destroy(surface);
+        surface = scaled;
+      }
     }
   }
   std::vector<uint8_t> bytes = Encode(surface, call->format, call->quality);
@@ -2700,7 +2758,7 @@ bool SetVisible(uint32_t id, bool visible) {
     if (!v)
       return false;
   }
-  gtk_widget_set_visible(widget, visible);
+  gtk_widget_set_visible(widget, visible && !v->suspended);
   return true;
 }
 
@@ -2823,6 +2881,7 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   CancelAppDownloadsOf(id);
   CancelAppPermissions(id);
   CancelPendingCertErrorsOfView(id);
+  ClearLinuxMprisIfOwned(id);
   auto it = Views().find(id);
   if (it == Views().end())
     return false;
@@ -3038,12 +3097,20 @@ uint32_t CapabilitiesEx() {
       LAUFEY_WEBVIEW_CAP_EX_CERT_ERROR |
       LAUFEY_WEBVIEW_CAP_EX_PROCESS_LIFECYCLE |
       LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES | LAUFEY_WEBVIEW_CAP_EX_GPC_JS |
-      LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF;
+      LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
+      LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
+      LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
+      LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP |
+      LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS |
+      LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION;
 #if WEBKIT_CHECK_VERSION(2, 34, 0)
   caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE;
 #endif
 #if WEBKIT_CHECK_VERSION(2, 30, 0)
   caps |= LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS;
+#endif
+#if WEBKIT_CHECK_VERSION(2, 42, 0)
+  caps |= LAUFEY_WEBVIEW_CAP_EX_COOKIES;
 #endif
   return caps;
 }
@@ -3415,6 +3482,577 @@ int32_t GetMediaState(uint32_t id, laufey_webview_eval_fn callback,
   std::string json =
       laufey_common::WebViewMediaStateJson(BuildLinuxMediaState(v));
   callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 72: suspend, capture_ex, cookies & Linux MPRIS2 Now Playing --------
+
+int32_t SetSuspended(uint32_t id, bool suspended,
+                     laufey_webview_eval_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (suspended && !v->suspended) {
+    v->suspended = true;
+    ReturnFocusToPage(v, laufey_common::kWebViewFocusHidden);
+    v = Find(id);
+    if (!v || !v->view)
+      return LAUFEY_WEBVIEW_CLOSED;
+    gtk_widget_set_visible(GTK_WIDGET(v->view), FALSE);
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+    v->pre_suspend_muted = webkit_web_view_get_is_muted(v->view) != FALSE;
+    webkit_web_view_set_is_muted(v->view, TRUE);
+#endif
+  } else if (!suspended && v->suspended) {
+    v->suspended = false;
+    gtk_widget_set_visible(GTK_WIDGET(v->view), v->visible ? TRUE : FALSE);
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+    webkit_web_view_set_is_muted(v->view, v->pre_suspend_muted ? TRUE : FALSE);
+#endif
+  }
+  std::string json = laufey_common::WebViewSuspendedJson(v->suspended);
+  callback(user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t IsSuspended(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return -1;
+  return v->suspended ? 1 : 0;
+}
+
+int32_t CaptureEx(uint32_t id, const laufey_common::WebViewCaptureOptions& opts,
+                  laufey_webview_capture_fn callback, void* user_data) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  WebKitSnapshotRegion region = (opts.full_page || opts.has_clip)
+                                    ? WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT
+                                    : WEBKIT_SNAPSHOT_REGION_VISIBLE;
+  auto* call = new CaptureCall{callback,
+                               user_data,
+                               opts.format,
+                               opts.quality,
+                               opts.scale,
+                               v->bounds.width,
+                               v->bounds.height,
+                               opts.full_page,
+                               opts.has_clip,
+                               opts.clip.x,
+                               opts.clip.y,
+                               opts.clip.width,
+                               opts.clip.height};
+  webkit_web_view_get_snapshot(v->view, region, WEBKIT_SNAPSHOT_OPTIONS_NONE,
+                               v->cancellable, OnSnapshotDone, call);
+  return LAUFEY_WEBVIEW_OK;
+}
+
+#if WEBKIT_CHECK_VERSION(2, 42, 0)
+namespace {
+
+WebKitCookieManager* CookieManagerForPartition(const std::string& partition) {
+  auto it = Contexts().find(partition);
+  WebKitWebContext* ctx = nullptr;
+  if (it != Contexts().end()) {
+    ctx = it->second;
+  } else if (!laufey_common::IsEphemeralPartition(partition) &&
+             HasPersistentRoot()) {
+    ctx = ContextFor(partition);
+  }
+  return ctx ? webkit_web_context_get_cookie_manager(ctx) : nullptr;
+}
+
+struct ListCookiesCtx {
+  std::string filter;
+  laufey_webview_eval_fn callback;
+  void* user_data;
+};
+
+void OnLinuxCookiesListed(GObject* source, GAsyncResult* res, gpointer data) {
+  auto* ctx = static_cast<ListCookiesCtx*>(data);
+  GError* err = nullptr;
+  GList* list = webkit_cookie_manager_get_all_cookies_finish(
+      WEBKIT_COOKIE_MANAGER(source), res, &err);
+  if (err) {
+    std::string msg = err->message ? err->message : "get_all_cookies failed";
+    g_error_free(err);
+    ctx->callback(ctx->user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+    delete ctx;
+    return;
+  }
+  std::vector<laufey_common::WebViewCookieFields> out;
+  for (GList* l = list; l != nullptr; l = l->next) {
+    SoupCookie* c = static_cast<SoupCookie*>(l->data);
+    if (!c)
+      continue;
+    const char* dom = soup_cookie_get_domain(c);
+    std::string cdom = dom ? dom : "";
+    if (!laufey_common::CookieDomainMatches(cdom, ctx->filter))
+      continue;
+    laufey_common::WebViewCookieFields f;
+    const char* nm = soup_cookie_get_name(c);
+    const char* val = soup_cookie_get_value(c);
+    const char* pth = soup_cookie_get_path(c);
+    f.name = nm ? nm : "";
+    f.value = val ? val : "";
+    f.domain = cdom;
+    f.path = pth ? pth : "/";
+    f.http_only = soup_cookie_get_http_only(c) != FALSE;
+    f.secure = soup_cookie_get_secure(c) != FALSE;
+    GDateTime* exp = soup_cookie_get_expires(c);
+    if (exp) {
+      f.has_expires = true;
+      f.expires = static_cast<double>(g_date_time_to_unix(exp));
+      f.session = false;
+    } else {
+      f.session = true;
+    }
+    SoupSameSitePolicy ss = soup_cookie_get_same_site_policy(c);
+    if (ss == SOUP_SAME_SITE_POLICY_LAX)
+      f.same_site = "lax";
+    else if (ss == SOUP_SAME_SITE_POLICY_STRICT)
+      f.same_site = "strict";
+    else if (ss == SOUP_SAME_SITE_POLICY_NONE)
+      f.same_site = "none";
+    out.push_back(std::move(f));
+  }
+  g_list_free_full(list, reinterpret_cast<GDestroyNotify>(soup_cookie_free));
+  std::string json = laufey_common::WebViewCookieListJson(out);
+  ctx->callback(ctx->user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+  delete ctx;
+}
+
+struct DeleteCookiesCtx {
+  laufey_common::WebViewDeleteCookieRequest target;
+  laufey_webview_eval_fn callback;
+  void* user_data;
+  size_t pending = 0;
+  size_t deleted = 0;
+};
+
+void OnLinuxCookieDeleted(GObject* source, GAsyncResult* res, gpointer data) {
+  auto* ctx = static_cast<DeleteCookiesCtx*>(data);
+  GError* err = nullptr;
+  gboolean ok = webkit_cookie_manager_delete_cookie_finish(
+      WEBKIT_COOKIE_MANAGER(source), res, &err);
+  if (err)
+    g_error_free(err);
+  if (ok)
+    ++ctx->deleted;
+  if (--ctx->pending == 0) {
+    std::string json = "{\"deleted\":" + std::to_string(ctx->deleted) + "}";
+    ctx->callback(ctx->user_data, LAUFEY_WEBVIEW_OK, json.c_str());
+    delete ctx;
+  }
+}
+
+void OnLinuxCookiesForDelete(GObject* source, GAsyncResult* res,
+                             gpointer data) {
+  auto* ctx = static_cast<DeleteCookiesCtx*>(data);
+  GError* err = nullptr;
+  WebKitCookieManager* cm = WEBKIT_COOKIE_MANAGER(source);
+  GList* list = webkit_cookie_manager_get_all_cookies_finish(cm, res, &err);
+  if (err) {
+    std::string msg = err->message ? err->message : "get_all_cookies failed";
+    g_error_free(err);
+    ctx->callback(ctx->user_data, LAUFEY_WEBVIEW_FAILED, msg.c_str());
+    delete ctx;
+    return;
+  }
+  std::vector<SoupCookie*> matches;
+  for (GList* l = list; l != nullptr; l = l->next) {
+    SoupCookie* c = static_cast<SoupCookie*>(l->data);
+    if (!c)
+      continue;
+    const char* nm = soup_cookie_get_name(c);
+    const char* dom = soup_cookie_get_domain(c);
+    const char* pth = soup_cookie_get_path(c);
+    if (!nm || ctx->target.name != nm)
+      continue;
+    if (!dom || !laufey_common::CookieDomainEquals(dom, ctx->target.domain))
+      continue;
+    if (!ctx->target.path.empty() && (!pth || ctx->target.path != pth))
+      continue;
+    matches.push_back(soup_cookie_copy(c));
+  }
+  g_list_free_full(list, reinterpret_cast<GDestroyNotify>(soup_cookie_free));
+  if (matches.empty()) {
+    ctx->callback(ctx->user_data, LAUFEY_WEBVIEW_OK, "{\"deleted\":0}");
+    delete ctx;
+    return;
+  }
+  ctx->pending = matches.size();
+  for (SoupCookie* c : matches) {
+    webkit_cookie_manager_delete_cookie(cm, c, nullptr, OnLinuxCookieDeleted,
+                                        ctx);
+    soup_cookie_free(c);
+  }
+}
+
+}  // namespace
+#endif
+
+int32_t ListCookies(const std::string& partition, const std::string& domain,
+                    laufey_webview_eval_fn callback, void* user_data) {
+#if WEBKIT_CHECK_VERSION(2, 42, 0)
+  WebKitCookieManager* cm = CookieManagerForPartition(partition);
+  if (!cm) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "[]");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  auto* ctx = new ListCookiesCtx{domain, callback, user_data};
+  webkit_cookie_manager_get_all_cookies(cm, nullptr, OnLinuxCookiesListed, ctx);
+  return LAUFEY_WEBVIEW_OK;
+#else
+  (void)partition;
+  (void)domain;
+  (void)callback;
+  (void)user_data;
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+#endif
+}
+
+int32_t DeleteCookie(const std::string& partition,
+                     const laufey_common::WebViewDeleteCookieRequest& req,
+                     laufey_webview_eval_fn callback, void* user_data) {
+#if WEBKIT_CHECK_VERSION(2, 42, 0)
+  WebKitCookieManager* cm = CookieManagerForPartition(partition);
+  if (!cm) {
+    callback(user_data, LAUFEY_WEBVIEW_OK, "{\"deleted\":0}");
+    return LAUFEY_WEBVIEW_OK;
+  }
+  auto* ctx = new DeleteCookiesCtx{req, callback, user_data, 0, 0};
+  webkit_cookie_manager_get_all_cookies(cm, nullptr, OnLinuxCookiesForDelete,
+                                        ctx);
+  return LAUFEY_WEBVIEW_OK;
+#else
+  (void)partition;
+  (void)req;
+  (void)callback;
+  (void)user_data;
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+#endif
+}
+
+namespace {
+
+constexpr const char* kMprisIntrospectionXml =
+    "<node>"
+    "  <interface name='org.mpris.MediaPlayer2'>"
+    "    <method name='Raise'/>"
+    "    <method name='Quit'/>"
+    "    <property name='CanQuit' type='b' access='read'/>"
+    "    <property name='CanRaise' type='b' access='read'/>"
+    "    <property name='HasTrackList' type='b' access='read'/>"
+    "    <property name='Identity' type='s' access='read'/>"
+    "    <property name='SupportedUriSchemes' type='as' access='read'/>"
+    "    <property name='SupportedMimeTypes' type='as' access='read'/>"
+    "  </interface>"
+    "  <interface name='org.mpris.MediaPlayer2.Player'>"
+    "    <method name='Next'/>"
+    "    <method name='Previous'/>"
+    "    <method name='Pause'/>"
+    "    <method name='PlayPause'/>"
+    "    <method name='Stop'/>"
+    "    <method name='Play'/>"
+    "    <method name='Seek'><arg direction='in' name='Offset' type='x'/></method>"
+    "    <method name='SetPosition'>"
+    "      <arg direction='in' name='TrackId' type='o'/>"
+    "      <arg direction='in' name='Position' type='x'/>"
+    "    </method>"
+    "    <property name='PlaybackStatus' type='s' access='read'/>"
+    "    <property name='Metadata' type='a{sv}' access='read'/>"
+    "    <property name='Position' type='x' access='read'/>"
+    "    <property name='CanGoNext' type='b' access='read'/>"
+    "    <property name='CanGoPrevious' type='b' access='read'/>"
+    "    <property name='CanPlay' type='b' access='read'/>"
+    "    <property name='CanPause' type='b' access='read'/>"
+    "    <property name='CanSeek' type='b' access='read'/>"
+    "    <property name='CanControl' type='b' access='read'/>"
+    "  </interface>"
+    "</node>";
+
+struct LinuxMprisState {
+  GDBusConnection* bus = nullptr;
+  GDBusNodeInfo* node_info = nullptr;
+  guint root_reg_id = 0;
+  guint player_reg_id = 0;
+  guint name_owner_id = 0;
+  bool init_attempted = false;
+  uint32_t active_view_id = 0;
+  std::string playback_status = "Stopped";
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string artwork;
+  gint64 duration_us = 0;
+  gint64 position_us = 0;
+  bool can_next = true;
+  bool can_previous = true;
+};
+
+LinuxMprisState& MprisState() {
+  static auto* s = new LinuxMprisState();
+  return *s;
+}
+
+GVariant* BuildMprisMetadataVariant(const LinuxMprisState& s) {
+  GVariantBuilder b;
+  g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+  std::string track_id =
+      "/org/mpris/MediaPlayer2/laufey/view_" + std::to_string(s.active_view_id);
+  g_variant_builder_add(&b, "{sv}", "mpris:trackid",
+                        g_variant_new_object_path(track_id.c_str()));
+  if (!s.title.empty()) {
+    g_variant_builder_add(&b, "{sv}", "xesam:title",
+                          g_variant_new_string(s.title.c_str()));
+  }
+  if (!s.artist.empty()) {
+    const gchar* artists[] = {s.artist.c_str(), nullptr};
+    g_variant_builder_add(&b, "{sv}", "xesam:artist",
+                          g_variant_new_strv(artists, 1));
+  }
+  if (!s.album.empty()) {
+    g_variant_builder_add(&b, "{sv}", "xesam:album",
+                          g_variant_new_string(s.album.c_str()));
+  }
+  if (!s.artwork.empty()) {
+    g_variant_builder_add(&b, "{sv}", "mpris:artUrl",
+                          g_variant_new_string(s.artwork.c_str()));
+  }
+  if (s.duration_us > 0) {
+    g_variant_builder_add(&b, "{sv}", "mpris:length",
+                          g_variant_new_int64(s.duration_us));
+  }
+  return g_variant_builder_end(&b);
+}
+
+void EmitMprisPropertiesChanged() {
+  auto& s = MprisState();
+  if (!s.bus)
+    return;
+  GVariantBuilder changed;
+  g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&changed, "{sv}", "PlaybackStatus",
+                        g_variant_new_string(s.playback_status.c_str()));
+  g_variant_builder_add(&changed, "{sv}", "Metadata",
+                        BuildMprisMetadataVariant(s));
+  g_variant_builder_add(&changed, "{sv}", "CanGoNext",
+                        g_variant_new_boolean(s.can_next ? TRUE : FALSE));
+  g_variant_builder_add(&changed, "{sv}", "CanGoPrevious",
+                        g_variant_new_boolean(s.can_previous ? TRUE : FALSE));
+  GVariantBuilder invalidated;
+  g_variant_builder_init(&invalidated, G_VARIANT_TYPE("as"));
+  g_dbus_connection_emit_signal(
+      s.bus, nullptr, "/org/mpris/MediaPlayer2",
+      "org.freedesktop.DBus.Properties", "PropertiesChanged",
+      g_variant_new("(sa{sv}as)", "org.mpris.MediaPlayer2.Player", &changed,
+                    &invalidated),
+      nullptr);
+}
+
+void RunLinuxMediaJs(ChildView* v, const std::string& js) {
+  if (!v || !v->view)
+    return;
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+  webkit_web_view_evaluate_javascript(v->view, js.c_str(),
+                                      static_cast<gssize>(js.size()), nullptr,
+                                      nullptr, nullptr, nullptr, nullptr);
+#else
+  webkit_web_view_run_javascript(v->view, js.c_str(), nullptr, nullptr,
+                                 nullptr);
+#endif
+}
+
+void HandleMprisPlayerCall(GDBusConnection*, const gchar*, const gchar*,
+                           const gchar*, const gchar* method_name,
+                           GVariant* parameters,
+                           GDBusMethodInvocation* invocation, gpointer) {
+  auto& s = MprisState();
+  ChildView* v = Find(s.active_view_id);
+  if (v && method_name) {
+    if (std::strcmp(method_name, "Play") == 0) {
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("play"));
+      RunLinuxMediaJs(
+          v,
+          "document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()=>{}))");
+    } else if (std::strcmp(method_name, "Pause") == 0) {
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("pause"));
+      RunLinuxMediaJs(
+          v, "document.querySelectorAll('video,audio').forEach(e=>e.pause())");
+    } else if (std::strcmp(method_name, "PlayPause") == 0) {
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("toggle"));
+      if (webkit_web_view_is_playing_audio(v->view)) {
+        RunLinuxMediaJs(
+            v, "document.querySelectorAll('video,audio').forEach(e=>e.pause())");
+      } else {
+        RunLinuxMediaJs(
+            v,
+            "document.querySelectorAll('video,audio').forEach(e=>e.play().catch(()=>{}))");
+      }
+    } else if (std::strcmp(method_name, "Stop") == 0) {
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("stop"));
+      RunLinuxMediaJs(
+          v,
+          "document.querySelectorAll('video,audio').forEach(e=>{e.pause();try{e.currentTime=0;}catch(_){}})");
+    } else if (std::strcmp(method_name, "Next") == 0) {
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("next"));
+    } else if (std::strcmp(method_name, "Previous") == 0) {
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("previous"));
+    } else if (std::strcmp(method_name, "SetPosition") == 0 && parameters) {
+      const gchar* track_id = nullptr;
+      gint64 pos_us = 0;
+      g_variant_get(parameters, "(&ox)", &track_id, &pos_us);
+      double sec = std::max(0.0, static_cast<double>(pos_us) / 1e6);
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("seek", true, sec));
+      char js[256];
+      std::snprintf(
+          js, sizeof(js),
+          "document.querySelectorAll('video,audio').forEach(e=>{try{e.currentTime=%.3f;}catch(_){}})",
+          sec);
+      RunLinuxMediaJs(v, js);
+    } else if (std::strcmp(method_name, "Seek") == 0 && parameters) {
+      gint64 offset_us = 0;
+      g_variant_get(parameters, "(x)", &offset_us);
+      double sec =
+          std::max(0.0, static_cast<double>(s.position_us + offset_us) / 1e6);
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND,
+           laufey_common::WebViewMediaCommandJson("seek", true, sec));
+    }
+  }
+  g_dbus_method_invocation_return_value(invocation, nullptr);
+}
+
+GVariant* HandleMprisRootProp(GDBusConnection*, const gchar*, const gchar*,
+                              const gchar*, const gchar* prop, GError**,
+                              gpointer) {
+  if (std::strcmp(prop, "CanQuit") == 0 || std::strcmp(prop, "CanRaise") == 0 ||
+      std::strcmp(prop, "HasTrackList") == 0) {
+    return g_variant_new_boolean(FALSE);
+  }
+  if (std::strcmp(prop, "Identity") == 0)
+    return g_variant_new_string("Laufey");
+  const gchar* empty[] = {nullptr};
+  return g_variant_new_strv(empty, 0);
+}
+
+GVariant* HandleMprisPlayerProp(GDBusConnection*, const gchar*, const gchar*,
+                                const gchar*, const gchar* prop, GError**,
+                                gpointer) {
+  auto& s = MprisState();
+  if (std::strcmp(prop, "PlaybackStatus") == 0)
+    return g_variant_new_string(s.playback_status.c_str());
+  if (std::strcmp(prop, "Metadata") == 0)
+    return BuildMprisMetadataVariant(s);
+  if (std::strcmp(prop, "Position") == 0)
+    return g_variant_new_int64(s.position_us);
+  if (std::strcmp(prop, "CanGoNext") == 0)
+    return g_variant_new_boolean(s.can_next ? TRUE : FALSE);
+  if (std::strcmp(prop, "CanGoPrevious") == 0)
+    return g_variant_new_boolean(s.can_previous ? TRUE : FALSE);
+  if (std::strcmp(prop, "CanPlay") == 0 || std::strcmp(prop, "CanPause") == 0 ||
+      std::strcmp(prop, "CanSeek") == 0 || std::strcmp(prop, "CanControl") == 0)
+    return g_variant_new_boolean(TRUE);
+  return nullptr;
+}
+
+bool EnsureLinuxMpris() {
+  auto& s = MprisState();
+  if (s.bus)
+    return true;
+  if (s.init_attempted)
+    return false;
+  s.init_attempted = true;
+  GError* err = nullptr;
+  s.bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+  if (!s.bus) {
+    if (err)
+      g_error_free(err);
+    return false;
+  }
+  s.node_info = g_dbus_node_info_new_for_xml(kMprisIntrospectionXml, &err);
+  if (!s.node_info) {
+    if (err)
+      g_error_free(err);
+    g_object_unref(s.bus);
+    s.bus = nullptr;
+    return false;
+  }
+  static const GDBusInterfaceVTable kRootVtable = {
+      [](GDBusConnection*, const gchar*, const gchar*, const gchar*,
+         const gchar*, GVariant*, GDBusMethodInvocation* inv,
+         gpointer) { g_dbus_method_invocation_return_value(inv, nullptr); },
+      HandleMprisRootProp, nullptr, {nullptr}};
+  static const GDBusInterfaceVTable kPlayerVtable = {
+      HandleMprisPlayerCall, HandleMprisPlayerProp, nullptr, {nullptr}};
+  s.root_reg_id = g_dbus_connection_register_object(
+      s.bus, "/org/mpris/MediaPlayer2", s.node_info->interfaces[0], &kRootVtable,
+      nullptr, nullptr, nullptr);
+  s.player_reg_id = g_dbus_connection_register_object(
+      s.bus, "/org/mpris/MediaPlayer2", s.node_info->interfaces[1],
+      &kPlayerVtable, nullptr, nullptr, nullptr);
+  std::string name =
+      "org.mpris.MediaPlayer2.laufey.instance" + std::to_string(getpid());
+  s.name_owner_id = g_bus_own_name_on_connection(
+      s.bus, name.c_str(), G_BUS_NAME_OWNER_FLAGS_NONE, nullptr, nullptr,
+      nullptr, nullptr);
+  return true;
+}
+
+void ClearLinuxMprisIfOwned(uint32_t view_id) {
+  auto& s = MprisState();
+  if (s.active_view_id != view_id)
+    return;
+  s.active_view_id = 0;
+  s.playback_status = "Stopped";
+  s.title.clear();
+  s.artist.clear();
+  s.album.clear();
+  s.artwork.clear();
+  s.duration_us = 0;
+  s.position_us = 0;
+  EmitMprisPropertiesChanged();
+}
+
+}  // namespace
+
+int32_t SetNowPlaying(uint32_t id,
+                      const laufey_common::WebViewNowPlayingFields& meta) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!meta.active) {
+    ClearLinuxMprisIfOwned(id);
+    return LAUFEY_WEBVIEW_OK;
+  }
+  if (!EnsureLinuxMpris())
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  auto& s = MprisState();
+  s.active_view_id = id;
+  auto ms = BuildLinuxMediaState(v);
+  bool playing = meta.has_playing ? meta.playing : ms.playing;
+  s.playback_status = playing ? "Playing" : "Paused";
+  s.title = meta.has_title ? meta.title : ms.title;
+  s.artist = meta.has_artist ? meta.artist : "";
+  s.album = meta.has_album ? meta.album : "";
+  s.artwork = meta.has_artwork ? meta.artwork : "";
+  s.duration_us =
+      meta.has_duration ? static_cast<gint64>(meta.duration_sec * 1e6) : 0;
+  s.position_us =
+      meta.has_position ? static_cast<gint64>(meta.position_sec * 1e6) : 0;
+  if (meta.has_can_next)
+    s.can_next = meta.can_next;
+  if (meta.has_can_previous)
+    s.can_previous = meta.can_previous;
+  EmitMprisPropertiesChanged();
   return LAUFEY_WEBVIEW_OK;
 }
 

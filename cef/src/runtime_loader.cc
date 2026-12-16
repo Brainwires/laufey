@@ -4423,6 +4423,98 @@ static int32_t Backend_WebViewCdpUnsubscribe(void* /*data*/,
   return status;
 }
 
+// --- API 72 trampolines (CEF) -----------------------------------------------
+
+static int32_t Backend_WebViewSetSuspended(void* /*data*/, uint32_t webview_id,
+                                           int32_t suspended,
+                                           laufey_webview_eval_fn callback,
+                                           void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::SetSuspended(webview_id, suspended != 0,
+                                                    callback, user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewIsSuspended(void* /*data*/, uint32_t webview_id) {
+  int32_t res = -1;
+  cef_invoke_sync(
+      [&] { res = laufey_cef_child_webview::IsSuspended(webview_id); });
+  return res;
+}
+
+static int32_t Backend_WebViewCaptureEx(void* /*data*/, uint32_t webview_id,
+                                        const char* options_json,
+                                        laufey_webview_capture_fn callback,
+                                        void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  laufey_common::WebViewCaptureOptions opts;
+  std::string err;
+  int32_t parsed = laufey_common::ParseWebViewCaptureOptions(
+      options_json ? std::string(options_json) : std::string("{}"), &opts,
+      &err);
+  if (parsed != LAUFEY_WEBVIEW_OK)
+    return parsed;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::CaptureEx(webview_id, opts, callback,
+                                                 user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewListCookies(void* /*data*/, const char* partition,
+                                          const char* domain,
+                                          laufey_webview_eval_fn callback,
+                                          void* user_data) {
+  if (!callback)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part =
+      (partition && *partition)
+          ? std::string(partition)
+          : std::string(laufey_common::kDefaultWebViewPartition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string dom = domain ? std::string(domain) : std::string();
+  int32_t status = LAUFEY_WEBVIEW_FAILED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::ListCookies(part, dom, callback,
+                                                   user_data);
+  });
+  return status;
+}
+
+static int32_t Backend_WebViewDeleteCookie(void* /*data*/,
+                                           const char* partition,
+                                           const char* cookie_json,
+                                           laufey_webview_eval_fn callback,
+                                           void* user_data) {
+  if (!callback || !cookie_json || !*cookie_json)
+    return LAUFEY_WEBVIEW_INVALID;
+  std::string part =
+      (partition && *partition)
+          ? std::string(partition)
+          : std::string(laufey_common::kDefaultWebViewPartition);
+  if (!laufey_common::IsValidPartitionName(part))
+    return LAUFEY_WEBVIEW_INVALID;
+  laufey_common::WebViewDeleteCookieRequest req;
+  std::string err;
+  int32_t parsed =
+      laufey_common::ParseWebViewDeleteCookie(cookie_json, &req, &err);
+  if (parsed != LAUFEY_WEBVIEW_OK)
+    return parsed;
+  int32_t status = LAUFEY_WEBVIEW_FAILED;
+  cef_invoke_sync([&] {
+    status = laufey_cef_child_webview::DeleteCookie(part, req, callback,
+                                                    user_data);
+  });
+  return status;
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* /*data*/,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -4732,6 +4824,12 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.speech_recognition_locales_json = [](void*) {
     return laufey_common::SpeechRecognitionLocalesJson();
   };
+  // API 72: tab suspension, extended capture & cookies (CEF).
+  backend_api_.webview_set_suspended = Backend_WebViewSetSuspended;
+  backend_api_.webview_is_suspended = Backend_WebViewIsSuspended;
+  backend_api_.webview_capture_ex = Backend_WebViewCaptureEx;
+  backend_api_.webview_list_cookies = Backend_WebViewListCookies;
+  backend_api_.webview_delete_cookie = Backend_WebViewDeleteCookie;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

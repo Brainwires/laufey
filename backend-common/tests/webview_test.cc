@@ -1181,7 +1181,7 @@ static void TestApi69BuildersAndBase64() {
       WebViewCertErrorJson(7, "cancelled", "", "", false, {}, {});
   EXPECT(ce_cancel == R"({"id":7,"state":"cancelled"})");
 
-  EXPECT(LAUFEY_API_VERSION == 71);
+  EXPECT(LAUFEY_API_VERSION == 72);
   EXPECT(LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED == 13);
   EXPECT(LAUFEY_WEBVIEW_EVENT_RESPONSIVE == 14);
   EXPECT(LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED == 15);
@@ -1189,6 +1189,7 @@ static void TestApi69BuildersAndBase64() {
   EXPECT(LAUFEY_WEBVIEW_EVENT_MEDIA_STATE == 17);
   EXPECT(LAUFEY_WEBVIEW_EVENT_CDP_EVENT == 18);
   EXPECT(LAUFEY_WEBVIEW_EVENT_EXTENSION_EVENT == 19);
+  EXPECT(LAUFEY_WEBVIEW_EVENT_MEDIA_COMMAND == 20);
 
   WebViewMediaStateFields ms;
   ms.playing = true;
@@ -1228,6 +1229,97 @@ static void TestApi69BuildersAndBase64() {
              .find(R"("requestId":9)") != std::string::npos);
 }
 
+void TestApi72OptionsAndParsers() {
+  // 1. isolatedProcess option on create_webview.
+  WebViewOptions iso;
+  std::string err;
+  EXPECT(ParseWebViewOptions(
+             R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"isolatedProcess":true})",
+             &iso, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(iso.isolated_process == true);
+  EXPECT(ParseWebViewOptions(
+             R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"isolatedProcess":"yes"})",
+             &iso, &err) == LAUFEY_WEBVIEW_INVALID);
+
+  // 2. WebViewProcessInfoJson with cpuPercent.
+  EXPECT(WebViewProcessInfoJson(true, 1234, true, 4096, true, 12.34) ==
+         R"({"pid":1234,"memoryBytes":4096,"cpuPercent":12.3})");
+  EXPECT(WebViewProcessInfoJson(true, 1234, false, 0, true, -5.0) ==
+         R"({"pid":1234,"cpuPercent":0.0})");
+  EXPECT(WebViewSuspendedJson(true) == R"({"suspended":true})");
+  EXPECT(WebViewSuspendedJson(false) == R"({"suspended":false})");
+
+  // 3. ParseWebViewCaptureOptions.
+  WebViewCaptureOptions cap;
+  EXPECT(ParseWebViewCaptureOptions("{}", &cap, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(cap.format == LAUFEY_WEBVIEW_CAPTURE_PNG && !cap.full_page &&
+         !cap.has_clip);
+  EXPECT(ParseWebViewCaptureOptions(
+             R"({"format":"jpeg","quality":70,"scale":2,"fullPage":true,"clip":{"x":10,"y":20,"width":300,"height":400}})",
+             &cap, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(cap.format == LAUFEY_WEBVIEW_CAPTURE_JPEG && cap.quality == 70 &&
+         cap.scale == 2.0 && cap.full_page && cap.has_clip &&
+         cap.clip.x == 10.0 && cap.clip.y == 20.0 && cap.clip.width == 300.0 &&
+         cap.clip.height == 400.0);
+  EXPECT(ParseWebViewCaptureOptions(
+             R"({"clip":{"x":-1,"y":0,"width":10,"height":10}})", &cap, &err) ==
+         LAUFEY_WEBVIEW_INVALID);
+  EXPECT(ParseWebViewCaptureOptions(
+             R"({"clip":{"x":0,"y":0,"width":0,"height":10}})", &cap, &err) ==
+         LAUFEY_WEBVIEW_INVALID);
+  EXPECT(ParseWebViewCaptureOptions(R"({"format":"tiff"})", &cap, &err) ==
+         LAUFEY_WEBVIEW_INVALID);
+
+  // 4. Cookies helpers & delete parser.
+  EXPECT(CookieDomainMatches(".github.com", ""));
+  EXPECT(CookieDomainMatches(".github.com", "github.com"));
+  EXPECT(CookieDomainMatches("api.github.com", "github.com"));
+  EXPECT(CookieDomainMatches(".github.com", "api.github.com"));
+  EXPECT(!CookieDomainMatches("evilgithub.com", "github.com"));
+  EXPECT(!CookieDomainMatches("other.com", "github.com"));
+  EXPECT(CookieDomainEquals(".Example.COM", "example.com"));
+  EXPECT(!CookieDomainEquals("a.example.com", "example.com"));
+
+  WebViewCookieFields ck;
+  ck.name = "sid";
+  ck.value = "abc";
+  ck.domain = ".example.com";
+  ck.path = "/";
+  ck.has_expires = true;
+  ck.expires = 1800000000;
+  ck.http_only = true;
+  ck.secure = true;
+  ck.same_site = "lax";
+  ck.session = false;
+  std::string ck_json = WebViewCookieListJson({ck});
+  EXPECT(ck_json.find(R"("name":"sid")") != std::string::npos);
+  EXPECT(ck_json.find(R"("httpOnly":true)") != std::string::npos);
+  EXPECT(ck_json.find(R"("sameSite":"lax")") != std::string::npos);
+
+  WebViewDeleteCookieRequest del;
+  EXPECT(ParseWebViewDeleteCookie(
+             R"({"name":"sid","domain":".example.com","path":"/"})", &del,
+             &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(del.name == "sid" && del.domain == ".example.com" && del.path == "/");
+  EXPECT(ParseWebViewDeleteCookie(R"({"name":"","domain":"example.com"})", &del,
+                                  &err) == LAUFEY_WEBVIEW_INVALID);
+
+  // 5. Now Playing & MediaCommand JSON.
+  WebViewNowPlayingFields np;
+  EXPECT(ParseWebViewNowPlaying(
+             R"({"title":"Track","artist":"Artist","album":"Album","playing":true,"durationSec":180,"positionSec":42.5,"canNext":true,"canPrevious":false})",
+             &np, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(np.active && np.has_title && np.title == "Track" && np.has_playing &&
+         np.playing && np.has_duration && np.duration_sec == 180.0 &&
+         np.has_position && np.position_sec == 42.5 && np.has_can_next &&
+         np.can_next && np.has_can_previous && !np.can_previous);
+  EXPECT(ParseWebViewNowPlaying("null", &np, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(!np.active);
+  EXPECT(WebViewMediaCommandJson("next") == R"({"command":"next"})");
+  EXPECT(WebViewMediaCommandJson("seek", true, 42.5) ==
+         R"({"command":"seek","positionSec":42.5})");
+}
+
 int main() {
   TestAbiNumbers();
   TestMenuSnapshotJson();
@@ -1258,6 +1350,7 @@ int main() {
   TestPopupRegistry();
   TestApi69FileUrls();
   TestApi69OptionsAndParsers();
+  TestApi72OptionsAndParsers();
   TestApi69BuildersAndBase64();
   std::printf("webview_test: ok\n");
   return 0;
