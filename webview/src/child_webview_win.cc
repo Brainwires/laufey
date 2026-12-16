@@ -4801,10 +4801,13 @@ int32_t SetNowPlaying(uint32_t id,
                 .Get());
       }
       if (meta.has_album && !meta.album.empty()) {
-        std::wstring walb = Wide(meta.album);
-        music->put_AlbumTitle(
-            HStringReference(walb.c_str(), static_cast<UINT32>(walb.size()))
-                .Get());
+        ComPtr<WM::IMusicDisplayProperties2> music2;
+        if (SUCCEEDED(music.As(&music2)) && music2) {
+          std::wstring walb = Wide(meta.album);
+          music2->put_AlbumTitle(
+              HStringReference(walb.c_str(), static_cast<UINT32>(walb.size()))
+                  .Get());
+        }
       }
     }
     updater->Update();
