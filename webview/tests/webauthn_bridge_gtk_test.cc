@@ -23,9 +23,14 @@
 //   virt-test): "fallthrough" and no provider reach the virtual security key.
 
 #include <dlfcn.h>
-#include <gtk/gtk.h>
 #include <libsoup/soup.h>
+
+#include "laufey_gtk.h"
+#if LAUFEY_GTK4
+#include <webkit/webkit.h>
+#else
 #include <webkit2/webkit2.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -479,7 +484,9 @@ int main(int argc, char** argv) {
     std::printf("laufey_webauthn_bridge_gtk_test: skipped (no display)\n");
     return 0;
   }
-  gtk_init(&argc, &argv);
+  (void)argc;
+  (void)argv;
+  EXPECT(laufey_gtk::InitCheck());
   // No security-key library unless the test names one.
   laufey_common::SetPasskeyLinuxLibraryForTesting("/nonexistent/lib.so");
   laufey_webauthn_gtk::SetProvider(OnProvider, nullptr, 0);
@@ -500,9 +507,14 @@ int main(int argc, char** argv) {
       g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", ucm, nullptr));
   laufey_webauthn_gtk::Attach(g_view, ucm, 1, 0);
   g_signal_connect(g_view, "load-changed", G_CALLBACK(OnLoad), nullptr);
+#if LAUFEY_GTK4
+  GtkWidget* window = gtk_window_new();
+  gtk_window_set_default_size(GTK_WINDOW(window), 400, 300);
+#else
   GtkWidget* window = gtk_offscreen_window_new();
-  gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(g_view));
-  gtk_widget_show_all(window);
+#endif
+  laufey_gtk::SetWindowChild(window, GTK_WIDGET(g_view));
+  laufey_gtk::ShowAll(window);
   EXPECT(laufey_webauthn_gtk::Capabilities() &
          LAUFEY_WEBVIEW_CAP_WEBAUTHN_PROVIDER);
   EXPECT(laufey_webauthn_gtk::IsPublicSuffix("localhost"));

@@ -1535,6 +1535,10 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash
+        env:
+          # Ubuntu 24.04 runners restrict unprivileged user namespaces
+          # (AppArmor), which WebKitGTK 6.0's sandbox needs.
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: ${{ matrix.gtk == '4' && '1' || '' }}
         run: |
           xvfb-run -a env LAUFEY_TEST_REQUIRE_DISPLAY=1 \
             ctest --test-dir webview/build \

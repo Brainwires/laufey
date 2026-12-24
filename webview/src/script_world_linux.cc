@@ -88,8 +88,13 @@ void RemoveWorld(WebKitUserContentManager* content_manager, const char* handler,
                  const char* world, gulong signal_id) {
   if (signal_id)
     g_signal_handler_disconnect(content_manager, signal_id);
+#if LAUFEY_GTK4
+  webkit_user_content_manager_unregister_script_message_handler(content_manager,
+                                                                handler, world);
+#else
   webkit_user_content_manager_unregister_script_message_handler_in_world(
       content_manager, handler, world);
+#endif
 }
 
 #endif

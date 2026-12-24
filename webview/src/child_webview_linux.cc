@@ -331,9 +331,27 @@ void ApplyGpcTo(ChildView* v) {
   }
 }
 
-void ApplyCookiePolicyToContext(WebKitWebContext* ctx, bool block_3p) {
+// What holds a partition's data: a WebKitWebContext over its own website
+// data manager in WebKitGTK 4.1, a WebKitNetworkSession in 6.0 (which moved
+// the data, cookies and downloads there from the context).
+#if LAUFEY_GTK4
+typedef WebKitNetworkSession LaufeyPartitionStore;
+#else
+typedef WebKitWebContext LaufeyPartitionStore;
+#endif
+
+void ApplyCookiePolicyToContext(LaufeyPartitionStore* ctx, bool block_3p) {
   if (!ctx)
     return;
+#if LAUFEY_GTK4
+  WebKitCookieManager* cm = webkit_network_session_get_cookie_manager(ctx);
+  if (cm) {
+    webkit_cookie_manager_set_accept_policy(
+        cm, block_3p ? WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY
+                     : WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
+  }
+  webkit_network_session_set_itp_enabled(ctx, block_3p ? TRUE : FALSE);
+#else
   WebKitWebsiteDataManager* mgr =
       webkit_web_context_get_website_data_manager(ctx);
   if (!mgr)
@@ -346,6 +364,7 @@ void ApplyCookiePolicyToContext(WebKitWebContext* ctx, bool block_3p) {
   }
 #if WEBKIT_CHECK_VERSION(2, 30, 0)
   webkit_website_data_manager_set_itp_enabled(mgr, block_3p ? TRUE : FALSE);
+#endif
 #endif
 }
 
@@ -552,15 +571,6 @@ const char* LoadErrorCode(const GError* error) {
 // "download-started" of a partition's context (4.1) / network session (6.0).
 void OnDownloadStarted(gpointer context, WebKitDownload* download,
                        gpointer data);
-
-// What holds a partition's data: a WebKitWebContext over its own website
-// data manager in WebKitGTK 4.1, a WebKitNetworkSession in 6.0 (which moved
-// the data, cookies and downloads there from the context).
-#if LAUFEY_GTK4
-typedef WebKitNetworkSession LaufeyPartitionStore;
-#else
-typedef WebKitWebContext LaufeyPartitionStore;
-#endif
 
 // Contexts by partition name: one WebKitWebContext (over its own website
 // data manager) per name, so views with the same partition share cookies and
@@ -2535,6 +2545,9 @@ void OnSnapshotDone(GObject* source, GAsyncResult* res, gpointer data) {
         gdk_texture_download(texture, cairo_image_surface_get_data(surface),
                              cairo_image_surface_get_stride(surface));
         cairo_surface_mark_dirty(surface);
+        int scale = gtk_widget_get_scale_factor(GTK_WIDGET(source));
+        if (scale > 1)
+          cairo_surface_set_device_scale(surface, scale, scale);
       } else {
         cairo_surface_destroy(surface);
         surface = nullptr;
@@ -2725,7 +2738,7 @@ void ClearData(const laufey_common::WebViewClearRequest& request,
   }
   // No context made since launch: an in-memory partition holds nothing; a
   // persistent one is opened only when it is on disk.
-  WebKitWebContext* context = nullptr;
+  LaufeyPartitionStore* context = nullptr;
   auto it = Contexts().find(request.partition);
   if (it != Contexts().end())
     context = it->second;
@@ -2736,9 +2749,15 @@ void ClearData(const laufey_common::WebViewClearRequest& request,
     GTimeSpan span = laufey_common::WebViewClearTimespanUs(
         request.since_ms, g_get_real_time() / 1000);
     join->Begin();
+#if LAUFEY_GTK4
+    WebKitWebsiteDataManager* wdm =
+        webkit_network_session_get_website_data_manager(context);
+#else
+    WebKitWebsiteDataManager* wdm =
+        webkit_web_context_get_website_data_manager(context);
+#endif
     webkit_website_data_manager_clear(
-        webkit_web_context_get_website_data_manager(context),
-        static_cast<WebKitWebsiteDataTypes>(types), span, nullptr,
+        wdm, static_cast<WebKitWebsiteDataTypes>(types), span, nullptr,
         OnDataCleared,
         new std::shared_ptr<laufey_common::WebViewClearJoin>(join));
   }
@@ -2771,14 +2790,14 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   // the partition's data is its network session; the web context is one of
   // the child views' own, never the app's (ChildWebContext).
   WebKitWebView* view =
-      related ? WEBKIT_WEB_VIEW(g_object_new(
-                    WEBKIT_TYPE_WEB_VIEW, "related-view", related,
-                    "user-content-manager", content_manager, nullptr))
-              : WEBKIT_WEB_VIEW(g_object_new(
-                    WEBKIT_TYPE_WEB_VIEW, "network-session",
-                    ContextFor(options.partition), "web-context",
-                    ChildWebContext(), "user-content-manager", content_manager,
-                    nullptr));
+      related
+          ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view",
+                                         related, "user-content-manager",
+                                         content_manager, nullptr))
+          : WEBKIT_WEB_VIEW(g_object_new(
+                WEBKIT_TYPE_WEB_VIEW, "network-session",
+                ContextFor(options.partition), "web-context", ChildWebContext(),
+                "user-content-manager", content_manager, nullptr));
 #else
   webkit_user_content_manager_register_script_message_handler(content_manager,
                                                               kConsoleHandler);
@@ -2863,8 +2882,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   v.inspectable = initial_inspectable;
   v.allowed_file_root = options.read_access_url;
   if (options.has_block_third_party_cookies) {
+#if LAUFEY_GTK4
+    ApplyCookiePolicyToContext(webkit_web_view_get_network_session(view),
+                               options.block_third_party_cookies);
+#else
     ApplyCookiePolicyToContext(webkit_web_view_get_context(view),
                                options.block_third_party_cookies);
+#endif
   }
   ApplyGpcTo(&v);
 
@@ -3358,8 +3382,9 @@ bool Print(uint32_t id) {
   if (!v || !webkit_web_view_get_uri(v->view))
     return false;
   WebKitPrintOperation* op = webkit_print_operation_new(v->view);
-  GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(v->view));
-  GtkWindow* parent = GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
+  GtkWidget* toplevel = laufey_gtk::ToplevelOf(GTK_WIDGET(v->view));
+  GtkWindow* parent =
+      toplevel && GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
   webkit_print_operation_run_dialog(op, parent);
   g_object_unref(op);
   return true;
@@ -3435,9 +3460,16 @@ int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow) {
   PendingCertError p = std::move(it->second);
   m.erase(it);
   if (allow && p.cert && !p.host.empty()) {
+#if LAUFEY_GTK4
+    WebKitNetworkSession* session =
+        webkit_web_view_get_network_session(v->view);
+    webkit_network_session_allow_tls_certificate_for_host(session, p.cert,
+                                                          p.host.c_str());
+#else
     WebKitWebContext* ctx = webkit_web_view_get_context(v->view);
     webkit_web_context_allow_tls_certificate_for_host(ctx, p.cert,
                                                       p.host.c_str());
+#endif
     v->cert_bypassed = true;
     if (!p.url.empty())
       webkit_web_view_load_uri(v->view, p.url.c_str());
@@ -3818,14 +3850,18 @@ namespace {
 
 WebKitCookieManager* CookieManagerForPartition(const std::string& partition) {
   auto it = Contexts().find(partition);
-  WebKitWebContext* ctx = nullptr;
+  LaufeyPartitionStore* ctx = nullptr;
   if (it != Contexts().end()) {
     ctx = it->second;
   } else if (!laufey_common::IsEphemeralPartition(partition) &&
              HasPersistentRoot()) {
     ctx = ContextFor(partition);
   }
+#if LAUFEY_GTK4
+  return ctx ? webkit_network_session_get_cookie_manager(ctx) : nullptr;
+#else
   return ctx ? webkit_web_context_get_cookie_manager(ctx) : nullptr;
+#endif
 }
 
 struct ListCookiesCtx {

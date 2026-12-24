@@ -261,6 +261,10 @@ elseif(PLATFORM_LINUX)
       ${GTK_LIBRARIES}
       laufey_backend_common
     )
+    target_compile_options(laufey_webauthn_bridge_gtk_test PRIVATE
+      ${WEBKITGTK_CFLAGS_OTHER}
+      ${GTK_CFLAGS_OTHER}
+    )
     target_compile_features(laufey_webauthn_bridge_gtk_test PRIVATE cxx_std_17)
     add_test(NAME laufey_webauthn_bridge_gtk_test
              COMMAND laufey_webauthn_bridge_gtk_test)
@@ -284,6 +288,10 @@ elseif(PLATFORM_LINUX)
       ${WEBKITGTK_LIBRARIES}
       ${GTK_LIBRARIES}
       laufey_backend_common
+    )
+    target_compile_options(laufey_fedcm_gtk_test PRIVATE
+      ${WEBKITGTK_CFLAGS_OTHER}
+      ${GTK_CFLAGS_OTHER}
     )
     target_compile_features(laufey_fedcm_gtk_test PRIVATE cxx_std_17)
     add_test(NAME laufey_fedcm_gtk_test COMMAND laufey_fedcm_gtk_test)

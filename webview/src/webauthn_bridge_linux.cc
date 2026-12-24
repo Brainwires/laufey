@@ -4,7 +4,6 @@
 
 #include "webauthn_bridge_linux.h"
 
-#include <gtk/gtk.h>
 #include <libsoup/soup.h>
 
 #include <cstdlib>
@@ -166,7 +165,7 @@ void StartSecurityKey(const std::shared_ptr<Bridge>& b) {
   if (!ceremony)
     return;
   a->ceremony = ceremony;
-  GtkWidget* top = gtk_widget_get_toplevel(GTK_WIDGET(b->view));
+  GtkWidget* top = laufey_gtk::ToplevelOf(GTK_WIDGET(b->view));
   void* window = top && GTK_IS_WINDOW(top) ? top : nullptr;
   laufey_common::PasskeyStartLinuxForWebAuthnBridge(ceremony, a->origin, window,
                                                     window);
@@ -485,7 +484,11 @@ void Attach(WebKitWebView* view, WebKitUserContentManager* content_manager,
   auto* holder = new std::shared_ptr<Bridge>(b);
   g_object_set_data_full(G_OBJECT(view), kHolderKey, holder, Teardown);
   g_signal_connect(view, "load-changed", G_CALLBACK(OnLoadChanged), holder);
+#if LAUFEY_GTK4
+  g_signal_connect(view, "unrealize", G_CALLBACK(OnViewDestroy), holder);
+#else
   g_signal_connect(view, "destroy", G_CALLBACK(OnViewDestroy), holder);
+#endif
   auto& all = Bridges();
   std::vector<std::weak_ptr<Bridge>> live;
   for (auto& w : all) {
