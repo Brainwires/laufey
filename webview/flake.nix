@@ -19,7 +19,9 @@
         ] else [];
 
         linuxBuildInputs = if isLinux then
-          (with pkgs; [ webkitgtk_4_1 gtk3 glib ])
+          # GTK 4 + WebKitGTK 6.0, the default (LAUFEY_GTK=4; libX11 for the
+          # X11 window calls GTK 4 no longer wraps).
+          (with pkgs; [ webkitgtk_6_0 gtk4 glib xorg.libX11 ])
         else [];
 
         buildInputs = darwinBuildInputs ++ linuxBuildInputs;

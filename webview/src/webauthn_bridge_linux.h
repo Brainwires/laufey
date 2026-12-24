@@ -33,7 +33,13 @@
 #define LAUFEY_WEBAUTHN_BRIDGE_LINUX_H_
 
 #include <laufey.h>
+
+#include "laufey_gtk.h"
+#if LAUFEY_GTK4
+#include <webkit/webkit.h>
+#else
 #include <webkit2/webkit2.h>
+#endif
 
 #include <cstdint>
 

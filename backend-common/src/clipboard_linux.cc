@@ -1,6 +1,7 @@
 // Copyright 2025 Divy Srivastava. All rights reserved. MIT license.
 //
-// GTK3 clipboard (the CLIPBOARD selection): text, HTML (text/html, with a
+// GTK clipboard (the CLIPBOARD selection; GtkClipboard in GTK 3, GdkClipboard
+// in GTK 4, laufey_gtk.h): text, HTML (text/html, with a
 // plain-text alternative), PNG images (image/png verbatim plus every pixbuf
 // format GTK offers), the targets present, and owner-change events. Both
 // backends (CEF, webview) already link and initialize GTK on Linux, so we use
@@ -8,7 +9,8 @@
 //
 // GTK is not thread-safe: every call runs on the GLib default main context
 // (GtkRunSync), whichever thread it came from. The gtk_clipboard_wait_*
-// calls spin a nested main loop there until the owning app answers.
+// calls spin a nested main loop there until the owning app answers (GTK 4
+// reads are asynchronous: the same nested loop is run here, WaitFor*).
 //
 // Wayland: the core protocol lets only the client with keyboard focus set or
 // read the selection, and laufey's GTK connection is never that client under
@@ -22,7 +24,8 @@
 // (clipboard_x11_linux.h), GTK and the environment untouched.
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
-#include <gtk/gtk.h>
+
+#include "laufey_gtk.h"
 
 #include "clipboard_data_control_linux.h"
 #include "clipboard_x11_linux.h"
@@ -41,9 +44,16 @@ namespace laufey_common {
 
 namespace {
 
+#if LAUFEY_GTK4
+GdkClipboard* Clipboard() {
+  GdkDisplay* display = gdk_display_get_default();
+  return display ? gdk_display_get_clipboard(display) : nullptr;
+}
+#else
 GtkClipboard* Clipboard() {
   return gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
 }
+#endif
 
 char* MallocString(const char* data, size_t len) {
   char* out = static_cast<char*>(malloc(len + 1));
@@ -53,6 +63,138 @@ char* MallocString(const char* data, size_t len) {
   out[len] = '\0';
   return out;
 }
+
+#if LAUFEY_GTK4
+
+// Lets a clipboard manager keep everything we offer after we exit.
+void StoreAll(GdkClipboard* clipboard) {
+  gdk_clipboard_store_async(
+      clipboard, G_PRIORITY_DEFAULT, nullptr,
+      [](GObject* source, GAsyncResult* result, gpointer) {
+        // No clipboard manager to take it is not an error worth a word.
+        gdk_clipboard_store_finish(GDK_CLIPBOARD(source), result, nullptr);
+      },
+      nullptr);
+}
+
+// A read in progress: the nested loop runs until `done`.
+struct ClipboardWait {
+  GMainLoop* loop = nullptr;
+  bool done = false;
+  bool ok = false;
+  std::string data;
+  ~ClipboardWait() {
+    if (loop)
+      g_main_loop_unref(loop);
+  }
+  void Finish() {
+    done = true;
+    if (loop && g_main_loop_is_running(loop))
+      g_main_loop_quit(loop);
+  }
+  // Runs the GTK thread's loop until the read answers (as GTK 3's
+  // gtk_clipboard_wait_for_contents does).
+  void Run() {
+    if (done)
+      return;
+    loop = g_main_loop_new(nullptr, FALSE);
+    g_main_loop_run(loop);
+  }
+};
+
+void OnMimeSpliced(GObject* source, GAsyncResult* result, gpointer data) {
+  auto* wait = static_cast<ClipboardWait*>(data);
+  GOutputStream* out = G_OUTPUT_STREAM(source);
+  if (g_output_stream_splice_finish(out, result, nullptr) >= 0) {
+    gsize size =
+        g_memory_output_stream_get_data_size(G_MEMORY_OUTPUT_STREAM(out));
+    if (size <= LAUFEY_CLIPBOARD_MAX_READ_BYTES) {
+      wait->data.assign(
+          static_cast<const char*>(
+              g_memory_output_stream_get_data(G_MEMORY_OUTPUT_STREAM(out))),
+          size);
+      wait->ok = true;
+    }
+  }
+  g_object_unref(out);
+  wait->Finish();
+}
+
+void OnMimeRead(GObject* source, GAsyncResult* result, gpointer data) {
+  auto* wait = static_cast<ClipboardWait*>(data);
+  GInputStream* in = gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result,
+                                               nullptr, nullptr);
+  if (!in) {
+    wait->Finish();
+    return;
+  }
+  GOutputStream* out = g_memory_output_stream_new_resizable();
+  g_output_stream_splice_async(
+      out, in,
+      static_cast<GOutputStreamSpliceFlags>(
+          G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
+          G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET),
+      G_PRIORITY_DEFAULT, nullptr, OnMimeSpliced, wait);
+  g_object_unref(in);
+}
+
+// The clipboard's data of type `mime`; false when it has none (or more than
+// LAUFEY_CLIPBOARD_MAX_READ_BYTES).
+bool WaitForMime(GdkClipboard* clipboard, const char* mime, std::string* out) {
+  if (!gdk_content_formats_contain_mime_type(
+          gdk_clipboard_get_formats(clipboard), mime))
+    return false;
+  ClipboardWait wait;
+  const char* mimes[] = {mime, nullptr};
+  gdk_clipboard_read_async(clipboard, mimes, G_PRIORITY_DEFAULT, nullptr,
+                           OnMimeRead, &wait);
+  wait.Run();
+  if (wait.ok)
+    *out = std::move(wait.data);
+  return wait.ok;
+}
+
+void OnTextRead(GObject* source, GAsyncResult* result, gpointer data) {
+  auto* wait = static_cast<ClipboardWait*>(data);
+  if (char* text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), result,
+                                                  nullptr)) {
+    wait->data = text;
+    wait->ok = true;
+    g_free(text);
+  }
+  wait->Finish();
+}
+
+bool WaitForText(GdkClipboard* clipboard, std::string* out) {
+  ClipboardWait wait;
+  gdk_clipboard_read_text_async(clipboard, nullptr, OnTextRead, &wait);
+  wait.Run();
+  if (wait.ok)
+    *out = std::move(wait.data);
+  return wait.ok;
+}
+
+// Offers `providers` (each consumed) as one clipboard content.
+bool SetContent(GdkClipboard* clipboard,
+                std::vector<GdkContentProvider*> providers) {
+  GdkContentProvider* content = gdk_content_provider_new_union(
+      providers.data(), providers.size());  // takes the references
+  bool ok = clipboard && gdk_clipboard_set_content(clipboard, content);
+  g_object_unref(content);
+  if (ok)
+    StoreAll(clipboard);
+  return ok;
+}
+
+GdkContentProvider* BytesProvider(const char* mime, const void* data,
+                                  size_t len) {
+  GBytes* bytes = g_bytes_new(data, len);
+  GdkContentProvider* provider = gdk_content_provider_new_for_bytes(mime, bytes);
+  g_bytes_unref(bytes);
+  return provider;
+}
+
+#else  // GTK 3
 
 // Lets a clipboard manager keep everything we offer after we exit.
 void StoreAll(GtkClipboard* clipboard) {
@@ -122,6 +264,8 @@ bool SetOffer(GtkTargetList* list, Offer* offer) {
   return true;
 }
 
+#endif  // LAUFEY_GTK4
+
 // text/html as the source wrote it: UTF-8, or UTF-16 with a BOM (Firefox
 // historically), trailing NULs dropped.
 bool DecodeHtml(const guchar* data, gint len, std::string* out) {
@@ -165,9 +309,15 @@ std::vector<uint8_t> PixbufToPng(GdkPixbuf* pixbuf) {
 
 gulong g_owner_change_id = 0;
 
+#if LAUFEY_GTK4
+void OnOwnerChange(GdkClipboard*, gpointer) {
+  FireClipboardChange();
+}
+#else
 void OnOwnerChange(GtkClipboard*, GdkEvent*, gpointer) {
   FireClipboardChange();
 }
+#endif
 
 // --- The clipboard without focus ---------------------------------------------
 //
@@ -305,6 +455,13 @@ char* ClipboardReadTextLinux() {
   if (FreeText(&result))
     return result;
   GtkRunSync([&] {
+#if LAUFEY_GTK4
+    GdkClipboard* clipboard = Clipboard();
+    std::string text;
+    if (clipboard && WaitForText(clipboard, &text) &&
+        text.size() <= LAUFEY_CLIPBOARD_MAX_READ_BYTES)
+      result = MallocString(text.data(), text.size());
+#else
     GtkClipboard* clipboard = Clipboard();
     if (!clipboard)
       return;
@@ -317,6 +474,7 @@ char* ClipboardReadTextLinux() {
     if (len <= LAUFEY_CLIPBOARD_MAX_READ_BYTES)
       result = MallocString(text, len);
     g_free(text);
+#endif
   });
   return result;
 }
@@ -327,6 +485,13 @@ void ClipboardWriteTextLinux(const std::string& text) {
   if (FreeWrite(entries))
     return;
   GtkRunSync([&] {
+#if LAUFEY_GTK4
+    GdkClipboard* clipboard = Clipboard();
+    if (!clipboard)
+      return;
+    gdk_clipboard_set_text(clipboard, text.c_str());
+    StoreAll(clipboard);
+#else
     GtkClipboard* clipboard = Clipboard();
     if (!clipboard)
       return;
@@ -335,6 +500,7 @@ void ClipboardWriteTextLinux(const std::string& text) {
     // Persist the contents so they survive this process exiting, if a
     // clipboard manager is running to take ownership.
     gtk_clipboard_store(clipboard);
+#endif
   });
 }
 
@@ -355,8 +521,14 @@ uint32_t ClipboardCapabilitiesLinux(bool gtk_has_windows) {
     // windows aren't GTK's (CEF) never has keyboard focus on GTK's connection,
     // so its data device reports nothing: only the other two can.
     bool wayland = strstr(G_OBJECT_TYPE_NAME(display), "Wayland") != nullptr;
-    if (wayland ? (gtk_has_windows || free_events)
-                : gdk_display_supports_selection_notification(display))
+#if LAUFEY_GTK4
+    // GDK 4's X11 backend requires XFixes, so it always reports them.
+    const bool x11_events = true;
+#else
+    const bool x11_events =
+        gdk_display_supports_selection_notification(display);
+#endif
+    if (wayland ? (gtk_has_windows || free_events) : x11_events)
       caps |= LAUFEY_CLIPBOARD_CAP_CHANGE_EVENTS;
   });
   return caps;
@@ -376,6 +548,14 @@ char* ClipboardReadHtmlLinux() {
     }
   }
   GtkRunSync([&] {
+#if LAUFEY_GTK4
+    GdkClipboard* clipboard = Clipboard();
+    std::string data, html;
+    if (clipboard && WaitForMime(clipboard, "text/html", &data) &&
+        DecodeHtml(reinterpret_cast<const guchar*>(data.data()),
+                   static_cast<gint>(data.size()), &html))
+      result = MallocString(html.data(), html.size());
+#else
     GtkClipboard* clipboard = Clipboard();
     if (!clipboard)
       return;
@@ -388,6 +568,7 @@ char* ClipboardReadHtmlLinux() {
                    gtk_selection_data_get_length(data), &html))
       result = MallocString(html.data(), html.size());
     gtk_selection_data_free(data);
+#endif
   });
   return result;
 }
@@ -404,6 +585,14 @@ bool ClipboardWriteHtmlLinux(const std::string& html,
   }
   bool ok = false;
   GtkRunSync([&] {
+#if LAUFEY_GTK4
+    std::vector<GdkContentProvider*> providers;
+    providers.push_back(BytesProvider("text/html", html.data(), html.size()));
+    if (text_or_null)
+      providers.push_back(
+          gdk_content_provider_new_typed(G_TYPE_STRING, text_or_null));
+    ok = SetContent(Clipboard(), std::move(providers));
+#else
     auto* offer = new Offer();
     offer->html = html;
     offer->has_text = text_or_null != nullptr;
@@ -415,6 +604,7 @@ bool ClipboardWriteHtmlLinux(const std::string& html,
     if (offer->has_text)
       gtk_target_list_add_text_targets(list, kInfoText);
     ok = SetOffer(list, offer);
+#endif
   });
   return ok;
 }
@@ -471,6 +661,27 @@ uint8_t* ClipboardReadImageLinux(size_t* len_out) {
     }
   } else {
     GtkRunSync([&] {
+#if LAUFEY_GTK4
+      GdkClipboard* clipboard = Clipboard();
+      if (!clipboard)
+        return;
+      // The PNG verbatim when the owner offers it, else JPEG, BMP or GIF,
+      // re-encoded.
+      std::string bytes;
+      if (WaitForMime(clipboard, "image/png", &bytes) &&
+          LooksLikePng(reinterpret_cast<const uint8_t*>(bytes.data()),
+                       bytes.size())) {
+        png.assign(bytes.begin(), bytes.end());
+        return;
+      }
+      for (size_t i = 1; i < ImageTypes().size() && png.empty(); i++) {
+        const std::string& mime = ImageTypes()[i];
+        if (WaitForMime(clipboard, mime.c_str(), &bytes) && !bytes.empty())
+          png = DecodeImage(mime,
+                            reinterpret_cast<const guchar*>(bytes.data()),
+                            bytes.size());
+      }
+#else
       GtkClipboard* clipboard = Clipboard();
       if (!clipboard)
         return;
@@ -502,6 +713,7 @@ uint8_t* ClipboardReadImageLinux(size_t* len_out) {
                             static_cast<size_t>(len));
         gtk_selection_data_free(data);
       }
+#endif
     });
   }
   if (png.empty())
@@ -525,6 +737,20 @@ bool ClipboardWriteImageLinux(const uint8_t* png, size_t len) {
   }
   bool ok = false;
   GtkRunSync([&] {
+#if LAUFEY_GTK4
+    // image/png first, verbatim; then every format GDK can write a texture
+    // as.
+    std::vector<GdkContentProvider*> providers;
+    providers.push_back(BytesProvider("image/png", png, len));
+    GBytes* bytes = g_bytes_new(png, len);
+    if (GdkTexture* texture = gdk_texture_new_from_bytes(bytes, nullptr)) {
+      providers.push_back(
+          gdk_content_provider_new_typed(GDK_TYPE_TEXTURE, texture));
+      g_object_unref(texture);
+    }
+    g_bytes_unref(bytes);
+    ok = SetContent(Clipboard(), std::move(providers));
+#else
     GdkPixbufLoader* loader = gdk_pixbuf_loader_new_with_type("png", nullptr);
     if (!loader)
       return;
@@ -549,6 +775,7 @@ bool ClipboardWriteImageLinux(const uint8_t* png, size_t len) {
                         kInfoPng);
     gtk_target_list_add_image_targets(list, kInfoImage, TRUE);
     ok = SetOffer(list, offer);
+#endif
   });
   return ok;
 }
@@ -589,6 +816,24 @@ char* ClipboardReadFormatsLinux() {
   }
   bool ok = true;
   GtkRunSync([&] {
+#if LAUFEY_GTK4
+    GdkClipboard* clipboard = Clipboard();
+    if (!clipboard) {
+      ok = false;
+      return;
+    }
+    // Our own content names GTypes; as the MIME types it is offered as.
+    GdkContentFormats* all = gdk_content_formats_union_serialize_mime_types(
+        gdk_content_formats_ref(gdk_clipboard_get_formats(clipboard)));
+    gsize n = 0;
+    const char* const* mimes = gdk_content_formats_get_mime_types(all, &n);
+    for (gsize i = 0; i < n; i++) {
+      std::string f = FormatOf(mimes[i]);
+      if (!f.empty())
+        formats.push_back(f);
+    }
+    gdk_content_formats_unref(all);
+#else
     GtkClipboard* clipboard = Clipboard();
     if (!clipboard) {
       ok = false;
@@ -610,6 +855,7 @@ char* ClipboardReadFormatsLinux() {
         formats.push_back(f);
     }
     g_free(targets);
+#endif
   });
   if (!ok)
     return nullptr;
@@ -626,12 +872,13 @@ void ClipboardWatchLinux(bool on) {
     return;
   }
   GtkRunAsync([on] {
-    GtkClipboard* clipboard = Clipboard();
+    auto* clipboard = Clipboard();
     if (!clipboard)
       return;
     if (on && !g_owner_change_id) {
-      g_owner_change_id = g_signal_connect(clipboard, "owner-change",
-                                           G_CALLBACK(OnOwnerChange), nullptr);
+      g_owner_change_id =
+          g_signal_connect(clipboard, LAUFEY_GTK4 ? "changed" : "owner-change",
+                           G_CALLBACK(OnOwnerChange), nullptr);
     } else if (!on && g_owner_change_id) {
       g_signal_handler_disconnect(clipboard, g_owner_change_id);
       g_owner_change_id = 0;

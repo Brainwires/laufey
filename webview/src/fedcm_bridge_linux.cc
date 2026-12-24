@@ -303,14 +303,21 @@ class GtkFedcmHttp : public laufey_common::FedcmHttp {
 };
 
 laufey_common::FedcmEnv EnvFor(WebKitWebView* view) {
+#if LAUFEY_GTK4
+  WebKitNetworkSession* session = webkit_web_view_get_network_session(view);
+  WebKitCookieManager* cookies =
+      session ? webkit_network_session_get_cookie_manager(session) : nullptr;
+#else
   WebKitWebContext* context = webkit_web_view_get_context(view);
   WebKitWebsiteDataManager* data =
       context ? webkit_web_context_get_website_data_manager(context) : nullptr;
+  WebKitCookieManager* cookies =
+      data ? webkit_website_data_manager_get_cookie_manager(data) : nullptr;
+#endif
   laufey_common::FedcmEnv env;
   env.allow_insecure_loopback = g_insecure_loopback.load();
-  env.http = std::make_shared<GtkFedcmHttp>(
-      data ? webkit_website_data_manager_get_cookie_manager(data) : nullptr,
-      env.allow_insecure_loopback);
+  env.http =
+      std::make_shared<GtkFedcmHttp>(cookies, env.allow_insecure_loopback);
   env.post_delayed = [](uint32_t ms, std::function<void()> task) {
     // The default main context: the GTK thread, from any thread.
     g_timeout_add_full(

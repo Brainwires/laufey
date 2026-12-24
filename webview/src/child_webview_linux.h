@@ -81,16 +81,27 @@ void CloseAllForWindow(uint32_t window_id);
 // "allowPopups": "window": how a popup's view finds its new window's
 // GtkOverlay (or nullptr). The backend sets it once; GTK thread.
 void SetOverlayLookup(std::function<GtkWidget*(uint32_t window_id)> lookup);
+// A key event's fields, whichever toolkit reported it (a GdkEventKey in
+// GTK 3, a GtkEventControllerKey's arguments in GTK 4). `keycode` is the
+// hardware keycode, `state` GDK's modifier mask, `time` the event's.
+struct KeyPress {
+  unsigned keyval;
+  unsigned keycode;
+  unsigned state;
+  unsigned time;
+};
 // Whether `widget` is a child web view or inside one: its keys belong to that
 // view's page, never to the window's own keyboard events. GTK thread.
 bool OwnsWidget(GtkWidget* widget);
 // The window's own key-press handler, before GtkWindow activates the
-// window's accelerators: a keydown (a GdkEventKey*) in the view that holds
+// window's accelerators: a keydown (GTK 3: a GdkEventKey*; GTK 4: a
+// KeyPress*) in the view that holds
 // `focus` (the window's focus widget) matching one of its "forwardKeys"
 // marked '!' goes to the app as a forwarded KEY (true: the event is
 // consumed). GTK thread.
 bool TakeKeyBeforeMenu(GtkWidget* focus, void* event);
-// Whether a pointer event (a GdkEvent*: button, motion, scroll) reaching
+// Whether a pointer event (a GdkEvent*: button, motion, scroll; may be NULL
+// in GTK 4, which answers false) reaching
 // `window` lies over a shown child web view of it: an unhandled scroll or
 // click a view passes up arrives with the window as its widget. GTK thread.
 bool OwnsPointerEvent(GtkWidget* window, void* event);

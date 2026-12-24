@@ -31,6 +31,18 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# The GTK major version the Linux code is built against: 4 (GTK 4, and
+# WebKitGTK 6.0 in the webview backend) or 3 (GTK 3 and webkit2gtk-4.1, for
+# distributions without WebKitGTK 6.0, such as Ubuntu 22.04). The CEF backend
+# always sets 3: Chromium links GTK 3 itself, and the two can't share a
+# process. One source serves both (include/laufey_gtk.h); the menus and the
+# X11 window calls GTK 4 no longer has are separate files.
+set(LAUFEY_GTK "4" CACHE STRING "GTK major version for the Linux backends (4 or 3)")
+set_property(CACHE LAUFEY_GTK PROPERTY STRINGS 4 3)
+if(UNIX AND NOT APPLE AND NOT LAUFEY_GTK MATCHES "^(3|4)$")
+  message(FATAL_ERROR "LAUFEY_GTK must be 4 or 3 (got \"${LAUFEY_GTK}\")")
+endif()
+
 set(LAUFEY_COMMON_SRCS
   src/parse_options.cc
   src/keymap_vk.cc
@@ -128,7 +140,6 @@ elseif(UNIX)
     src/session_lock_linux.cc
     src/wayland/ext-data-control-v1-protocol.c
     src/keymap_gdk.cc
-    src/menu_linux.cc
     src/tray_linux.cc
     src/tray_sni_linux.cc
     src/io_linux.cc
@@ -150,6 +161,19 @@ elseif(UNIX)
     src/window_linux.cc
     src/window_stacking_linux.cc
   )
+  if(LAUFEY_GTK STREQUAL "4")
+    # GTK 4: menus are GMenuModel + GtkPopoverMenu(Bar), and what GTK 4 no
+    # longer wraps of X11 (a toplevel's position, EWMH hints) is asked of the
+    # X server directly.
+    list(APPEND LAUFEY_COMMON_SRCS
+      src/menu_gtk4_linux.cc
+      src/window_x11_gtk4_linux.cc
+    )
+  else()
+    list(APPEND LAUFEY_COMMON_SRCS
+      src/menu_linux.cc
+    )
+  endif()
 elseif(WIN32)
   list(APPEND LAUFEY_COMMON_SRCS
     src/strings_win.cc
@@ -268,7 +292,14 @@ elseif(APPLE)
   )
 elseif(UNIX)
   find_package(PkgConfig REQUIRED)
-  pkg_check_modules(LAUFEY_COMMON_GTK REQUIRED gtk+-3.0)
+  if(LAUFEY_GTK STREQUAL "4")
+    # gtk4-x11: the X11 backend's headers and libX11 for
+    # window_x11_gtk4_linux.cc (GDK 4 builds with both backends on every
+    # distribution that ships it).
+    pkg_check_modules(LAUFEY_COMMON_GTK REQUIRED gtk4 gtk4-x11 x11)
+  else()
+    pkg_check_modules(LAUFEY_COMMON_GTK REQUIRED gtk+-3.0)
+  endif()
   # Global shortcuts on X11 (key grabs) and the clipboard on mutter (the
   # CLIPBOARD selection of Xwayland), each over a private XCB connection
   # (libxcb is already a dependency of GTK's X11 backend).
@@ -294,6 +325,14 @@ elseif(UNIX)
   target_compile_options(laufey_backend_common PUBLIC
     ${LAUFEY_COMMON_GTK_CFLAGS_OTHER}
   )
+  if(LAUFEY_GTK STREQUAL "4")
+    # GtkDialog, GtkMessageDialog and GtkFileChooserNative are deprecated
+    # since GTK 4.10, and their replacements (GtkAlertDialog, GtkFileDialog)
+    # don't exist before it: Debian 12 ships GTK 4.8 with WebKitGTK 6.0.
+    target_compile_options(laufey_backend_common PUBLIC
+      -Wno-deprecated-declarations
+    )
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The UI exit guard's exit() (src/io_linux.cc) is exported from every
     # executable that links this library, so a library the host loads (the
@@ -935,12 +974,11 @@ if(LAUFEY_BUILD_TESTS)
 
     # The XDND drag source the Linux native e2e drags real files out of
     # with xdotool (scripts/native-e2e-run.sh --io).
+    # (backend-common: laufey_gtk.h, and in a GTK 4 build the X11 window
+    # calls that place it.)
     add_executable(laufey_xdnd_source tests/xdnd_source.cc)
     target_link_libraries(laufey_xdnd_source PRIVATE
-      ${LAUFEY_COMMON_GTK_LIBRARIES}
-    )
-    target_include_directories(laufey_xdnd_source PRIVATE
-      ${LAUFEY_COMMON_GTK_INCLUDE_DIRS}
+      laufey_backend_common
     )
 
     # The GlobalShortcuts portal client against a mock portal on a private

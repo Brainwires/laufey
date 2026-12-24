@@ -110,7 +110,7 @@ jobs:
       - name: Install dependencies (Linux)
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgtk-4-dev
           pipx install "clang-format==22.1.5"
 
       - name: cargo fmt
@@ -436,7 +436,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev xvfb
+          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgtk-4-dev xvfb
       # Linux: under Xvfb, so the in-process GTK dialogs (the prompt /
       # confirm / alert path where neither kdialog nor zenity is installed,
       # as on Fedora) run end to end (prompt.rs gtk_dialogs_end_to_end).
@@ -579,8 +579,8 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libgtk-3-dev \
-            libwayland-dev libxcb1-dev sway xvfb xauth dbus
+            build-essential cmake ninja-build pkg-config libgtk-4-dev \
+            libx11-dev libwayland-dev libxcb1-dev sway xvfb xauth dbus
       - name: Build the clipboard tests
         run: |
           cmake -G Ninja -S backend-common -B build-clipboard \
@@ -656,8 +656,11 @@ jobs:
       - name: passkey_linux_test (ceremonies through the backend)
         run: |
           cargo build --manifest-path webauthn-linux/Cargo.toml --locked --features virt-test
+          # LAUFEY_GTK=3: the GTK this job's Ubuntu 22.04 installs (the GTK 4
+          # build of backend-common is built and tested with the webview
+          # backend's GTK 4 leg).
           cmake -G Ninja -S backend-common -B build-passkeys \
-            -DCMAKE_BUILD_TYPE=Debug -DLAUFEY_BUILD_TESTS=ON
+            -DCMAKE_BUILD_TYPE=Debug -DLAUFEY_BUILD_TESTS=ON -DLAUFEY_GTK=3
           ninja -C build-passkeys laufey_passkey_linux_test laufey_webauthn_bridge_test \
             laufey_platform_authenticator_test laufey_platform_authenticator_linux_test
           build-passkeys/laufey_webauthn_bridge_test
@@ -701,7 +704,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+          sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgtk-4-dev
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -768,6 +771,10 @@ jobs:
     # security keys.
     env:
       LAUFEY_E2E_EXPECT_PASSKEYS: ${{ startsWith(matrix.os, 'ubuntu') && matrix.backend != 'winit' && '1' || '' }}
+      # WebKitGTK 6.0 (the GTK 4 leg) runs web content in a bubblewrap
+      # sandbox, which needs unprivileged user namespaces; Ubuntu 24.04
+      # runners restrict those (AppArmor), so the test runs go without it.
+      WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: ${{ matrix.gtk == '4' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -776,7 +783,7 @@ jobs:
         # and the request-body round trip run there). arm64: WebView2 on
         # Windows on Arm, CEF on Linux arm64.
         # Linux x64 only unless the run is full (see the top of the file).
-        include: ${{ fromJSON((github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && (inputs.macos_runner == 'macos-15-intel' && '[{"os":"macos-15-intel","backend":"winit"},{"os":"macos-15-intel","backend":"webview"},{"os":"macos-15-intel","backend":"cef"},{"os":"windows-latest","backend":"winit"},{"os":"windows-latest","backend":"webview"},{"os":"windows-latest","backend":"cef"},{"os":"ubuntu-22.04","backend":"cef"},{"os":"ubuntu-22.04","backend":"webview","layer0_excluded":true},{"os":"windows-11-arm","backend":"webview","pick":"e2e_windows_arm64_webview"},{"os":"ubuntu-22.04-arm","backend":"cef"}]' || '[{"os":"macos-15","backend":"winit","pick":"e2e_macos_winit"},{"os":"macos-15","backend":"webview","pick":"e2e_macos_webview"},{"os":"macos-15","backend":"cef","pick":"e2e_macos_cef"},{"os":"windows-latest","backend":"winit"},{"os":"windows-latest","backend":"webview"},{"os":"windows-latest","backend":"cef"},{"os":"ubuntu-22.04","backend":"cef"},{"os":"ubuntu-22.04","backend":"webview","layer0_excluded":true},{"os":"windows-11-arm","backend":"webview","pick":"e2e_windows_arm64_webview"},{"os":"ubuntu-22.04-arm","backend":"cef"}]') || '[{"os":"ubuntu-22.04","backend":"cef"},{"os":"ubuntu-22.04","backend":"webview","layer0_excluded":true}]') }}
+        include: ${{ fromJSON((github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && (inputs.macos_runner == 'macos-15-intel' && '[{"os":"macos-15-intel","backend":"winit"},{"os":"macos-15-intel","backend":"webview"},{"os":"macos-15-intel","backend":"cef"},{"os":"windows-latest","backend":"winit"},{"os":"windows-latest","backend":"webview"},{"os":"windows-latest","backend":"cef"},{"os":"ubuntu-22.04","backend":"cef"},{"os":"ubuntu-22.04","backend":"webview","layer0_excluded":true},{"os":"ubuntu-24.04","backend":"webview","layer0_excluded":true,"gtk":"4"},{"os":"windows-11-arm","backend":"webview","pick":"e2e_windows_arm64_webview"},{"os":"ubuntu-22.04-arm","backend":"cef"}]' || '[{"os":"macos-15","backend":"winit","pick":"e2e_macos_winit"},{"os":"macos-15","backend":"webview","pick":"e2e_macos_webview"},{"os":"macos-15","backend":"cef","pick":"e2e_macos_cef"},{"os":"windows-latest","backend":"winit"},{"os":"windows-latest","backend":"webview"},{"os":"windows-latest","backend":"cef"},{"os":"ubuntu-22.04","backend":"cef"},{"os":"ubuntu-22.04","backend":"webview","layer0_excluded":true},{"os":"ubuntu-24.04","backend":"webview","layer0_excluded":true,"gtk":"4"},{"os":"windows-11-arm","backend":"webview","pick":"e2e_windows_arm64_webview"},{"os":"ubuntu-22.04-arm","backend":"cef"}]') || '[{"os":"ubuntu-22.04","backend":"cef"},{"os":"ubuntu-22.04","backend":"webview","layer0_excluded":true},{"os":"ubuntu-24.04","backend":"webview","layer0_excluded":true,"gtk":"4"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
@@ -807,18 +814,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y make pkg-config xvfb dbus-x11 xclip \
             libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-0 \
-            libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+            libwayland-dev libgtk-4-dev
 
       # openbox: a window manager under Xvfb for the window-API and HiDPI
       # steps; xdotool + x11-utils: real X input and window geometry;
       # xdg-utils: the registered URL scheme opened with xdg-open; sway: a
       # headless Wayland compositor for the initial-size step.
       - name: Install dependencies (Linux, webview)
-        if: runner.os == 'Linux' && matrix.backend == 'webview'
+        if: runner.os == 'Linux' && matrix.backend == 'webview' && matrix.gtk != '4'
         run: |
           sudo apt-get update
           sudo apt-get install -y make cmake ninja-build pkg-config xvfb dbus-x11 \
             libwebkit2gtk-4.1-dev libgtk-3-dev libudev-dev libdbus-1-dev \
+            openbox xdotool x11-utils xdg-utils sway
+
+      # The GTK 4 build (LAUFEY_GTK=4, the default: `make webview` picks it
+      # where these are installed). bubblewrap + xdg-dbus-proxy: WebKitGTK
+      # 6.0 always sandboxes its web processes.
+      - name: Install dependencies (Linux, webview, GTK 4)
+        if: runner.os == 'Linux' && matrix.backend == 'webview' && matrix.gtk == '4'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make cmake ninja-build pkg-config xvfb dbus-x11 \
+            libwebkitgtk-6.0-dev libgtk-4-dev libx11-dev libudev-dev libdbus-1-dev \
+            bubblewrap xdg-dbus-proxy \
             openbox xdotool x11-utils xdg-utils sway
 
       - name: Install dependencies (Linux, cef)
@@ -1420,9 +1439,13 @@ jobs:
       fail-fast: false
       matrix:
         # 22.04 keeps the glibc/libstdc++ baseline low (glibc 2.35,
-        # GLIBCXX_3.4.30) so binaries run on Debian 12 / Ubuntu 22.04+.
+        # GLIBCXX_3.4.30) so binaries run on Debian 12 / Ubuntu 22.04+. It
+        # has no WebKitGTK 6.0, so its legs are the GTK 3 build (`make
+        # webview` picks LAUFEY_GTK from what is installed); the "gtk":"4" leg
+        # builds the GTK 4 one (the default) on 24.04, packaged as
+        # laufey-webview-<target>-gtk4.
         # Linux x64 only unless the run is full (see the top of the file).
-        include: ${{ fromJSON((github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && (inputs.macos_runner == 'macos-15-intel' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"},{"target":"x86_64-pc-windows-msvc","os":"windows-latest"},{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm"},{"target":"x86_64-apple-darwin","os":"macos-15-intel"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"},{"target":"x86_64-pc-windows-msvc","os":"windows-latest"},{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm"},{"target":"x86_64-apple-darwin","os":"macos-15-intel"},{"target":"aarch64-apple-darwin","os":"macos-15","pick":"webview_macos_arm64"}]') || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"}]') }}
+        include: ${{ fromJSON((github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && (inputs.macos_runner == 'macos-15-intel' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","gtk":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"},{"target":"x86_64-pc-windows-msvc","os":"windows-latest"},{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm"},{"target":"x86_64-apple-darwin","os":"macos-15-intel"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","gtk":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"},{"target":"x86_64-pc-windows-msvc","os":"windows-latest"},{"target":"aarch64-pc-windows-msvc","os":"windows-11-arm"},{"target":"x86_64-apple-darwin","os":"macos-15-intel"},{"target":"aarch64-apple-darwin","os":"macos-15","pick":"webview_macos_arm64"}]') || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","gtk":"4"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1434,7 +1457,11 @@ jobs:
           # private bus.
           # gnome-keyring: secret_store_dbus_test's real Secret Service.
           # libudev-dev + libdbus-1-dev: liblaufey_webauthn.so (passkeys).
-          sudo apt-get install -y cmake ninja-build pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev xvfb dbus gnome-keyring libudev-dev libdbus-1-dev
+          if [[ "${{ matrix.gtk }}" == "4" ]]; then
+            sudo apt-get install -y cmake ninja-build pkg-config libwebkitgtk-6.0-dev libgtk-4-dev libx11-dev xvfb dbus gnome-keyring libudev-dev libdbus-1-dev
+          else
+            sudo apt-get install -y cmake ninja-build pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev xvfb dbus gnome-keyring libudev-dev libdbus-1-dev
+          fi
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -1508,6 +1535,10 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash
+        env:
+          # Ubuntu 24.04 runners restrict unprivileged user namespaces
+          # (AppArmor), which WebKitGTK 6.0's sandbox needs.
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: ${{ matrix.gtk == '4' && '1' || '' }}
         run: |
           xvfb-run -a env LAUFEY_TEST_REQUIRE_DISPLAY=1 \
             ctest --test-dir webview/build \
@@ -1522,16 +1553,18 @@ jobs:
           elif [[ "${{ runner.os }}" == "Windows" ]]; then
             cd webview/build && 7z a ../../laufey-webview-${{ matrix.target }}.zip laufey_webview.exe
           else
-            # The passkey library beside the host (docs/passkeys.md).
-            tar czf laufey-webview-${{ matrix.target }}.tar.gz -C webview/build \
+            # The passkey library beside the host (docs/passkeys.md). The
+            # GTK 4 build is laufey-webview-<target>-gtk4; the unsuffixed
+            # name stays the GTK 3 build of the 22.04 baseline.
+            tar czf laufey-webview-${{ matrix.target }}${{ matrix.gtk == '4' && '-gtk4' || '' }}.tar.gz -C webview/build \
               laufey_webview liblaufey_webauthn.so
           fi
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: laufey-webview-${{ matrix.target }}
+          name: laufey-webview-${{ matrix.target }}${{ matrix.gtk == '4' && '-gtk4' || '' }}
           path: |
-            laufey-webview-${{ matrix.target }}.tar.gz
+            laufey-webview-${{ matrix.target }}${{ matrix.gtk == '4' && '-gtk4' || '' }}.tar.gz
             laufey-webview-${{ matrix.target }}.zip
 
   # The Linux CEF host's three sandbox modes (docs/backends.md, "The Chromium

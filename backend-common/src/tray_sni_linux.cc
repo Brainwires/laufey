@@ -618,6 +618,9 @@ void OnWatcherAppeared(GDBusConnection*, const gchar*, const gchar*, gpointer) {
 }  // namespace
 
 bool SniTrayEnabledLinux() {
+  // The only tray a GTK 4 build has (tray_linux.cc).
+  if (TrayIsSniOnlyLinux())
+    return true;
   const char* forced = getenv("LAUFEY_TRAY_BACKEND");
   if (forced && strcmp(forced, "appindicator") == 0)
     return false;

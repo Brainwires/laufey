@@ -15,7 +15,7 @@
 
 #include <fcntl.h>
 #include <glib.h>
-#include <gtk/gtk.h>
+#include "laufey_gtk.h"
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
@@ -93,7 +93,7 @@ int main() {
     std::printf("laufey_dialog_quit_test: Xvfb missing, skipped\n");
     return 77;
   }
-  EXPECT(gtk_init_check(nullptr, nullptr));
+  EXPECT(laufey_gtk::InitCheck());
   signal(SIGALRM, OnWatchdog);
   alarm(20);
 

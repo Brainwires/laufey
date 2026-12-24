@@ -2946,6 +2946,15 @@ fn append_muda_item_to_submenu(submenu: &muda::Submenu, item: &ParsedMenuItem) {
 }
 
 fn predefined_menu_item(role: &str) -> Option<muda::PredefinedMenuItem> {
+  // Linux: the only menu the winit backend shows is the tray's, which
+  // tray-icon exports over D-Bus (a StatusNotifierItem's dbusmenu). muda has
+  // no toolkit there to perform a role and exports a role item disabled: a
+  // dead row. Left out instead, as the roles the GTK 3 menu could not
+  // perform were.
+  #[cfg(target_os = "linux")]
+  if !role.eq_ignore_ascii_case("separator") {
+    return None;
+  }
   match role.to_lowercase().as_str() {
     "quit" => Some(muda::PredefinedMenuItem::quit(None)),
     "copy" => Some(muda::PredefinedMenuItem::copy(None)),
@@ -3019,7 +3028,7 @@ pub fn poll_menu_events() {
   while let Ok(event) = MenuEvent::receiver().try_recv() {
     dispatch_menu_click_by_id(&event.id().0);
   }
-  // Linux: a tray menu's events, from the GTK thread (tray.rs).
+  // Linux: a tray menu's events, from the tray service's thread (tray.rs).
   for event in tray::take_forwarded_menu_events() {
     dispatch_menu_click_by_id(&event.id().0);
   }
@@ -4003,10 +4012,10 @@ macro_rules! define_common_backend_fns {
           .to_string_lossy()
           .into_owned()
       };
-      // The platform modal APIs (NSAlert / MessageBoxW / gtk_dialog_run /
-      // rfd) themselves run a nested event loop, so they don't need help
-      // from the winit event loop to keep other windows responsive — call
-      // them directly.
+      // The platform modal APIs (NSAlert / MessageBoxW / the GTK 4 dialog's
+      // own GLib loop / rfd) themselves run a nested event loop, so they
+      // don't need help from the winit event loop to keep other windows
+      // responsive — call them directly.
       // No panic may cross this extern "C" boundary: one in a dialog
       // provider reads as nothing shown.
       let outcome = ::std::panic::catch_unwind(|| {
@@ -4952,8 +4961,9 @@ pub fn handle_common_event<B: BackendAccess>(
             }
             #[cfg(target_os = "linux")]
             {
-              // muda on Linux requires a gtk window; winit doesn't
-              // provide one, so app menus are not supported on Linux.
+              // muda on Linux draws menus only into a GTK window; winit
+              // doesn't provide one (and muda is built without a GTK
+              // backend), so app menus are not supported on Linux.
               let _ = &menu;
             }
 
@@ -5012,8 +5022,9 @@ pub fn handle_common_event<B: BackendAccess>(
             }
             #[cfg(target_os = "linux")]
             {
-              // muda on Linux requires a gtk window; winit doesn't
-              // provide one, so context menus are not supported on Linux.
+              // muda on Linux draws menus only into a GTK window; winit
+              // doesn't provide one (and muda is built without a GTK
+              // backend), so context menus are not supported on Linux.
               let _ = (&menu, &position);
             }
           }

@@ -3,13 +3,24 @@
 // Overlay windows on Linux (API 50); see laufey_overlay.h. Input shapes,
 // the skip-taskbar / sticky / keep-above hints through GDK (X11 and
 // Wayland), and wlr-layer-shell through a dlopen'd gtk-layer-shell.
+//
+// GTK 4 (laufey_gtk.h): the input shape is the surface's input region, the
+// X11 hints go to the window manager directly (window_x11_gtk4_linux.cc),
+// and the layer-shell library is gtk4-layer-shell, which only works when it
+// was loaded ahead of libwayland-client (LayerShellPreloadName).
 
 #include "laufey_overlay.h"
 
 #include <dlfcn.h>
-#include <gtk/gtk.h>
+
+#include "laufey_gtk.h"
+#include "laufey_window.h"
 #ifdef GDK_WINDOWING_WAYLAND
+#if LAUFEY_GTK4
+#include <gdk/wayland/gdkwayland.h>
+#else
 #include <gdk/gdkwayland.h>
+#endif
 #include <wayland-client.h>
 #endif
 
@@ -51,16 +62,56 @@ void ApplyInputShape(void* gtk_window, void* gdk_window,
     }
   }
   // NULL restores the default input shape (the whole window).
+#if LAUFEY_GTK4
+  (void)gdk_window;  // a foreign window: CEF's, which is never GTK 4
+  if (gtk_window) {
+    // The surface has the region; one set before the window is realized is
+    // applied by OnInputShapeRealize.
+    if (GdkSurface* surface = laufey_gtk::SurfaceOf(GTK_WIDGET(gtk_window)))
+      gdk_surface_set_input_region(surface, shape);
+  }
+#else
   if (gtk_window) {
     gtk_widget_input_shape_combine_region(GTK_WIDGET(gtk_window), shape);
   } else if (gdk_window) {
     gdk_window_input_shape_combine_region(GDK_WINDOW(gdk_window), shape, 0, 0);
   }
+#endif
   if (shape)
     cairo_region_destroy(shape);
 }
 
-// --- gtk-layer-shell (GTK3), dlopen'd ---------------------------------------
+#if LAUFEY_GTK4
+constexpr char kInputShapeKey[] = "laufey-input-shape-key";
+
+// GTK 3 kept a widget's input shape and applied it when the window was
+// realized; GTK 4 has the region on the surface only. Applied on realize,
+// from what was last set for the window's key.
+void OnInputShapeRealize(GtkWidget* window, gpointer) {
+  auto* key =
+      static_cast<uint64_t*>(g_object_get_data(G_OBJECT(window), kInputShapeKey));
+  if (!key)
+    return;
+  auto it = InputStates().find(*key);
+  if (it != InputStates().end())
+    ApplyInputShape(window, nullptr, it->second, it->second.scale);
+}
+
+void TrackInputShape(uint64_t key, void* gtk_window) {
+  if (!gtk_window || g_object_get_data(G_OBJECT(gtk_window), kInputShapeKey))
+    return;
+  g_object_set_data_full(G_OBJECT(gtk_window), kInputShapeKey,
+                         new uint64_t(key), [](gpointer data) {
+                           delete static_cast<uint64_t*>(data);
+                         });
+  g_signal_connect_after(G_OBJECT(gtk_window), "realize",
+                         G_CALLBACK(OnInputShapeRealize), nullptr);
+}
+#else
+void TrackInputShape(uint64_t, void*) {}
+#endif
+
+// --- gtk-layer-shell (GTK 3) / gtk4-layer-shell (GTK 4), dlopen'd -----------
 
 // The enums of gtk-layer-shell.h, stable since 0.1.
 constexpr int kLayerOverlay = 3;      // GTK_LAYER_SHELL_LAYER_OVERLAY
@@ -70,6 +121,12 @@ constexpr int kEdgeTop = 2;           // GTK_LAYER_SHELL_EDGE_TOP
 constexpr int kEdgeBottom = 3;        // GTK_LAYER_SHELL_EDGE_BOTTOM
 constexpr int kKeyboardNone = 0;      // GTK_LAYER_SHELL_KEYBOARD_MODE_NONE
 constexpr int kKeyboardOnDemand = 2;  // ..._KEYBOARD_MODE_ON_DEMAND (0.6+)
+
+#if LAUFEY_GTK4
+constexpr char kLayerShellSoname[] = "libgtk4-layer-shell.so.0";
+#else
+constexpr char kLayerShellSoname[] = "libgtk-layer-shell.so.0";
+#endif
 
 struct LayerShellApi {
   bool loaded = false;
@@ -89,7 +146,16 @@ struct LayerShellApi {
 const LayerShellApi& LayerShell() {
   static LayerShellApi api = [] {
     LayerShellApi a;
-    void* lib = dlopen("libgtk-layer-shell.so.0", RTLD_NOW | RTLD_LOCAL);
+#if LAUFEY_GTK4
+    // gtk4-layer-shell interposes libwayland-client's requests, which it can
+    // only do from ahead of it in the link order: usable only when the
+    // process started with it preloaded (the WebKitGTK host does that itself
+    // on Wayland, LayerShellPreloadName), never loaded here.
+    void* lib =
+        dlopen(kLayerShellSoname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+#else
+    void* lib = dlopen(kLayerShellSoname, RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!lib)
       return a;
     auto sym = [lib](const char* name) { return dlsym(lib, name); };
@@ -166,8 +232,17 @@ bool LinuxIsWayland() {
 #endif
 }
 
+const char* LayerShellPreloadName() {
+#if LAUFEY_GTK4
+  return kLayerShellSoname;
+#else
+  return nullptr;
+#endif
+}
+
 void LinuxSetClickPassthrough(uint64_t key, void* gtk_window, void* gdk_window,
                               bool enabled, double scale) {
+  TrackInputShape(key, gtk_window);
   OverlayInputState& st = InputStates()[key];
   st.explicit_passthrough = enabled;
   // scale <= 0: the one the region was set with.
@@ -181,6 +256,7 @@ bool LinuxIsClickPassthrough(uint64_t key) {
 
 void LinuxSetInputRegion(uint64_t key, void* gtk_window, void* gdk_window,
                          const InputRegion& region, double scale) {
+  TrackInputShape(key, gtk_window);
   OverlayInputState& st = InputStates()[key];
   st.region = region;
   st.scale = scale > 0 ? scale : 1.0;
@@ -194,26 +270,40 @@ void LinuxForgetOverlayWindow(uint64_t key) {
 bool LinuxSetSkipTaskbar(void* gtk_window, bool skip) {
   if (!gtk_window || LinuxIsWayland())
     return false;
+#if LAUFEY_GTK4
+  return X11SetSkipTaskbar(gtk_window, skip);
+#else
   gtk_window_set_skip_taskbar_hint(GTK_WINDOW(gtk_window), skip);
   gtk_window_set_skip_pager_hint(GTK_WINDOW(gtk_window), skip);
   return true;
+#endif
 }
 
 bool LinuxSetVisibleOnAllWorkspaces(void* gtk_window, bool visible) {
   if (!gtk_window || LinuxIsWayland())
     return false;
+#if LAUFEY_GTK4
+  return X11SetSticky(gtk_window, visible);
+#else
   if (visible)
     gtk_window_stick(GTK_WINDOW(gtk_window));
   else
     gtk_window_unstick(GTK_WINDOW(gtk_window));
   return true;
+#endif
 }
 
 bool LinuxSetWindowLevel(void* gtk_window, int32_t level) {
   if (!gtk_window || !IsValidWindowLevel(level))
     return false;
+#if LAUFEY_GTK4
+  // X11 only, as GTK 3's keep-above hint was in effect (GDK's Wayland
+  // backend ignored it); answered true either way, as before.
+  X11SetKeepAbove(gtk_window, level != LAUFEY_WINDOW_LEVEL_NORMAL);
+#else
   gtk_window_set_keep_above(GTK_WINDOW(gtk_window),
                             level != LAUFEY_WINDOW_LEVEL_NORMAL);
+#endif
   return true;
 }
 
@@ -237,6 +327,7 @@ bool LayerShellAvailable() {
 
 namespace {
 
+#if !LAUFEY_GTK4
 // A size set before the first map leaves GtkWindow's updates frozen until a
 // configure event says the compositor took it. gtk-layer-shell answers the
 // compositor's configure itself, so on KWin none comes when the size already
@@ -263,6 +354,8 @@ void OnLayerSurfaceMapped(GtkWidget* widget, gpointer) {
                   g_object_ref(widget), g_object_unref);
 }
 
+#endif  // !LAUFEY_GTK4
+
 }  // namespace
 
 bool LayerShellInitOverlay(void* gtk_window, bool non_activating) {
@@ -275,7 +368,9 @@ bool LayerShellInitOverlay(void* gtk_window, bool non_activating) {
   ls.init_for_window(w);
   if (!ls.is_layer_window(w))
     return false;
+#if !LAUFEY_GTK4
   g_signal_connect_after(w, "map", G_CALLBACK(OnLayerSurfaceMapped), nullptr);
+#endif
   ls.set_layer(w, kLayerOverlay);
   if (ls.set_namespace)
     ls.set_namespace(w, "laufey-overlay");
@@ -305,7 +400,27 @@ namespace {
 void LayerSurfaceSize(GtkWindow* w, int* width, int* height) {
   gtk_window_get_default_size(w, width, height);
   if (*width <= 0 || *height <= 0)
-    gtk_window_get_size(w, width, height);
+    laufey_gtk::WindowContentSize(w, width, height);
+}
+
+// The monitor (x, y) is on, else the first one; NULL with none.
+GdkMonitor* MonitorAtPoint(GdkDisplay* display, int x, int y) {
+  if (!display)
+    return nullptr;
+#if LAUFEY_GTK4
+  int n = laufey_gtk::MonitorCount(display);
+  for (int i = 0; i < n; i++) {
+    GdkMonitor* m = laufey_gtk::MonitorAt(display, i);
+    GdkRectangle g;
+    gdk_monitor_get_geometry(m, &g);
+    if (x >= g.x && y >= g.y && x < g.x + g.width && y < g.y + g.height)
+      return m;
+  }
+  return n > 0 ? laufey_gtk::MonitorAt(display, 0) : nullptr;
+#else
+  GdkMonitor* monitor = gdk_display_get_monitor_at_point(display, x, y);
+  return monitor ? monitor : gdk_display_get_primary_monitor(display);
+#endif
 }
 
 void PlaceLayerSurface(GtkWindow* w, int x, int y) {
@@ -313,11 +428,8 @@ void PlaceLayerSurface(GtkWindow* w, int x, int y) {
   int width = 0, height = 0;
   LayerSurfaceSize(w, &width, &height);
   GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(w));
-  GdkMonitor* monitor = display ? gdk_display_get_monitor_at_point(
-                                      display, x + width / 2, y + height / 2)
-                                : nullptr;
-  if (!monitor && display)
-    monitor = gdk_display_get_primary_monitor(display);
+  GdkMonitor* monitor =
+      MonitorAtPoint(display, x + width / 2, y + height / 2);
   if (!monitor) {
     // No output to measure from: the top-left of whichever the compositor
     // picks, as before.
@@ -352,9 +464,14 @@ void PlaceLayerSurface(GtkWindow* w, int x, int y) {
   // it repaints. The place is surface state: commit it now.
   if (gtk_widget_get_mapped(GTK_WIDGET(w))) {
     gtk_widget_queue_draw(GTK_WIDGET(w));
-    GdkWindow* window = gtk_widget_get_window(GTK_WIDGET(w));
+    LaufeyGdkSurface* window = laufey_gtk::SurfaceOf(GTK_WIDGET(w));
+#if LAUFEY_GTK4
+    wl_surface* surface =
+        window ? gdk_wayland_surface_get_wl_surface(window) : nullptr;
+#else
     wl_surface* surface =
         window ? gdk_wayland_window_get_wl_surface(window) : nullptr;
+#endif
     if (surface)
       wl_surface_commit(surface);
   }
@@ -365,7 +482,11 @@ void PlaceLayerSurface(GtkWindow* w, int x, int y) {
 
 // A resize after the move: a margin from the far edge was computed for the old
 // size, so the top-left corner the app asked for would drift. Place it again.
+#if LAUFEY_GTK4
+void OnLayerSurfaceAllocated(GObject* widget, GParamSpec*, gpointer) {
+#else
 void OnLayerSurfaceAllocated(GtkWidget* widget, GdkRectangle*, gpointer) {
+#endif
   GtkWindow* w = GTK_WINDOW(widget);
   GObject* o = G_OBJECT(w);
   int width = 0, height = 0;
@@ -389,8 +510,17 @@ bool LayerShellMove(void* gtk_window, int x, int y) {
   g_object_set_data(o, "laufey-layer-y", GINT_TO_POINTER(y));
   if (!g_object_get_data(o, "laufey-layer-moved")) {
     g_object_set_data(o, "laufey-layer-moved", GINT_TO_POINTER(1));
+#if LAUFEY_GTK4
+    // GTK 4 has no "size-allocate"; the size a layer surface is given is
+    // its default size (LinuxResizeWindow).
+    g_signal_connect_after(w, "notify::default-width",
+                           G_CALLBACK(OnLayerSurfaceAllocated), nullptr);
+    g_signal_connect_after(w, "notify::default-height",
+                           G_CALLBACK(OnLayerSurfaceAllocated), nullptr);
+#else
     g_signal_connect_after(w, "size-allocate",
                            G_CALLBACK(OnLayerSurfaceAllocated), nullptr);
+#endif
   }
   PlaceLayerSurface(w, x, y);
   return true;

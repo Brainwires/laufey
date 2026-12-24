@@ -626,6 +626,97 @@ the UI thread before any exit handler runs (`InstallUiExitGuard`). Shared memory
 stays on X11: it costs nothing there, and it keeps the UI process off libgbm
 should an exit ever get past the guard.
 
+### GTK 4 and GTK 3 builds (Linux)
+
+The Linux WebView backend builds against either toolkit from one source:
+
+| `LAUFEY_GTK`  | Toolkit | Engine package                   | For                                                       |
+| ------------- | ------- | -------------------------------- | --------------------------------------------------------- |
+| `4` (default) | GTK 4   | WebKitGTK 6.0 (`webkitgtk-6.0`)  | Ubuntu 24.04+, Debian 12+, Fedora 39+, any current distro |
+| `3`           | GTK 3   | WebKitGTK 4.1 (`webkit2gtk-4.1`) | distributions without WebKitGTK 6.0, such as Ubuntu 22.04 |
+
+WebKitGTK 4.1 and 6.0 are the same engine at the same release, with the same
+security fixes; the number is the API version, which follows the toolkit. GTK 3
+is in maintenance, and its Rust bindings (gtk3-rs, glib 0.18) are unmaintained,
+so GTK 4 is the default. `make webview` picks 4 where the GTK 4 development
+files are installed and 3 where only the GTK 3 ones are;
+`make webview
+LAUFEY_GTK=3` (CMake: `-DLAUFEY_GTK=3`) asks for one. The C ABI is
+the same for both, and so is what an app sees, except as listed below. The CEF
+backend is always GTK 3 (Chromium links it; the two can't share a process), and
+the Winit backend is GTK 4 (it needs no WebKitGTK, and GTK 4 itself is in every
+supported distribution).
+
+The shared code is in `#if LAUFEY_GTK4` blocks behind
+[`backend-common/include/laufey_gtk.h`](https://github.com/littledivy/laufey/tree/main/backend-common/include/laufey_gtk.h).
+Where GTK 4 is built differently it has files of its own: `menu_gtk4_linux.cc`
+(a `GMenuModel` in a `GtkPopoverMenuBar` / `GtkPopoverMenu` for GTK 3's
+`GtkMenu`) and `window_x11_gtk4_linux.cc` (what GTK 4 no longer wraps of X11).
+
+What differs in a GTK 4 build:
+
+- **Tray.** A tray icon is a `StatusNotifierItem` only. libappindicator is a GTK
+  3 library and is never loaded, so there is no AppIndicator fallback for an
+  XEmbed-only tray (such a session reports `trayHost: false` with the reason),
+  and `LAUFEY_TRAY_BACKEND=appindicator` does nothing. Every desktop that shows
+  tray icons today has a StatusNotifier host.
+- **Menus.** `menu_capabilities` leaves out `LAUFEY_MENU_CAP_ICONS`,
+  `LAUFEY_MENU_CAP_TOOLTIPS` and `LAUFEY_MENU_CAP_DESTRUCTIVE`: a GTK 4 menu is
+  a `GMenuModel`, which has no tooltip or destructive style, and GTK 4 draws no
+  icon beside a menu item's label. A separator is a section boundary (two in a
+  row draw one line). Items at the top level of the menu bar must be submenus,
+  as on macOS. Accelerators, checked items, context menus, the close callback
+  and `menu_snapshot` are unchanged.
+- **Window position, keep-above, sticky, the utility type, a maximum size.** GTK
+  4 has no API for these. On X11 laufey asks the X server and the window manager
+  itself (`_NET_WM_STATE`, `_NET_WM_WINDOW_TYPE`, `WM_NORMAL_HINTS`), so they
+  work as before: a position set before a window is shown goes to the window
+  manager as the user's (`USPosition`) when the window is first mapped, and a
+  state set before then is asked for right after the map. On Wayland they did
+  nothing in GTK 3 either, except the maximum size, which GDK 3 gave the
+  compositor: in a GTK 4 build a window resized past its maximum on Wayland is
+  put back to it afterwards.
+- **A window's work area and primary monitor** are known on X11 only (as GDK 4
+  knows them); on Wayland the work area is the whole monitor and the first
+  monitor is the primary one, as GDK 3's Wayland backend answered.
+- **`LAUFEY_APP_ICON`** is set as each window's `_NET_WM_ICON` on X11 (GTK 4
+  names window icons from the icon theme only). Wayland ignores it, as before.
+- **Double clicks.** GDK 4 has no double-click event: a press of the same button
+  within the desktop's double-click time and distance reports `click_count` 2
+  once (GTK 3 reported the second press twice, as 1 and as 2).
+- **File dialogs** without a portal use GTK 4's chooser, which has no
+  show-hidden or overwrite-confirmation switch: `LAUFEY_FILE_DIALOG_SHOW_HIDDEN`
+  and `LAUFEY_FILE_DIALOG_NO_OVERWRITE_CONFIRM` do nothing there (hidden files
+  are the user's Ctrl+H, and it always asks before replacing a file). With a
+  portal, the desktop's own dialog is used as before.
+- **Overlay layer surfaces** (`LAUFEY_WINDOW_FLAG_OVERLAY` on KWin and wlroots
+  compositors) use `libgtk4-layer-shell.so.0` instead of
+  `libgtk-layer-shell.so.0`. That library only works from ahead of
+  libwayland-client in the link order, so in a Wayland session where it is
+  installed the host starts itself once more with it in `LD_PRELOAD` (and takes
+  it out of the environment again, so nothing the app starts inherits it).
+  `LAUFEY_LAYER_SHELL=0` turns that off; without the library overlays are
+  ordinary windows, as on GNOME.
+- **The web process sandbox.** WebKitGTK 6.0 always runs web content in its
+  bubblewrap sandbox (4.1 leaves it off unless asked): `bwrap` and
+  `xdg-dbus-proxy` must be installed and unprivileged user namespaces allowed,
+  which a container or CI runner may not do (WebKit's own
+  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` is for those, never for a shipped
+  app).
+- **Shared-memory frames on X11** (above) are a GTK 3 measure: GTK 4 shows
+  WebKit's GPU buffers on X11 itself, and the host sets nothing.
+- **`GTK_MODULES`** is not read by GTK 4 (the `appmenu-gtk-module` filter is a
+  GTK 3 measure).
+
+Packaging a GTK 4 build: it needs `libwebkitgtk-6.0-4` and `libgtk-4-1` (Debian
+/ Ubuntu; Fedora: `webkitgtk6.0`, `gtk4`) where a GTK 3 build needs
+`libwebkit2gtk-4.1-0` and `libgtk-3-0`, plus `bubblewrap` and `xdg-dbus-proxy`
+for WebKit's sandbox (WebKitGTK's own packages recommend them).
+`libayatana-appindicator3-1` is no longer used; `libgtk4-layer-shell0`
+(optional) replaces `libgtk-layer-shell0`. An AppImage built against GTK 4 needs
+WebKitGTK 6.0 and GTK 4 on the host. A package for distributions without
+WebKitGTK 6.0 is the `LAUFEY_GTK=3` build, with the dependencies it has today.
+
 ## Display: Wayland or X11 (Linux)
 
 Each backend goes to the display that is there, never by `XDG_SESSION_TYPE`,

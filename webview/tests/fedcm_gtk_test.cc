@@ -18,9 +18,14 @@
 // - a cancel rejects NotAllowedError; an AbortSignal rejects AbortError and
 //   sends CANCEL; a page forging the glue's channel reaches nothing.
 
-#include <gtk/gtk.h>
 #include <libsoup/soup.h>
+
+#include "laufey_gtk.h"
+#if LAUFEY_GTK4
+#include <webkit/webkit.h>
+#else
 #include <webkit2/webkit2.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -298,10 +303,15 @@ void Load() {
 
 // The partition's cookies for the IdP: one sent cross-site, one not.
 void AddIdpCookies() {
+#if LAUFEY_GTK4
+  WebKitCookieManager* cm = webkit_network_session_get_cookie_manager(
+      webkit_web_view_get_network_session(g_view));
+#else
   WebKitWebsiteDataManager* data = webkit_web_context_get_website_data_manager(
       webkit_web_view_get_context(g_view));
   WebKitCookieManager* cm =
       webkit_website_data_manager_get_cookie_manager(data);
+#endif
   for (int i = 0; i < 2; i++) {
     SoupCookie* c = soup_cookie_new(i == 0 ? "idp_session" : "idp_lax",
                                     i == 0 ? "s1" : "x", "127.0.0.1", "/", -1);
@@ -338,9 +348,14 @@ void TestView(bool webauthn_first) {
   if (!webauthn_first)
     laufey_webauthn_gtk::Attach(g_view, ucm, 1, 0);
   g_signal_connect(g_view, "load-changed", G_CALLBACK(OnLoad), nullptr);
+#if LAUFEY_GTK4
+  GtkWidget* window = gtk_window_new();
+  gtk_window_set_default_size(GTK_WINDOW(window), 400, 300);
+#else
   GtkWidget* window = gtk_offscreen_window_new();
-  gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(g_view));
-  gtk_widget_show_all(window);
+#endif
+  laufey_gtk::SetWindowChild(window, GTK_WIDGET(g_view));
+  laufey_gtk::ShowAll(window);
   AddIdpCookies();
   Load();
   Js("document.body.dataset.idp = '" + g_idp + "'; return 'ok';");
@@ -411,7 +426,7 @@ void TestView(bool webauthn_first) {
   EXPECT(Js(kForge) == "nothing");
   EXPECT(g_requests.size() == before);
 
-  gtk_widget_destroy(window);
+  laufey_gtk::DestroyWindow(window);
   g_object_unref(ucm);
   g_view = nullptr;
 }
@@ -429,7 +444,9 @@ int main(int argc, char** argv) {
     std::printf("laufey_fedcm_gtk_test: skipped (no display)\n");
     return 0;
   }
-  gtk_init(&argc, &argv);
+  (void)argc;
+  (void)argv;
+  EXPECT(laufey_gtk::InitCheck());
   laufey_fedcm_gtk::AllowInsecureLoopbackForTesting(true);
   laufey_fedcm_gtk::SetHandler(OnFedcm, nullptr);
   laufey_webauthn_gtk::SetProvider(OnWebAuthn, nullptr, 0);

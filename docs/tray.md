@@ -97,13 +97,23 @@ submenus, disabled and checked items, icons). The Layer-1 observer
 (`scripts/native-e2e-run.sh <backend> --layer1`) reads it like a host and calls
 `Activate`, `SecondaryActivate` and `ContextMenu`.
 
-On Linux, the CEF and WebView backends load the appindicator library at runtime
-— `libayatana-appindicator3.so.1` first, falling back to the legacy
-`libappindicator3.so.1`. If neither is installed, tray creation returns id `0`
-and all tray calls are no-ops; the rest of the application is unaffected. If you
-package an application that uses a tray icon as a `.deb`/`.rpm`, declare a
-dependency on the distro's Ayatana runtime package (Debian/Ubuntu:
-`libayatana-appindicator3-1`; Fedora: `libayatana-appindicator-gtk3`).
+On Linux, the CEF backend and a GTK 3 build of the WebView backend load the
+appindicator library at runtime for a session with only an XEmbed tray (or
+`LAUFEY_TRAY_BACKEND=appindicator`) — `libayatana-appindicator3.so.1` first,
+falling back to the legacy `libappindicator3.so.1`. If neither is installed,
+tray creation there returns id `0` and all tray calls are no-ops; the rest of
+the application is unaffected. If you package such an application with a tray
+icon as a `.deb`/`.rpm`, declare a dependency on the distro's Ayatana runtime
+package (Debian/Ubuntu: `libayatana-appindicator3-1`; Fedora:
+`libayatana-appindicator-gtk3`).
+
+A GTK 4 build of the WebView backend (the default, see
+[backends.md](backends.md#gtk-4-and-gtk-3-builds-linux)) and the Winit backend
+have no AppIndicator path: libappindicator is a GTK 3 library. Their tray is the
+StatusNotifierItem alone, needs no library, and an XEmbed-only tray is not a
+host for it (`"trayHost": false`, with the reason). On Winit a tray menu's role
+items (`quit`, `copy`, …) are left out on Linux: there is no toolkit menu to
+perform them.
 
 The session must also have a tray host for the icon to show: a StatusNotifier
 watcher (`org.kde.StatusNotifierWatcher` on the session bus; Plasma, Cinnamon,

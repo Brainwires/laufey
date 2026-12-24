@@ -145,8 +145,22 @@ define install_webauthn
 $(if $(filter linux,$(HOST_OS)),@if [ -f $(WEBAUTHN_LIB) ]; then cp $(WEBAUTHN_LIB) $(1)/; fi)
 endef
 
-webview: check-deps webauthn-linux ## Build the webview backend
+# Linux: the GTK the webview backend is built against. LAUFEY_GTK=4 is GTK 4
+# + WebKitGTK 6.0 (webkitgtk-6.0), LAUFEY_GTK=3 is GTK 3 + WebKitGTK 4.1
+# (webkit2gtk-4.1: the same engine on the older toolkit, for distributions
+# without WebKitGTK 6.0, such as Ubuntu 22.04). Unset, it is 4 wherever the
+# GTK 4 development files are installed and 3 where only the GTK 3 ones are
+# (CMake's own default is 4). docs/building.md.
+ifeq ($(HOST_OS),linux)
+  ifeq ($(LAUFEY_GTK),)
+    LAUFEY_GTK := $(shell pkg-config --exists webkitgtk-6.0 gtk4 2>/dev/null && echo 4 || \
+      (pkg-config --exists webkit2gtk-4.1 gtk+-3.0 2>/dev/null && echo 3 || echo 4))
+  endif
+endif
+
+webview: check-deps webauthn-linux ## Build the webview backend (Linux: LAUFEY_GTK=4|3)
 	cmake -G Ninja -B webview/build -S webview -DCMAKE_BUILD_TYPE=Release \
+		$(if $(LAUFEY_GTK),-DLAUFEY_GTK=$(LAUFEY_GTK)) \
 		$(if $(WEBVIEW2_ROOT),-DWEBVIEW2_ROOT=$(WEBVIEW2_ROOT))
 	ninja -C webview/build
 	$(call install_webauthn,webview/build)

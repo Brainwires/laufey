@@ -13,12 +13,141 @@
 // pixels) once it is mapped, then "pressed <button>", "drag-begin" and
 // "drag-end" as the drag goes, and exits after a drag or after 60 seconds.
 
-#include <gtk/gtk.h>
+#include "laufey_gtk.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#if LAUFEY_GTK4
+
+// GTK 4: a GtkDragSource offering the files as a GdkFileList (which GDK
+// serves as text/uri-list), on a window placed through the X server
+// (laufey_window.h; GTK 4 has no gtk_window_move).
+
+#include "laufey_window.h"
+
+namespace {
+
+std::vector<std::string> g_paths;
+GMainLoop* g_loop = nullptr;
+
+GdkContentProvider* OnPrepare(GtkDragSource*, double, double, gpointer) {
+  GSList* files = nullptr;
+  for (auto& p : g_paths)
+    files = g_slist_prepend(files, g_file_new_for_path(p.c_str()));
+  files = g_slist_reverse(files);
+  GdkFileList* list = gdk_file_list_new_from_list(files);
+  g_slist_free_full(files, g_object_unref);
+  GdkContentProvider* content =
+      gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST, list);
+  g_boxed_free(GDK_TYPE_FILE_LIST, list);
+  return content;
+}
+
+gboolean OnButtonEvent(GtkEventControllerLegacy*, GdkEvent* event, gpointer) {
+  if (gdk_event_get_event_type(event) == GDK_BUTTON_PRESS) {
+    std::printf("pressed %u\n", gdk_button_event_get_button(event));
+    std::fflush(stdout);
+  }
+  return FALSE;
+}
+
+void OnDragBegin(GtkDragSource*, GdkDrag*, gpointer) {
+  std::printf("drag-begin\n");
+  std::fflush(stdout);
+}
+
+void OnDragEnd(GtkDragSource*, GdkDrag*, gboolean, gpointer) {
+  std::printf("drag-end\n");
+  std::fflush(stdout);
+  // Let the XDND finish handshake complete before going away.
+  g_timeout_add(
+      500,
+      [](gpointer) -> gboolean {
+        g_main_loop_quit(g_loop);
+        return G_SOURCE_REMOVE;
+      },
+      nullptr);
+}
+
+gboolean ReportReady(gpointer data) {
+  GtkWidget* window = static_cast<GtkWidget*>(data);
+  GdkSurface* surface = laufey_gtk::SurfaceOf(window);
+  int x = 0, y = 0;
+  if (!surface || !gtk_widget_get_mapped(window) ||
+      !laufey_common::X11GetClientPosition(window, &x, &y))
+    return G_SOURCE_CONTINUE;
+  // Once the window manager has put it where it was asked to go.
+  static int waited = 0;
+  int want_x = 0, want_y = 0;
+  if (laufey_common::X11WantedPosition(window, &want_x, &want_y) &&
+      (std::abs(x - want_x) > 64 || std::abs(y - want_y) > 64) &&
+      ++waited < 40)
+    return G_SOURCE_CONTINUE;
+  int scale = gdk_surface_get_scale_factor(surface);
+  std::printf("ready %d %d %d %d\n", x * scale, y * scale,
+              gdk_surface_get_width(surface) * scale,
+              gdk_surface_get_height(surface) * scale);
+  std::fflush(stdout);
+  return G_SOURCE_REMOVE;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  gtk_init();
+  if (argc < 4) {
+    std::fprintf(stderr, "usage: %s <x> <y> <path>...\n", argv[0]);
+    return 2;
+  }
+  for (int i = 3; i < argc; ++i) {
+    if (!g_path_is_absolute(argv[i])) {
+      std::fprintf(stderr, "not an absolute path: %s\n", argv[i]);
+      return 2;
+    }
+    g_paths.push_back(argv[i]);
+  }
+  g_loop = g_main_loop_new(nullptr, FALSE);
+
+  GtkWidget* window = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(window), "laufey-xdnd-source");
+  gtk_window_set_default_size(GTK_WINDOW(window), 160, 120);
+  laufey_common::X11MoveToplevel(window, std::atoi(argv[1]),
+                                 std::atoi(argv[2]));
+  g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer) {
+                     g_main_loop_quit(g_loop);
+                   }),
+                   nullptr);
+
+  GtkWidget* label = gtk_label_new("drag me");
+  gtk_window_set_child(GTK_WINDOW(window), label);
+  GtkDragSource* source = gtk_drag_source_new();
+  gtk_drag_source_set_actions(source, GDK_ACTION_COPY);
+  g_signal_connect(source, "prepare", G_CALLBACK(OnPrepare), nullptr);
+  g_signal_connect(source, "drag-begin", G_CALLBACK(OnDragBegin), nullptr);
+  g_signal_connect(source, "drag-end", G_CALLBACK(OnDragEnd), nullptr);
+  gtk_widget_add_controller(label, GTK_EVENT_CONTROLLER(source));
+  GtkEventController* buttons = gtk_event_controller_legacy_new();
+  gtk_event_controller_set_propagation_phase(buttons, GTK_PHASE_CAPTURE);
+  g_signal_connect(buttons, "event", G_CALLBACK(OnButtonEvent), nullptr);
+  gtk_widget_add_controller(window, buttons);
+
+  gtk_window_present(GTK_WINDOW(window));
+  g_timeout_add(50, ReportReady, window);
+  g_timeout_add_seconds(
+      60,
+      [](gpointer) -> gboolean {
+        g_main_loop_quit(g_loop);
+        return G_SOURCE_REMOVE;
+      },
+      nullptr);
+  g_main_loop_run(g_loop);
+  return 0;
+}
+
+#else  // GTK 3
 
 namespace {
 
@@ -119,3 +248,5 @@ int main(int argc, char** argv) {
   gtk_main();
   return 0;
 }
+
+#endif  // LAUFEY_GTK4

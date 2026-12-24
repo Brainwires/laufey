@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -179,19 +180,28 @@ int RequestedExitCode();
 #endif
 
 #if defined(__linux__)
-// --- Linux, GTK3 (window_linux.cc). GTK thread. -----------------------------
+// --- Linux, GTK 3 and GTK 4 (window_linux.cc). GTK thread. ------------------
 
 // `gtk_window` is a GtkWindow*.
-// A vertical GtkBox (a GtkWidget*) for a window's content whose natural size
-// is its minimum size. WebKitWebView's natural height is its page's content
-// height, and GTK3 sizes a non-resizable window to its natural size, so a page
+// A vertical box (a GtkWidget*: a GtkBox in GTK 3, a widget with a column
+// layout of its own in GTK 4; fill it with laufey_gtk::BoxAppend /
+// BoxPrepend / BoxRemove) for a window's content whose natural size is its
+// minimum size. WebKitWebView's natural height is its page's content
+// height, and GTK sizes a non-resizable window to its natural size, so a page
 // taller than the window grew it (a 360x480 tray panel opened 360x504); in this
 // box the window keeps the size it is given.
 void* LinuxNewContentBox();
+// GTK 4 only (GTK 3 reports sizes with "configure-event"): `on_size` runs
+// with the box's width and height each time GTK allocates it, which is the
+// window's content size (laufey_gtk::WindowContentSize). One callback per
+// box; it is dropped with the box.
+void LinuxContentBoxOnSize(void* content_box,
+                           std::function<void(int, int)> on_size);
 // Resizes the window's content to w x h. The default size moves with it:
 // GTK3 holds a non-resizable window at max(default size, requested size) and
 // drops gtk_window_resize, so a window created at 800x600 stayed that size
 // once it was made non-resizable, whatever size was asked for afterwards.
+// (GTK 4 has only the default size, which resizes a window on screen too.)
 void LinuxResizeWindow(void* gtk_window, int width, int height);
 // gtk_window_set_resizable, keeping the window's current size when it stops
 // being resizable (else it snaps to its default size).
@@ -214,6 +224,65 @@ void LinuxWatchFramelessDecorations(void* gtk_window);
 std::string LinuxGtkModulesForDisplay(const char* gtk_modules,
                                       const char* wayland_display,
                                       const char* gdk_backend);
+
+// --- Linux, GTK 4 on X11 (window_x11_gtk4_linux.cc). GTK thread. ------------
+//
+// GTK 4 has no gtk_window_get_position, gtk_window_move or
+// gtk_window_set_keep_above, no "configure-event" position, no window type
+// hints and no maximum size: these ask the X server instead, over GDK's own
+// connection. Each takes a GtkWindow*, works in GDK's units (X pixels over
+// the scale factor), and answers false on a display that isn't X11 (Wayland
+// has none of this, in GTK 3 either) or, for the getters, for a window that
+// isn't realized. Only in a GTK 4 build.
+
+// Whether the window is realized on an X11 display, and its X window (0).
+bool X11IsToplevel(void* gtk_window);
+unsigned long X11ToplevelXid(void* gtk_window);
+// The window manager's frame around the window (what GTK 3's
+// gdk_window_get_frame_extents answered); the outputs may be NULL.
+bool X11GetFrameRect(void* gtk_window, int* x, int* y, int* width, int* height);
+// The frame's top-left corner (gtk_window_get_position).
+bool X11GetFramePosition(void* gtk_window, int* x, int* y);
+// The client window's top-left corner on the screen (gdk_window_get_origin).
+bool X11GetClientPosition(void* gtk_window, int* x, int* y);
+// gtk_window_move. For a window that isn't on screen yet the position is
+// remembered and requested as soon as it is mapped (and each time after).
+bool X11MoveToplevel(void* gtk_window, int x, int y);
+// The position last given to X11MoveToplevel, if any.
+bool X11WantedPosition(void* gtk_window, int* x, int* y);
+// _NET_WM_STATE_ABOVE / _NET_WM_STATE_STICKY (gtk_window_set_keep_above,
+// gtk_window_stick): requested now when mapped, and each time it is mapped.
+bool X11SetKeepAbove(void* gtk_window, bool above);
+bool X11IsKeepAbove(void* gtk_window);
+bool X11SetSticky(void* gtk_window, bool sticky);
+// The skip-taskbar and skip-pager hints (kept for a window that isn't
+// realized yet), and the urgency hint (realized windows only).
+bool X11SetSkipTaskbar(void* gtk_window, bool skip);
+bool X11SetUrgent(void* gtk_window, bool urgent);
+// A utility window that takes no focus when it maps (GTK 3's
+// GDK_WINDOW_TYPE_HINT_UTILITY and gtk_window_set_focus_on_map(FALSE)).
+// Realized, before it is mapped.
+bool X11SetUtilityWindow(void* gtk_window);
+// The largest content size the window manager lets the user give the window
+// (0: no limit on that axis). GDK 4 writes WM_NORMAL_HINTS without a maximum
+// at every layout; the maximum is put back each time.
+bool X11SetMaxSize(void* gtk_window, int max_width, int max_height);
+// `moved` runs with the frame's position each time it changes.
+void X11WatchToplevelMoves(void* gtk_window,
+                           std::function<void(int, int)> moved);
+// A GdkMonitor*'s work area (the monitor less the desktop's panels) and
+// whether it is the primary one: GDK 4 knows both only on X11 (false
+// elsewhere, and for a work area the window manager doesn't publish).
+bool X11MonitorWorkarea(void* gdk_monitor, int* x, int* y, int* width,
+                        int* height);
+bool X11MonitorIsPrimary(void* gdk_monitor);
+// GTK 3's gtk_window_set_default_icon_from_file (GTK 4 names icons from the
+// icon theme only): reads the image, and X11ApplyDefaultIcon gives a
+// realized window its pixels (_NET_WM_ICON). False with `*error` set when
+// the file can't be read. Wayland shows the icon of the app id's desktop
+// entry, whatever a client sets.
+bool X11SetDefaultIconFromFile(const char* path, std::string* error);
+void X11ApplyDefaultIcon(void* gtk_window);
 #endif
 
 #if defined(__APPLE__)

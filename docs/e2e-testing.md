@@ -371,9 +371,10 @@ On Linux, both native-chrome implementations expose the tray over the
 freedesktop **StatusNotifierItem** spec and the menu over
 **`com.canonical.dbusmenu`**:
 
-- CEF/WebView: appindicator, dlopened at runtime — Ayatana or legacy
-  (`backend-common/src/tray_linux.cc`).
-- Winit: the `tray-icon` crate's internal StatusNotifier logic.
+- CEF/WebView: laufey's own StatusNotifierItem
+  (`backend-common/src/tray_sni_linux.cc`), or, in a GTK 3 build, appindicator,
+  dlopened at runtime — Ayatana or legacy (`backend-common/src/tray_linux.cc`).
+- Winit: the `tray-icon` crate's `ksni` StatusNotifierItem backend.
 
 So a **single D-Bus driver validates both**. The driver _is_ the desktop shell:
 it owns `org.kde.StatusNotifierWatcher` (with

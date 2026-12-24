@@ -15,7 +15,7 @@
 // for the anchor window when it is a GTK one (WebKitGTK).
 
 #include <dlfcn.h>
-#include <gtk/gtk.h>
+#include "laufey_gtk.h"
 #include <unistd.h>
 
 #include <algorithm>
@@ -435,7 +435,7 @@ void ClosePinDialog(LinuxCeremony* lc) {
   if (lc->pin_dialog) {
     GtkWidget* d = lc->pin_dialog;
     lc->pin_dialog = nullptr;
-    gtk_widget_destroy(d);
+    laufey_gtk::DestroyWindow(d);
   }
   AnswerPin(lc, nullptr);
 }
@@ -446,7 +446,7 @@ void CloseDialogs(LinuxCeremony* lc) {
   if (lc->status_dialog) {
     GtkWidget* d = lc->status_dialog;
     lc->status_dialog = nullptr;
-    gtk_widget_destroy(d);
+    laufey_gtk::DestroyWindow(d);
   }
 }
 
@@ -488,7 +488,7 @@ void ShowStatus(LinuxCeremony* lc, uint32_t status) {
     g_signal_connect(d, "response", G_CALLBACK(OnStatusResponse), lc);
     g_signal_connect(d, "destroy", G_CALLBACK(OnDialogDestroyed), lc);
     lc->status_dialog = d;
-    gtk_widget_show_all(d);
+    laufey_gtk::ShowAll(d);
   } else {
     g_object_set(lc->status_dialog, "text", StatusText(status), nullptr);
   }
@@ -500,17 +500,17 @@ void OnPinResponse(GtkDialog* dialog, gint response, gpointer data) {
     return;
   GtkWidget* entry = GTK_WIDGET(g_object_get_data(G_OBJECT(dialog), "entry"));
   if (response == GTK_RESPONSE_OK && entry) {
-    std::string pin = gtk_entry_get_text(GTK_ENTRY(entry));
+    std::string pin = laufey_gtk::EntryText(entry);
     AnswerPin(lc, pin.c_str());
     // Not kept: the entry and our copy are wiped.
     std::fill(pin.begin(), pin.end(), '\0');
-    gtk_entry_set_text(GTK_ENTRY(entry), "");
+    laufey_gtk::SetEntryText(entry, "");
   } else {
     AnswerPin(lc, nullptr);
   }
   GtkWidget* d = lc->pin_dialog;
   lc->pin_dialog = nullptr;
-  gtk_widget_destroy(d);
+  laufey_gtk::DestroyWindow(d);
 }
 
 void ShowPin(LinuxCeremony* lc, int32_t attempts_left) {
@@ -524,7 +524,14 @@ void ShowPin(LinuxCeremony* lc, int32_t attempts_left) {
       GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, nullptr);
   gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
   GtkWidget* box = gtk_dialog_get_content_area(GTK_DIALOG(d));
+#if LAUFEY_GTK4
+  gtk_widget_set_margin_start(box, 12);
+  gtk_widget_set_margin_end(box, 12);
+  gtk_widget_set_margin_top(box, 12);
+  gtk_widget_set_margin_bottom(box, 12);
+#else
   gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+#endif
   gtk_box_set_spacing(GTK_BOX(box), 8);
   std::string label = lc->pin_retry ? "The PIN was wrong. Enter your security "
                                       "key's PIN"
@@ -533,17 +540,17 @@ void ShowPin(LinuxCeremony* lc, int32_t attempts_left) {
     label += " (" + std::to_string(attempts_left) + " attempts left)";
   label += "\nfor " + lc->rp_id;
   lc->pin_retry = false;
-  gtk_container_add(GTK_CONTAINER(box), gtk_label_new(label.c_str()));
+  laufey_gtk::BoxAdd(box, gtk_label_new(label.c_str()));
   GtkWidget* entry = gtk_entry_new();
   gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
   gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PIN);
   gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
-  gtk_container_add(GTK_CONTAINER(box), entry);
+  laufey_gtk::BoxAdd(box, entry);
   g_object_set_data(G_OBJECT(d), "entry", entry);
   g_signal_connect(d, "response", G_CALLBACK(OnPinResponse), lc);
   g_signal_connect(d, "destroy", G_CALLBACK(OnDialogDestroyed), lc);
   lc->pin_dialog = d;
-  gtk_widget_show_all(d);
+  laufey_gtk::ShowAll(d);
 }
 
 // --- The library's callbacks (its thread)

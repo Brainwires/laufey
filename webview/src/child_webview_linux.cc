@@ -50,12 +50,18 @@
 #include <cairo.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib/gstdio.h>
-#include <gtk/gtk.h>
-#include <gtk/gtkunixprint.h>
 #include <libsoup/soup.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// GTK 4 + WebKitGTK 6.0, or GTK 3 + webkit2gtk-4.1 (laufey_gtk.h).
+#include "laufey_gtk.h"
+#include <gtk/gtkunixprint.h>
+#if LAUFEY_GTK4
+#include <webkit/webkit.h>
+#else
 #include <webkit2/webkit2.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -325,9 +331,27 @@ void ApplyGpcTo(ChildView* v) {
   }
 }
 
-void ApplyCookiePolicyToContext(WebKitWebContext* ctx, bool block_3p) {
+// What holds a partition's data: a WebKitWebContext over its own website
+// data manager in WebKitGTK 4.1, a WebKitNetworkSession in 6.0 (which moved
+// the data, cookies and downloads there from the context).
+#if LAUFEY_GTK4
+typedef WebKitNetworkSession LaufeyPartitionStore;
+#else
+typedef WebKitWebContext LaufeyPartitionStore;
+#endif
+
+void ApplyCookiePolicyToContext(LaufeyPartitionStore* ctx, bool block_3p) {
   if (!ctx)
     return;
+#if LAUFEY_GTK4
+  WebKitCookieManager* cm = webkit_network_session_get_cookie_manager(ctx);
+  if (cm) {
+    webkit_cookie_manager_set_accept_policy(
+        cm, block_3p ? WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY
+                     : WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
+  }
+  webkit_network_session_set_itp_enabled(ctx, block_3p ? TRUE : FALSE);
+#else
   WebKitWebsiteDataManager* mgr =
       webkit_web_context_get_website_data_manager(ctx);
   if (!mgr)
@@ -340,6 +364,7 @@ void ApplyCookiePolicyToContext(WebKitWebContext* ctx, bool block_3p) {
   }
 #if WEBKIT_CHECK_VERSION(2, 30, 0)
   webkit_website_data_manager_set_itp_enabled(mgr, block_3p ? TRUE : FALSE);
+#endif
 #endif
 }
 
@@ -502,9 +527,16 @@ const char* LoadErrorCode(const GError* error) {
         return "failed";
     }
   }
+#if LAUFEY_GTK4
+  // (WebKitGTK 6.0 has no plugins; the media player's is the same case.)
+  if (error->domain == WEBKIT_MEDIA_ERROR &&
+      error->code == WEBKIT_MEDIA_ERROR_WILL_HANDLE_LOAD)
+    return nullptr;
+#else
   if (error->domain == WEBKIT_PLUGIN_ERROR &&
       error->code == WEBKIT_PLUGIN_ERROR_WILL_HANDLE_LOAD)
     return nullptr;
+#endif
   // libsoup's (GIO's) own errors keep their domains.
   if (error->domain == G_RESOLVER_ERROR)
     return "dns";
@@ -536,14 +568,15 @@ const char* LoadErrorCode(const GError* error) {
 // --- Partitions
 // ---------------------------------------------------------------
 
-void OnDownloadStarted(WebKitWebContext* context, WebKitDownload* download,
+// "download-started" of a partition's context (4.1) / network session (6.0).
+void OnDownloadStarted(gpointer context, WebKitDownload* download,
                        gpointer data);
 
 // Contexts by partition name: one WebKitWebContext (over its own website
 // data manager) per name, so views with the same partition share cookies and
 // storage. Kept for the life of the process.
-std::map<std::string, WebKitWebContext*>& Contexts() {
-  static auto* contexts = new std::map<std::string, WebKitWebContext*>();
+std::map<std::string, LaufeyPartitionStore*>& Contexts() {
+  static auto* contexts = new std::map<std::string, LaufeyPartitionStore*>();
   return *contexts;
 }
 
@@ -553,49 +586,80 @@ bool HasPersistentRoot() {
   return !laufey_common::AppDataDir().empty();
 }
 
-WebKitWebsiteDataManager* PersistentManager(const std::string& partition) {
+// The data and cache directories of a persistent partition, created; false
+// when there is no root or they can't be made (the partition is then kept in
+// memory).
+bool PartitionDirs(const std::string& partition, std::string* data_dir,
+                   std::string* cache_dir) {
   if (!HasPersistentRoot())
-    return nullptr;
+    return false;
   std::string root = laufey_common::AppDataSubdir("WebViews");
   if (root.empty())
-    return nullptr;
+    return false;
   std::string dir =
       laufey_common::JoinPath(root, laufey_common::PartitionDirName(partition));
-  std::string data_dir = laufey_common::JoinPath(dir, "data");
-  std::string cache_dir = laufey_common::JoinPath(dir, "cache");
-  if (!laufey_common::EnsureDirectory(data_dir) ||
-      !laufey_common::EnsureDirectory(cache_dir)) {
+  *data_dir = laufey_common::JoinPath(dir, "data");
+  *cache_dir = laufey_common::JoinPath(dir, "cache");
+  if (!laufey_common::EnsureDirectory(*data_dir) ||
+      !laufey_common::EnsureDirectory(*cache_dir)) {
     g_warning(
         "laufey: could not create the web view partition directory "
         "\"%s\"; the partition is kept in memory",
         dir.c_str());
-    return nullptr;
+    return false;
   }
-  WebKitWebsiteDataManager* manager = webkit_website_data_manager_new(
-      "base-data-directory", data_dir.c_str(), "base-cache-directory",
-      cache_dir.c_str(), nullptr);
-  std::string cookies = laufey_common::JoinPath(data_dir, "cookies.sqlite");
-  webkit_cookie_manager_set_persistent_storage(
-      webkit_website_data_manager_get_cookie_manager(manager), cookies.c_str(),
-      WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
-  return manager;
+  return true;
 }
 
-WebKitWebContext* ContextFor(const std::string& partition) {
+#if LAUFEY_GTK4
+// The web context of every child view: not the default one, on which the
+// app's URI schemes are registered (a child view's page must not reach
+// them), and with no web extension. One serves all partitions: in
+// WebKitGTK 6.0 the data is the network session's.
+WebKitWebContext* ChildWebContext() {
+  static WebKitWebContext* context = webkit_web_context_new();
+  return context;
+}
+#endif
+
+LaufeyPartitionStore* ContextFor(const std::string& partition) {
   auto it = Contexts().find(partition);
   if (it != Contexts().end())
     return it->second;
+  std::string data_dir, cache_dir;
+  bool persistent = !laufey_common::IsEphemeralPartition(partition) &&
+                    PartitionDirs(partition, &data_dir, &cache_dir);
+  std::string cookies = laufey_common::JoinPath(data_dir, "cookies.sqlite");
+#if LAUFEY_GTK4
+  WebKitNetworkSession* context =
+      persistent
+          ? webkit_network_session_new(data_dir.c_str(), cache_dir.c_str())
+          : webkit_network_session_new_ephemeral();
+  if (persistent) {
+    webkit_cookie_manager_set_persistent_storage(
+        webkit_network_session_get_cookie_manager(context), cookies.c_str(),
+        WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+  }
+#else
   WebKitWebsiteDataManager* manager = nullptr;
-  if (!laufey_common::IsEphemeralPartition(partition))
-    manager = PersistentManager(partition);
-  if (!manager)
+  if (persistent) {
+    manager = webkit_website_data_manager_new(
+        "base-data-directory", data_dir.c_str(), "base-cache-directory",
+        cache_dir.c_str(), nullptr);
+    webkit_cookie_manager_set_persistent_storage(
+        webkit_website_data_manager_get_cookie_manager(manager),
+        cookies.c_str(), WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+  } else {
     manager = webkit_website_data_manager_new_ephemeral();
+  }
   WebKitWebContext* context =
       webkit_web_context_new_with_website_data_manager(manager);
   g_object_unref(manager);  // the context keeps its own reference
-  // Guarantee per-view web process isolation (WebKitGTK 2.40+ default).
+  // Guarantee per-view web process isolation (WebKitGTK 2.40+ default;
+  // WebKitGTK 6.0 has only this model and removed the setter).
   webkit_web_context_set_process_model(
       context, WEBKIT_PROCESS_MODEL_MULTIPLE_SECONDARY_PROCESSES);
+#endif
   auto pit = PartitionPrivacy().find(partition);
   if (pit != PartitionPrivacy().end())
     ApplyCookiePolicyToContext(context, pit->second.block_third_party_cookies);
@@ -893,12 +957,18 @@ gboolean OnGetChildPosition(GtkOverlay* overlay, GtkWidget* widget,
   // GTK wants a size request before an allocation.
   GtkRequisition min;
   gtk_widget_get_preferred_size(widget, &min, nullptr);
+  (void)data;
   if (v->options.popup_window) {
     // A popup's view fills its window's page.
     allocation->x = 0;
     allocation->y = 0;
+#if LAUFEY_GTK4
+    allocation->width = gtk_widget_get_width(GTK_WIDGET(overlay));
+    allocation->height = gtk_widget_get_height(GTK_WIDGET(overlay));
+#else
     allocation->width = gtk_widget_get_allocated_width(GTK_WIDGET(overlay));
     allocation->height = gtk_widget_get_allocated_height(GTK_WIDGET(overlay));
+#endif
     return TRUE;
   }
   allocation->x = ClampCoordinate(v->bounds.x, -kMaxCoordinate);
@@ -942,7 +1012,12 @@ void ReturnFocusToPage(ChildView* v, const char* reason) {
     return;
   uint32_t id = v->id;
   v->focus_reason = reason;
-  if (GtkWidget* page = gtk_bin_get_child(GTK_BIN(v->overlay)))
+#if LAUFEY_GTK4
+  GtkWidget* page = gtk_overlay_get_child(GTK_OVERLAY(v->overlay));
+#else
+  GtkWidget* page = gtk_bin_get_child(GTK_BIN(v->overlay));
+#endif
+  if (page)
     gtk_widget_grab_focus(page);
   if (ChildView* still = Find(id)) {
     if (still->focused)
@@ -1067,9 +1142,17 @@ void FreeSaveChooser(gpointer data, GClosure*) {
 void OnSaveChooserResponse(GtkNativeDialog* dialog, gint response,
                            gpointer data) {
   auto* chooser = static_cast<SaveChooser*>(data);
-  gchar* path = response == GTK_RESPONSE_ACCEPT
-                    ? gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog))
-                    : nullptr;
+  gchar* path = nullptr;
+  if (response == GTK_RESPONSE_ACCEPT) {
+#if LAUFEY_GTK4
+    if (GFile* file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dialog))) {
+      path = g_file_get_path(file);
+      g_object_unref(file);
+    }
+#else
+    path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+#endif
+  }
   std::string chosen = Str(path);
   g_free(path);
   std::function<void(std::string)> done = std::move(chooser->done);
@@ -1086,14 +1169,16 @@ void OnSaveChooserResponse(GtkNativeDialog* dialog, gint response,
 GtkFileChooserNative* ShowSaveChooser(GtkWidget* anchor,
                                       const std::string& suggested,
                                       std::function<void(std::string)> done) {
-  GtkWidget* toplevel = anchor ? gtk_widget_get_toplevel(anchor) : nullptr;
-  GtkWindow* parent = toplevel && gtk_widget_is_toplevel(toplevel)
-                          ? GTK_WINDOW(toplevel)
-                          : nullptr;
+  GtkWidget* toplevel = laufey_gtk::ToplevelOf(anchor);
+  GtkWindow* parent =
+      toplevel && GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
   GtkFileChooserNative* chooser = gtk_file_chooser_native_new(
       nullptr, parent, GTK_FILE_CHOOSER_ACTION_SAVE, nullptr, nullptr);
+#if !LAUFEY_GTK4
+  // (GTK 4's chooser always asks.)
   gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(chooser),
                                                  TRUE);
+#endif
   gtk_file_chooser_set_current_name(
       GTK_FILE_CHOOSER(chooser),
       suggested.empty() ? "download" : suggested.c_str());
@@ -1428,7 +1513,7 @@ void CancelAppDownloadsOf(uint32_t) {}
 // Every download of a web view's context: a response the view could not
 // show that "ask" or "app" let through (webkit_policy_decision_download), or
 // an <a download> link, which WebKit turns into a download on its own.
-void OnDownloadStarted(WebKitWebContext* context, WebKitDownload* download,
+void OnDownloadStarted(gpointer context, WebKitDownload* download,
                        gpointer data) {
   WebKitWebView* web_view = webkit_download_get_web_view(download);
   ChildView* v = web_view ? FindByWidget(GTK_WIDGET(web_view)) : nullptr;
@@ -1523,7 +1608,7 @@ void OnPermissionResponse(GtkDialog* dialog, gint response, gpointer) {
     else
       webkit_permission_request_deny(ask->request);
   }
-  gtk_widget_destroy(GTK_WIDGET(dialog));
+  laufey_gtk::DestroyWindow(GTK_WIDGET(dialog));
 }
 
 void OnPermissionDialogDestroy(GtkWidget* dialog, gpointer data) {
@@ -1653,10 +1738,9 @@ gboolean OnPermissionRequest(WebKitWebView* web_view,
     webkit_permission_request_deny(request);
     return TRUE;
   }
-  GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(web_view));
-  GtkWindow* parent = toplevel && gtk_widget_is_toplevel(toplevel)
-                          ? GTK_WINDOW(toplevel)
-                          : nullptr;
+  GtkWidget* toplevel = laufey_gtk::ToplevelOf(GTK_WIDGET(web_view));
+  GtkWindow* parent =
+      toplevel && GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
   GtkWidget* dialog = gtk_message_dialog_new(
       parent, GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION,
       GTK_BUTTONS_NONE, "%s wants to use %s", origin.c_str(), what);
@@ -1674,7 +1758,7 @@ gboolean OnPermissionRequest(WebKitWebView* web_view,
   g_signal_connect(dialog, "destroy", G_CALLBACK(OnPermissionDialogDestroy),
                    IdData(v->id));
   v->dialogs.push_back(dialog);
-  gtk_widget_show(dialog);
+  gtk_widget_set_visible(dialog, TRUE);
   return TRUE;
 }
 
@@ -1983,6 +2067,153 @@ void OnBackForwardChanged(WebKitBackForwardList* list,
   ScheduleUrlEvent(DataId(data));
 }
 
+bool StateHas(guint state, guint mask) {
+  return (state & mask) != 0;
+}
+
+laufey_common::WebViewKeyFields KeyFields(const KeyPress& event, bool repeat,
+                                          bool forwarded) {
+  laufey_common::WebViewKeyFields f;
+  f.key = laufey_common::GdkKeyvalToKey(event.keyval);
+  f.code = laufey_common::GdkKeycodeToCode(event.keycode);
+  f.shift_key = StateHas(event.state, GDK_SHIFT_MASK);
+  f.ctrl_key = StateHas(event.state, GDK_CONTROL_MASK);
+#if LAUFEY_GTK4
+  f.alt_key = StateHas(event.state, GDK_ALT_MASK);
+  f.meta_key = StateHas(event.state, GDK_META_MASK | GDK_SUPER_MASK);
+#else
+  f.alt_key = StateHas(event.state, GDK_MOD1_MASK);
+  f.meta_key = StateHas(event.state, GDK_MOD4_MASK | GDK_SUPER_MASK);
+#endif
+  f.repeat = repeat;
+  f.forwarded = forwarded;
+  return f;
+}
+
+// Before WebKit's handler (the window's accelerators already had the key):
+// "forwardKeys", or WebKit's re-send of a keydown the page did not handle
+// (the same event again, with the same time). True: the key is consumed.
+bool HandleKeyPress(ChildView* v, const KeyPress& event) {
+  if (v->key_seen && event.time == v->key_time &&
+      event.keyval == v->key_keyval && event.keycode == v->key_keycode &&
+      event.state == v->key_state) {
+    if (!v->key_reported) {
+      v->key_reported = true;
+      Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY,
+           laufey_common::WebViewKeyJson(
+               KeyFields(event, v->key_repeat, false)));
+    }
+    return false;
+  }
+  bool repeat = v->held_keycode == event.keycode;
+  v->held_keycode = event.keycode;
+  v->key_seen = true;
+  v->key_reported = false;
+  v->key_time = event.time;
+  v->key_keyval = event.keyval;
+  v->key_keycode = event.keycode;
+  v->key_state = event.state;
+  v->key_repeat = repeat;
+  laufey_common::WebViewKeyFields f = KeyFields(event, repeat, true);
+  if (!laufey_common::WebViewKeyMatches(v->options.forward_keys, f.code,
+                                        f.alt_key, f.ctrl_key, f.meta_key,
+                                        f.shift_key))
+    return false;
+  v->held_keys.Press(f.code, f.key);
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY, laufey_common::WebViewKeyJson(f));
+  return true;
+}
+
+// A held forwarded key's keyup goes to the app (and not to the page, which
+// never saw the keydown).
+bool HandleKeyRelease(ChildView* v, const KeyPress& event) {
+  if (v->held_keycode == event.keycode)
+    v->held_keycode = 0;
+  laufey_common::WebViewKeyFields f = KeyFields(event, false, true);
+  std::string key;
+  if (!v->held_keys.Release(f.code, &key))
+    return false;
+  f.type = "keyup";
+  f.key = key;
+  Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY, laufey_common::WebViewKeyJson(f));
+  return true;
+}
+
+// Before WebKit's handler: the focus (and FOCUS) first, then the click.
+void HandleButtonPress(ChildView* v, GtkWidget* widget) {
+  if (v->focused)
+    return;
+  if (!gtk_widget_is_focus(widget))
+    gtk_widget_grab_focus(widget);
+  NoteFocus(v->id, true);
+}
+
+#if LAUFEY_GTK4
+
+// GTK 4: event controllers on the view, in the capture phase (GTK 3's
+// signal handlers ran before the widget's own, which is WebKit's).
+
+void OnFocusEnter(GtkEventControllerFocus*, gpointer data) {
+  NoteFocus(DataId(data), true);
+}
+
+void OnFocusLeave(GtkEventControllerFocus*, gpointer data) {
+  NoteFocus(DataId(data), false);
+}
+
+KeyPress KeyPressOf(GtkEventControllerKey* controller, guint keyval,
+                    guint keycode, GdkModifierType state) {
+  return {keyval, keycode, static_cast<unsigned>(state),
+          gtk_event_controller_get_current_event_time(
+              GTK_EVENT_CONTROLLER(controller))};
+}
+
+gboolean OnKeyPressed(GtkEventControllerKey* controller, guint keyval,
+                      guint keycode, GdkModifierType state, gpointer data) {
+  ChildView* v = Find(DataId(data));
+  if (!v)
+    return FALSE;
+  return HandleKeyPress(v, KeyPressOf(controller, keyval, keycode, state))
+             ? TRUE
+             : FALSE;
+}
+
+void OnKeyReleased(GtkEventControllerKey* controller, guint keyval,
+                   guint keycode, GdkModifierType state, gpointer data) {
+  if (ChildView* v = Find(DataId(data)))
+    HandleKeyRelease(v, KeyPressOf(controller, keyval, keycode, state));
+}
+
+gboolean OnButtonEvent(GtkEventControllerLegacy* controller, GdkEvent* event,
+                       gpointer data) {
+  if (gdk_event_get_event_type(event) != GDK_BUTTON_PRESS)
+    return FALSE;
+  if (ChildView* v = Find(DataId(data))) {
+    HandleButtonPress(
+        v, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller)));
+  }
+  return FALSE;
+}
+
+void ConnectInput(WebKitWebView* view, gpointer data) {
+  GtkWidget* widget = GTK_WIDGET(view);
+  GtkEventController* focus = gtk_event_controller_focus_new();
+  g_signal_connect(focus, "enter", G_CALLBACK(OnFocusEnter), data);
+  g_signal_connect(focus, "leave", G_CALLBACK(OnFocusLeave), data);
+  gtk_widget_add_controller(widget, focus);
+  GtkEventController* keys = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(OnKeyPressed), data);
+  g_signal_connect(keys, "key-released", G_CALLBACK(OnKeyReleased), data);
+  gtk_widget_add_controller(widget, keys);
+  GtkEventController* buttons = gtk_event_controller_legacy_new();
+  gtk_event_controller_set_propagation_phase(buttons, GTK_PHASE_CAPTURE);
+  g_signal_connect(buttons, "event", G_CALLBACK(OnButtonEvent), data);
+  gtk_widget_add_controller(widget, buttons);
+}
+
+#else  // GTK 3
+
 gboolean OnFocusIn(GtkWidget* widget, GdkEventFocus*, gpointer data) {
   NoteFocus(DataId(data), true);
   return FALSE;
@@ -1993,86 +2224,41 @@ gboolean OnFocusOut(GtkWidget* widget, GdkEventFocus*, gpointer data) {
   return FALSE;
 }
 
-laufey_common::WebViewKeyFields KeyFields(const GdkEventKey* event, bool repeat,
-                                          bool forwarded) {
-  laufey_common::WebViewKeyFields f;
-  f.key = laufey_common::GdkKeyvalToKey(event->keyval);
-  f.code = laufey_common::GdkKeycodeToCode(event->hardware_keycode);
-  f.shift_key = (event->state & GDK_SHIFT_MASK) != 0;
-  f.ctrl_key = (event->state & GDK_CONTROL_MASK) != 0;
-  f.alt_key = (event->state & GDK_MOD1_MASK) != 0;
-  f.meta_key = (event->state & (GDK_MOD4_MASK | GDK_SUPER_MASK)) != 0;
-  f.repeat = repeat;
-  f.forwarded = forwarded;
-  return f;
+KeyPress KeyPressOf(const GdkEventKey* event) {
+  return {event->keyval, event->hardware_keycode, event->state, event->time};
 }
 
-// Before WebKit's handler (the window's accelerators already had the key):
-// "forwardKeys", or WebKit's re-send of a keydown the page did not handle.
 gboolean OnKeyPress(GtkWidget*, GdkEventKey* event, gpointer data) {
   ChildView* v = Find(DataId(data));
   if (!v || event->type != GDK_KEY_PRESS)
     return FALSE;
-  if (v->key_seen && event->time == v->key_time &&
-      event->keyval == v->key_keyval &&
-      event->hardware_keycode == v->key_keycode &&
-      event->state == v->key_state) {
-    if (!v->key_reported) {
-      v->key_reported = true;
-      Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY,
-           laufey_common::WebViewKeyJson(
-               KeyFields(event, v->key_repeat, false)));
-    }
-    return FALSE;
-  }
-  bool repeat = v->held_keycode == event->hardware_keycode;
-  v->held_keycode = event->hardware_keycode;
-  v->key_seen = true;
-  v->key_reported = false;
-  v->key_time = event->time;
-  v->key_keyval = event->keyval;
-  v->key_keycode = event->hardware_keycode;
-  v->key_state = event->state;
-  v->key_repeat = repeat;
-  laufey_common::WebViewKeyFields f = KeyFields(event, repeat, true);
-  if (!laufey_common::WebViewKeyMatches(v->options.forward_keys, f.code,
-                                        f.alt_key, f.ctrl_key, f.meta_key,
-                                        f.shift_key))
-    return FALSE;
-  v->held_keys.Press(f.code, f.key);
-  Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY, laufey_common::WebViewKeyJson(f));
-  return TRUE;
+  return HandleKeyPress(v, KeyPressOf(event)) ? TRUE : FALSE;
 }
 
-// A held forwarded key's keyup goes to the app (and not to the page, which
-// never saw the keydown).
 gboolean OnKeyRelease(GtkWidget*, GdkEventKey* event, gpointer data) {
   ChildView* v = Find(DataId(data));
   if (!v)
     return FALSE;
-  if (v->held_keycode == event->hardware_keycode)
-    v->held_keycode = 0;
-  laufey_common::WebViewKeyFields f = KeyFields(event, false, true);
-  std::string key;
-  if (!v->held_keys.Release(f.code, &key))
-    return FALSE;
-  f.type = "keyup";
-  f.key = key;
-  Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY, laufey_common::WebViewKeyJson(f));
-  return TRUE;
+  return HandleKeyRelease(v, KeyPressOf(event)) ? TRUE : FALSE;
 }
 
-// Before WebKit's handler: the focus (and FOCUS) first, then the click.
 gboolean OnButtonPress(GtkWidget* widget, GdkEventButton* event,
                        gpointer data) {
   ChildView* v = Find(DataId(data));
-  if (!v || event->type != GDK_BUTTON_PRESS || v->focused)
-    return FALSE;
-  if (!gtk_widget_is_focus(widget))
-    gtk_widget_grab_focus(widget);
-  NoteFocus(v->id, true);
+  if (v && event->type == GDK_BUTTON_PRESS)
+    HandleButtonPress(v, widget);
   return FALSE;
 }
+
+void ConnectInput(WebKitWebView* view, gpointer data) {
+  g_signal_connect(view, "focus-in-event", G_CALLBACK(OnFocusIn), data);
+  g_signal_connect(view, "focus-out-event", G_CALLBACK(OnFocusOut), data);
+  g_signal_connect(view, "key-press-event", G_CALLBACK(OnKeyPress), data);
+  g_signal_connect(view, "key-release-event", G_CALLBACK(OnKeyRelease), data);
+  g_signal_connect(view, "button-press-event", G_CALLBACK(OnButtonPress), data);
+}
+
+#endif  // LAUFEY_GTK4
 
 // --- Console shim
 // -------------------------------------------------------------------
@@ -2090,12 +2276,19 @@ std::string StringProperty(JSCValue* object, const char* name) {
   return result;
 }
 
+#if LAUFEY_GTK4
+void OnConsoleMessage(WebKitUserContentManager* manager, JSCValue* body,
+                      gpointer data) {
+#else
 void OnConsoleMessage(WebKitUserContentManager* manager,
                       WebKitJavascriptResult* result, gpointer data) {
+#endif
   ChildView* v = Find(DataId(data));
   if (!v)
     return;
+#if !LAUFEY_GTK4
   JSCValue* body = webkit_javascript_result_get_js_value(result);
+#endif
   if (!body || !jsc_value_is_object(body))
     return;
   int64_t second = std::chrono::duration_cast<std::chrono::seconds>(
@@ -2338,8 +2531,34 @@ std::vector<uint8_t> Encode(cairo_surface_t* surface, int32_t format,
 void OnSnapshotDone(GObject* source, GAsyncResult* res, gpointer data) {
   auto* call = static_cast<CaptureCall*>(data);
   GError* error = nullptr;
+#if LAUFEY_GTK4
+  // 6.0 answers with a GdkTexture: its pixels, as the image surface 4.1
+  // answered with.
+  cairo_surface_t* surface = nullptr;
+  if (GdkTexture* texture = webkit_web_view_get_snapshot_finish(
+          WEBKIT_WEB_VIEW(source), res, &error)) {
+    int width = gdk_texture_get_width(texture);
+    int height = gdk_texture_get_height(texture);
+    if (width > 0 && height > 0) {
+      surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+      if (cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS) {
+        gdk_texture_download(texture, cairo_image_surface_get_data(surface),
+                             cairo_image_surface_get_stride(surface));
+        cairo_surface_mark_dirty(surface);
+        int scale = gtk_widget_get_scale_factor(GTK_WIDGET(source));
+        if (scale > 1)
+          cairo_surface_set_device_scale(surface, scale, scale);
+      } else {
+        cairo_surface_destroy(surface);
+        surface = nullptr;
+      }
+    }
+    g_object_unref(texture);
+  }
+#else
   cairo_surface_t* surface =
       webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(source), res, &error);
+#endif
   if (!surface) {
     if (IsCancelled(error)) {
       call->callback(call->user_data, LAUFEY_WEBVIEW_CLOSED, nullptr, 0,
@@ -2519,7 +2738,7 @@ void ClearData(const laufey_common::WebViewClearRequest& request,
   }
   // No context made since launch: an in-memory partition holds nothing; a
   // persistent one is opened only when it is on disk.
-  WebKitWebContext* context = nullptr;
+  LaufeyPartitionStore* context = nullptr;
   auto it = Contexts().find(request.partition);
   if (it != Contexts().end())
     context = it->second;
@@ -2530,9 +2749,15 @@ void ClearData(const laufey_common::WebViewClearRequest& request,
     GTimeSpan span = laufey_common::WebViewClearTimespanUs(
         request.since_ms, g_get_real_time() / 1000);
     join->Begin();
+#if LAUFEY_GTK4
+    WebKitWebsiteDataManager* wdm =
+        webkit_network_session_get_website_data_manager(context);
+#else
+    WebKitWebsiteDataManager* wdm =
+        webkit_web_context_get_website_data_manager(context);
+#endif
     webkit_website_data_manager_clear(
-        webkit_web_context_get_website_data_manager(context),
-        static_cast<WebKitWebsiteDataTypes>(types), span, nullptr,
+        wdm, static_cast<WebKitWebsiteDataTypes>(types), span, nullptr,
         OnDataCleared,
         new std::shared_ptr<laufey_common::WebViewClearJoin>(join));
   }
@@ -2556,6 +2781,24 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
       std::string("script-message-received::") + kConsoleHandler;
   g_signal_connect(content_manager, signal.c_str(),
                    G_CALLBACK(OnConsoleMessage), IdData(id));
+#if LAUFEY_GTK4
+  webkit_user_content_manager_register_script_message_handler(
+      content_manager, kConsoleHandler, nullptr);
+
+  // A popup's view comes from its opener (its network session, context,
+  // settings and window.opener) with a content manager of its own. Otherwise
+  // the partition's data is its network session; the web context is one of
+  // the child views' own, never the app's (ChildWebContext).
+  WebKitWebView* view =
+      related
+          ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view",
+                                         related, "user-content-manager",
+                                         content_manager, nullptr))
+          : WEBKIT_WEB_VIEW(g_object_new(
+                WEBKIT_TYPE_WEB_VIEW, "network-session",
+                ContextFor(options.partition), "web-context", ChildWebContext(),
+                "user-content-manager", content_manager, nullptr));
+#else
   webkit_user_content_manager_register_script_message_handler(content_manager,
                                                               kConsoleHandler);
 
@@ -2570,6 +2813,7 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
                                          ContextFor(options.partition),
                                          "user-content-manager",
                                          content_manager, nullptr));
+#endif
   g_object_ref_sink(view);
   // WebAuthn for the view's top frame (webauthn_bridge_linux.h).
   laufey_webauthn_gtk::Attach(view, content_manager, window_id, id);
@@ -2619,11 +2863,7 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   g_signal_connect(view, "notify::is-muted", G_CALLBACK(OnMediaChanged), data);
 #endif
   g_signal_connect(view, "notify::uri", G_CALLBACK(OnUri), data);
-  g_signal_connect(view, "focus-in-event", G_CALLBACK(OnFocusIn), data);
-  g_signal_connect(view, "focus-out-event", G_CALLBACK(OnFocusOut), data);
-  g_signal_connect(view, "key-press-event", G_CALLBACK(OnKeyPress), data);
-  g_signal_connect(view, "key-release-event", G_CALLBACK(OnKeyRelease), data);
-  g_signal_connect(view, "button-press-event", G_CALLBACK(OnButtonPress), data);
+  ConnectInput(view, data);
   g_signal_connect(view, "close", G_CALLBACK(OnClose), data);
   g_signal_connect(view, "ready-to-show", G_CALLBACK(OnReadyToShow), data);
   g_signal_connect(webkit_web_view_get_back_forward_list(view), "changed",
@@ -2642,8 +2882,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   v.inspectable = initial_inspectable;
   v.allowed_file_root = options.read_access_url;
   if (options.has_block_third_party_cookies) {
+#if LAUFEY_GTK4
+    ApplyCookiePolicyToContext(webkit_web_view_get_network_session(view),
+                               options.block_third_party_cookies);
+#else
     ApplyCookiePolicyToContext(webkit_web_view_get_context(view),
                                options.block_third_party_cookies);
+#endif
   }
   ApplyGpcTo(&v);
 
@@ -2655,8 +2900,10 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   }
 
   HookOverlay(overlay);
+#if !LAUFEY_GTK4
   // A gtk_widget_show_all of the window never reveals a hidden view.
   gtk_widget_set_no_show_all(GTK_WIDGET(view), TRUE);
+#endif
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), GTK_WIDGET(view));
   gtk_widget_set_visible(GTK_WIDGET(view), options.visible);
   return view;
@@ -2865,9 +3112,13 @@ bool Restack(const std::vector<uint32_t>& bottom_to_top) {
       all = false;
       continue;
     }
-    // -1: the last overlay child, drawn above the others.
+    // The last overlay child, drawn above the others.
+#if LAUFEY_GTK4
+    gtk_widget_insert_before(GTK_WIDGET(v->view), v->overlay, nullptr);
+#else
     gtk_overlay_reorder_overlay(GTK_OVERLAY(v->overlay), GTK_WIDGET(v->view),
                                 -1);
+#endif
   }
   return all;
 }
@@ -2894,18 +3145,30 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   // Its open prompts close, refused.
   std::vector<GtkWidget*> dialogs = v.dialogs;
   for (GtkWidget* dialog : dialogs)
-    gtk_widget_destroy(dialog);
+    laufey_gtk::DestroyWindow(dialog);
   g_signal_handlers_disconnect_by_data(v.view, data);
   g_signal_handlers_disconnect_by_data(
       webkit_web_view_get_back_forward_list(v.view), data);
   g_signal_handlers_disconnect_by_data(v.content_manager, data);
+#if LAUFEY_GTK4
+  webkit_user_content_manager_unregister_script_message_handler(
+      v.content_manager, kConsoleHandler, nullptr);
+#else
   webkit_user_content_manager_unregister_script_message_handler(
       v.content_manager, kConsoleHandler);
+#endif
   webkit_web_view_stop_loading(v.view);
   GtkWidget* widget = GTK_WIDGET(v.view);
+#if LAUFEY_GTK4
+  // Out of the overlay; the reference below is the last (GTK 4 has no
+  // gtk_widget_destroy).
+  if (gtk_widget_get_parent(widget) == v.overlay)
+    gtk_overlay_remove_overlay(GTK_OVERLAY(v.overlay), widget);
+#else
   if (gtk_widget_get_parent(widget) == v.overlay)
     gtk_container_remove(GTK_CONTAINER(v.overlay), widget);
   gtk_widget_destroy(widget);
+#endif
   if (v.gpc_script) {
     webkit_user_script_unref(v.gpc_script);
     v.gpc_script = nullptr;
@@ -3006,21 +3269,29 @@ void CloseAllForWindow(uint32_t window_id) {
 }
 
 bool TakeKeyBeforeMenu(GtkWidget* focus, void* event_ptr) {
-  auto* event = static_cast<GdkEventKey*>(event_ptr);
-  if (!event || event->type != GDK_KEY_PRESS)
+#if LAUFEY_GTK4
+  auto* press = static_cast<const KeyPress*>(event_ptr);
+  if (!press)
     return false;
+  KeyPress event = *press;
+#else
+  auto* gdk_event = static_cast<GdkEventKey*>(event_ptr);
+  if (!gdk_event || gdk_event->type != GDK_KEY_PRESS)
+    return false;
+  KeyPress event = KeyPressOf(gdk_event);
+#endif
   ChildView* v = nullptr;
   for (GtkWidget* w = focus; w && !v; w = gtk_widget_get_parent(w))
     v = FindByWidget(w);
   if (!v)
     return false;
-  bool repeat = v->held_keycode == event->hardware_keycode;
+  bool repeat = v->held_keycode == event.keycode;
   laufey_common::WebViewKeyFields f = KeyFields(event, repeat, true);
   if (!laufey_common::WebViewKeyMatchesBeforeMenu(v->options.forward_keys,
                                                   f.code, f.alt_key, f.ctrl_key,
                                                   f.meta_key, f.shift_key))
     return false;
-  v->held_keycode = event->hardware_keycode;
+  v->held_keycode = event.keycode;
   v->held_keys.Press(f.code, f.key);
   Emit(v->id, LAUFEY_WEBVIEW_EVENT_KEY, laufey_common::WebViewKeyJson(f));
   return true;
@@ -3034,6 +3305,32 @@ bool OwnsWidget(GtkWidget* widget) {
   return false;
 }
 
+#if LAUFEY_GTK4
+bool OwnsPointerEvent(GtkWidget* window, void* event_ptr) {
+  GdkEvent* event = static_cast<GdkEvent*>(event_ptr);
+  double x = 0, y = 0;
+  if (!event || !gdk_event_get_position(event, &x, &y))
+    return false;
+  // The event's position is the surface's: into the window widget's.
+  double nx = 0, ny = 0;
+  gtk_native_get_surface_transform(GTK_NATIVE(window), &nx, &ny);
+  x -= nx;
+  y -= ny;
+  for (auto& kv : Views()) {
+    GtkWidget* view = GTK_WIDGET(kv.second.view);
+    if (!kv.second.visible || !gtk_widget_get_mapped(view) ||
+        laufey_gtk::ToplevelOf(view) != window)
+      continue;
+    double vx = 0, vy = 0;
+    if (!gtk_widget_translate_coordinates(window, view, x, y, &vx, &vy))
+      continue;
+    if (vx >= 0 && vy >= 0 && vx < gtk_widget_get_width(view) &&
+        vy < gtk_widget_get_height(view))
+      return true;
+  }
+  return false;
+}
+#else
 bool OwnsPointerEvent(GtkWidget* window, void* event_ptr) {
   GdkEvent* event = static_cast<GdkEvent*>(event_ptr);
   double x = 0, y = 0;
@@ -3063,6 +3360,7 @@ bool OwnsPointerEvent(GtkWidget* window, void* event_ptr) {
   }
   return false;
 }
+#endif
 
 // --- API 69 implementations -------------------------------------------------
 
@@ -3084,8 +3382,9 @@ bool Print(uint32_t id) {
   if (!v || !webkit_web_view_get_uri(v->view))
     return false;
   WebKitPrintOperation* op = webkit_print_operation_new(v->view);
-  GtkWidget* toplevel = gtk_widget_get_toplevel(GTK_WIDGET(v->view));
-  GtkWindow* parent = GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
+  GtkWidget* toplevel = laufey_gtk::ToplevelOf(GTK_WIDGET(v->view));
+  GtkWindow* parent =
+      toplevel && GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : nullptr;
   webkit_print_operation_run_dialog(op, parent);
   g_object_unref(op);
   return true;
@@ -3161,9 +3460,16 @@ int32_t CertErrorRespond(uint32_t id, uint64_t request_id, bool allow) {
   PendingCertError p = std::move(it->second);
   m.erase(it);
   if (allow && p.cert && !p.host.empty()) {
+#if LAUFEY_GTK4
+    WebKitNetworkSession* session =
+        webkit_web_view_get_network_session(v->view);
+    webkit_network_session_allow_tls_certificate_for_host(session, p.cert,
+                                                          p.host.c_str());
+#else
     WebKitWebContext* ctx = webkit_web_view_get_context(v->view);
     webkit_web_context_allow_tls_certificate_for_host(ctx, p.cert,
                                                       p.host.c_str());
+#endif
     v->cert_bypassed = true;
     if (!p.url.empty())
       webkit_web_view_load_uri(v->view, p.url.c_str());
@@ -3544,14 +3850,18 @@ namespace {
 
 WebKitCookieManager* CookieManagerForPartition(const std::string& partition) {
   auto it = Contexts().find(partition);
-  WebKitWebContext* ctx = nullptr;
+  LaufeyPartitionStore* ctx = nullptr;
   if (it != Contexts().end()) {
     ctx = it->second;
   } else if (!laufey_common::IsEphemeralPartition(partition) &&
              HasPersistentRoot()) {
     ctx = ContextFor(partition);
   }
+#if LAUFEY_GTK4
+  return ctx ? webkit_network_session_get_cookie_manager(ctx) : nullptr;
+#else
   return ctx ? webkit_web_context_get_cookie_manager(ctx) : nullptr;
+#endif
 }
 
 struct ListCookiesCtx {

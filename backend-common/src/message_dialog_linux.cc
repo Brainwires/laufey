@@ -2,10 +2,11 @@
 //
 // Linux message dialogs (API 54): GtkMessageDialog, shown on the GTK thread
 // without a nested loop (the "response" signal finishes it), so the backend
-// keeps running while it is up. Both backends link GTK 3. With no parent the
-// dialog is a plain app-modal top-level, which needs no window of the app's.
+// keeps running while it is up. Both backends link GTK (3, or 4 for the
+// webview backend: laufey_gtk.h). With no parent the dialog is a plain
+// app-modal top-level, which needs no window of the app's.
 
-#include <gtk/gtk.h>
+#include "laufey_gtk.h"
 
 #include "laufey_backend_common.h"
 #include "laufey_io.h"
@@ -40,7 +41,7 @@ void OnResponse(GtkDialog* dialog, gint response, gpointer data) {
   size_t count = state->button_count;
   delete state;
   // A destroyed dialog emits no further responses.
-  gtk_widget_destroy(GTK_WIDGET(dialog));
+  laufey_gtk::DestroyWindow(GTK_WIDGET(dialog));
   if (response >= 0 && static_cast<size_t>(response) < count) {
     MessageDialogFinish(id, LAUFEY_MESSAGE_DIALOG_ANSWERED, response);
   } else {
@@ -91,8 +92,14 @@ void ShowGtk(uint32_t id, GtkWindow* parent, const MessageDialogRequest& req) {
   gtk_dialog_set_default_response(GTK_DIALOG(dialog), req.default_index);
   if (!parent) {
     // No window to sit over: show it where the user is looking.
+#if LAUFEY_GTK4
+    // GTK 4 leaves placing a window to the window manager (which centers a
+    // dialog); above the others on X11, where that can be asked.
+    X11SetKeepAbove(dialog, true);
+#else
     gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
     gtk_window_set_keep_above(GTK_WINDOW(dialog), TRUE);
+#endif
   }
   auto* state = new LinuxMessageDialog{id, req.buttons.size()};
   // Escape presses the cancel button: GTK's dialog sends DELETE_EVENT for
@@ -112,7 +119,7 @@ void ShowGtk(uint32_t id, GtkWindow* parent, const MessageDialogRequest& req) {
   }
   g_signal_connect(dialog, "response", G_CALLBACK(OnResponse), state);
   OpenGtkMessageDialogs().push_back(dialog);
-  gtk_widget_show_all(dialog);
+  laufey_gtk::ShowAll(dialog);
   gtk_window_present(GTK_WINDOW(dialog));
 }
 

@@ -12,9 +12,8 @@
 //! sends a Linux launcher badge, so `badge` is never `"launcher-entry"`.
 //!
 //! The tray host is read live on every call (the winit event loop doesn't
-//! iterate GLib, and the GTK thread's GLib loop, which serves the tray, isn't
-//! used to follow NameOwnerChanged), so a watcher that starts late counts on
-//! the next call.
+//! follow NameOwnerChanged), so a watcher that starts late counts on the
+//! next call.
 
 use std::collections::BTreeMap;
 
@@ -26,9 +25,10 @@ pub struct PlatformFeatures {
   pub desktop_hint: Option<String>,
   pub session_bus: bool,
   pub tray_watcher: bool,
+  /// An XEmbed system tray runs on the X display (Linux, X11 sessions). It
+  /// can't show the winit tray (a StatusNotifierItem, tray.rs) by itself;
+  /// only the reason names it.
   pub tray_xembed: bool,
-  /// The appindicator library the tray is drawn with loads (Linux).
-  pub tray_library: bool,
   pub secret_service: &'static str,
   pub secret_prompter: bool,
   /// The server that owns org.freedesktop.Notifications now (its
@@ -45,10 +45,12 @@ const BADGE_TITLE_REASON: &str =
    launcher badge)";
 
 impl PlatformFeatures {
-  /// Whether a tray icon can be seen here.
+  /// Whether a tray icon can be seen here. On Linux the tray is a
+  /// StatusNotifierItem (tray.rs: tray-icon's D-Bus backend, no library to
+  /// load), which only a StatusNotifierWatcher shows: there is no XEmbed
+  /// fallback, unlike libappindicator's.
   pub fn tray_host(&self) -> bool {
-    self.os != "linux"
-      || (self.tray_library && (self.tray_watcher || self.tray_xembed))
+    self.os != "linux" || self.tray_watcher
   }
 
   /// Why not, when it can't.
@@ -56,21 +58,19 @@ impl PlatformFeatures {
     if self.tray_host() {
       return None;
     }
-    if !self.tray_library {
-      return Some(
-        "no tray library: install libayatana-appindicator3 (or \
-         libappindicator3)"
-          .into(),
-      );
-    }
     // Neutral wording: no desktop is named outside the hint's suffix, which
     // is the reason's last part (a runtime that may not show the hint cuts
     // the reason there), as backend-common words it.
-    let mut reason = String::from("no tray host (StatusNotifierWatcher)");
-    if self.session_type.as_deref() == Some("x11") {
-      reason.push_str(" and no XEmbed system tray");
+    let mut reason =
+      String::from("no tray host (StatusNotifierWatcher) on this session; ");
+    if self.tray_xembed {
+      reason.push_str(
+        "its XEmbed system tray shows StatusNotifierItem icons only through \
+         a bridge (such as snixembed)",
+      );
+    } else {
+      reason.push_str("some desktops need an extension");
     }
-    reason.push_str(" on this session; some desktops need an extension");
     if let Some(hint) = &self.desktop_hint {
       let gnome = hint.split(':').any(|d| d == "GNOME");
       reason.push_str(&format!(
@@ -141,9 +141,10 @@ impl PlatformFeatures {
       .map(|(k, v)| format!("{}:{v}", quote(k)))
       .collect::<Vec<_>>()
       .join(",");
-    // tray-icon on Linux (libappindicator) reports no clicks; elsewhere it
-    // does. Its tooltip is the indicator's title on Linux.
-    let clicks = self.os != "linux";
+    // tray-icon reports clicks everywhere: on Linux the item's `Activate`
+    // (a primary click, as the host decides) is a left click. Its tooltip is
+    // the item's ToolTip on Linux.
+    let clicks = true;
     // dock.rs: the Dock tile on macOS, a "(N) " title prefix elsewhere.
     let badge = if self.os == "macos" { "dock" } else { "title" };
     let badge_reason = if self.os == "linux" {
@@ -265,33 +266,6 @@ fn probes_xembed(session_type: &str, have_display: bool) -> bool {
   session_type == "x11" && have_display
 }
 
-/// Whether the appindicator library tray-icon draws with on Linux loads
-/// (libayatana-appindicator3, else libappindicator3). Loaded once.
-#[cfg(target_os = "linux")]
-fn tray_library() -> bool {
-  static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-  *LOADED.get_or_init(|| {
-    [
-      "libayatana-appindicator3.so.1",
-      "libappindicator3.so.1",
-      "libayatana-appindicator3.so",
-      "libappindicator3.so",
-    ]
-    .iter()
-    // SAFETY: loading a shared library runs its constructors; these are
-    // the libraries tray-icon itself loads. Kept loaded for the process
-    // (never dlclose'd: tray-icon loads it again, and a library with GLib
-    // types registered can't be unloaded safely).
-    .any(|name| match unsafe { libloading::Library::new(name) } {
-      Ok(library) => {
-        std::mem::forget(library);
-        true
-      }
-      Err(_) => false,
-    })
-  })
-}
-
 /// Probe this session.
 pub fn probe() -> PlatformFeatures {
   #[cfg(target_os = "linux")]
@@ -320,14 +294,9 @@ pub fn probe() -> PlatformFeatures {
 pub fn tray_unavailable_reason() -> Option<String> {
   #[cfg(target_os = "linux")]
   {
-    // The tray is drawn with GTK on the GTK thread (tray.rs): without GTK
-    // there, an icon would be accepted and never shown.
-    linux::probe_tray().tray_reason().or_else(|| {
-      (!crate::prompt::gtk_thread::usable()).then(|| {
-        "GTK could not start on the tray's thread (no display it can open)"
-          .to_string()
-      })
-    })
+    // The tray is a StatusNotifierItem on the session bus (tray.rs): it
+    // needs no GTK and no display, only a watcher to show it.
+    linux::probe_tray().tray_reason()
   }
   #[cfg(not(target_os = "linux"))]
   {
@@ -752,7 +721,6 @@ mod linux {
     PlatformFeatures {
       os: "linux",
       tray_xembed: xembed_tray(&session),
-      tray_library: super::tray_library(),
       session_type: Some(session),
       desktop_hint: env("XDG_CURRENT_DESKTOP"),
       session_bus: conn.is_some(),
@@ -1007,7 +975,6 @@ mod tests {
       session_bus: true,
       secret_service: "available",
       secret_prompter: true,
-      tray_library: true,
       ..Default::default()
     };
     assert!(!f.tray_host());
@@ -1035,19 +1002,21 @@ mod tests {
     assert_eq!(f.tray_reason().unwrap(), neutral);
     f.desktop_hint = Some("GNOME".into());
     f.session_type = Some("x11".into());
-    assert!(f.tray_reason().unwrap().contains("XEmbed"));
+    assert!(!f.tray_reason().unwrap().contains("XEmbed"));
+    // An XEmbed tray alone doesn't show a StatusNotifierItem: no host, and
+    // the reason says what would.
     f.tray_xembed = true;
-    assert!(f.tray_host() && f.tray_reason().is_none());
-    // The library is required either way.
-    f.tray_library = false;
     assert!(!f.tray_host());
-    assert!(f
-      .tray_reason()
-      .unwrap()
-      .contains("libayatana-appindicator3"));
-    f.tray_library = true;
+    assert_eq!(
+      f.tray_reason().unwrap(),
+      "no tray host (StatusNotifierWatcher) on this session; its XEmbed \
+       system tray shows StatusNotifierItem icons only through a bridge \
+       (such as snixembed) (XDG_CURRENT_DESKTOP=GNOME; GNOME shows tray \
+       icons only with the AppIndicator extension enabled)"
+    );
     f.tray_xembed = false;
     f.tray_watcher = true;
+    assert!(f.tray_host() && f.tray_reason().is_none());
     f.portal_versions.insert("Settings".into(), 2);
     f.portal_versions.insert("FileChooser".into(), 4);
     f.notification_server = Some("mako".into());
@@ -1055,7 +1024,7 @@ mod tests {
       f.to_json(),
       "{\"os\":\"linux\",\"sessionType\":\"x11\",\"desktopHint\":\"GNOME\",\
        \"sessionBus\":true,\"trayHost\":true,\"trayReason\":null,\
-       \"trayClicks\":false,\"trayTooltip\":true,\
+       \"trayClicks\":true,\"trayTooltip\":true,\
        \"secretService\":\"available\",\"secretServicePrompt\":true,\
        \"kwallet\":null,\
        \"notificationServer\":\"mako\",\"notificationReason\":null,\

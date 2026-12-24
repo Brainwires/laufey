@@ -64,15 +64,23 @@ pub async fn run() {
     "[e2e] menu capabilities = {:#x}, notification capabilities = {:#x}",
     mcaps.bits, ncaps.bits
   );
-  // "destructive" (API 49): drawn wherever the menus aren't Win32's.
+  // "destructive" (API 49): drawn wherever the menus aren't Win32's or
+  // GTK 4's (the WebKitGTK backend's default build: a GMenuModel has no
+  // destructive style, tooltip or icon beside a label, so that build
+  // reports none of the three; a GTK 3 build and CEF report all of them).
   let backend = std::env::var("LAUFEY_E2E_BACKEND").unwrap_or_default();
   if backend == "webview" || backend == "cef" {
+    let gtk4_menus = cfg!(target_os = "linux")
+      && backend == "webview"
+      && !mcaps.icons()
+      && !mcaps.tooltips();
     check(
       &format!(
-        "menu capabilities: destructive items drawn: {} (Win32 menus can't)",
+        "menu capabilities: destructive items drawn: {} (Win32 and GTK 4 \
+         menus can't)",
         mcaps.destructive()
       ),
-      mcaps.destructive() == !cfg!(windows),
+      mcaps.destructive() == !(cfg!(windows) || gtk4_menus),
     );
   }
   let w = Window::new(480, 360).title("native-e2e-menus");

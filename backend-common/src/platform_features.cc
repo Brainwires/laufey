@@ -359,19 +359,21 @@ bool TrayAvailable(const PlatformFeatures& f) {
   // tray, or a forced appindicator backend) does.
   if (f.tray_watcher && f.tray_sni)
     return true;
+  if (f.tray_sni_only)
+    return false;
   return f.tray_library && (f.tray_watcher || f.tray_xembed);
 }
 
 std::string TrayUnavailableReason(const PlatformFeatures& f) {
   if (TrayAvailable(f))
     return "";
-  if (!f.tray_library) {
+  if (!f.tray_library && !f.tray_sni_only) {
     return "no tray library: install libayatana-appindicator3 (or "
            "libappindicator3)";
   }
   // Neutral wording: no desktop is named outside the hint's suffix.
   std::string reason = "no tray host (StatusNotifierWatcher)";
-  if (f.session_type == "x11")
+  if (f.session_type == "x11" && !f.tray_sni_only)
     reason += " and no XEmbed system tray";
   reason += " on this session; some desktops need an extension";
   reason += DesktopSuffix(f, HintNames(f, "GNOME")

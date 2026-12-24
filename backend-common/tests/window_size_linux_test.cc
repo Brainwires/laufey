@@ -15,7 +15,8 @@
 
 #include <fcntl.h>
 #include <glib.h>
-#include <gtk/gtk.h>
+
+#include "laufey_gtk.h"
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
@@ -56,10 +57,14 @@ void WaitForSize(GtkWidget* window, int width, int height, int* out_w,
   gint64 end = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
   int w = 0, h = 0;
   do {
-    while (gtk_events_pending())
-      gtk_main_iteration_do(FALSE);
+    laufey_gtk::DrainEvents();
+#if LAUFEY_GTK4
+    w = gtk_widget_get_width(window);
+    h = gtk_widget_get_height(window);
+#else
     w = gtk_widget_get_allocated_width(window);
     h = gtk_widget_get_allocated_height(window);
+#endif
     if (w == width && h == height)
       break;
     g_usleep(10 * 1000);
@@ -82,14 +87,22 @@ void ExpectSize(GtkWidget* window, int width, int height) {
 // size, a natural height of `natural` (WebKitWebView's natural height is its
 // page's content height).
 GtkWidget* TallPage(int natural) {
+#if LAUFEY_GTK4
+  GtkWidget* scroller = gtk_scrolled_window_new();
+#else
   GtkWidget* scroller = gtk_scrolled_window_new(nullptr, nullptr);
+#endif
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_propagate_natural_height(
       GTK_SCROLLED_WINDOW(scroller), TRUE);
   GtkWidget* content = gtk_drawing_area_new();
   gtk_widget_set_size_request(content, 10, natural);
+#if LAUFEY_GTK4
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), content);
+#else
   gtk_container_add(GTK_CONTAINER(scroller), content);
+#endif
   return scroller;
 }
 
@@ -97,14 +110,18 @@ GtkWidget* TallPage(int natural) {
 // default, its content in LinuxNewContentBox (or a plain box), holding a page
 // `natural` pixels tall (0: a child that asks for no size).
 GtkWidget* NewWindow(int natural = 0, bool content_box = true) {
+#if LAUFEY_GTK4
+  GtkWidget* window = gtk_window_new();
+#else
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+#endif
   gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
   gtk_window_set_default_size(GTK_WINDOW(window), 800, 600);
   GtkWidget* box = content_box ? static_cast<GtkWidget*>(LinuxNewContentBox())
                                : gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_container_add(GTK_CONTAINER(window), box);
+  laufey_gtk::SetWindowChild(window, box);
   GtkWidget* page = natural > 0 ? TallPage(natural) : gtk_drawing_area_new();
-  gtk_box_pack_start(GTK_BOX(box), page, TRUE, TRUE, 0);
+  laufey_gtk::BoxAppend(box, page, true);
   return window;
 }
 
@@ -141,13 +158,13 @@ int main() {
     return 77;
   }
   setenv("GDK_BACKEND", "x11", 1);
-  EXPECT(gtk_init_check(nullptr, nullptr));
+  EXPECT(laufey_gtk::InitCheck());
 
   // As the backend creates every window: the 800x600 default, then the
   // size the embedder asks for.
   GtkWidget* window = NewWindow();
   LinuxResizeWindow(window, 260, 300);
-  gtk_widget_show_all(window);
+  laufey_gtk::ShowAll(window);
   ExpectSize(window, 260, 300);
 
   LinuxSetResizable(window, false);
@@ -171,7 +188,7 @@ int main() {
   GtkWidget* panel = NewWindow();
   LinuxResizeWindow(panel, 360, 480);
   LinuxSetResizable(panel, false);
-  gtk_widget_show_all(panel);
+  laufey_gtk::ShowAll(panel);
   ExpectSize(panel, 360, 480);
 
   // A page taller than the window doesn't grow it (it did, to the page's
@@ -180,22 +197,35 @@ int main() {
   GtkWidget* tall = NewWindow(900);
   LinuxResizeWindow(tall, 360, 480);
   LinuxSetResizable(tall, false);
-  gtk_widget_show_all(tall);
+  laufey_gtk::ShowAll(tall);
   ExpectSize(tall, 360, 480);
   int min_h = 0, nat_h = 0;
+#if LAUFEY_GTK4
+  gtk_widget_measure(gtk_window_get_child(GTK_WINDOW(tall)),
+                     GTK_ORIENTATION_VERTICAL, -1, &min_h, &nat_h, nullptr,
+                     nullptr);
+#else
   gtk_widget_get_preferred_height(gtk_bin_get_child(GTK_BIN(tall)), &min_h,
                                   &nat_h);
+#endif
   EXPECT(nat_h == min_h);
-  gtk_widget_destroy(tall);
+  laufey_gtk::DestroyWindow(tall);
   // The same window in a plain box does grow: what the content box is for.
   GtkWidget* plain = NewWindow(900, false);
   LinuxResizeWindow(plain, 360, 480);
   LinuxSetResizable(plain, false);
-  gtk_widget_show_all(plain);
+  laufey_gtk::ShowAll(plain);
   int w = 0, h = 0;
+#if LAUFEY_GTK4
+  // GTK 4 holds a non-resizable window at its default size whatever its
+  // content's natural size: nothing to grow.
+  WaitForSize(plain, 360, 480, &w, &h);
+  EXPECT(h == 480);
+#else
   WaitForSize(plain, 360, 900, &w, &h);
   EXPECT(h > 480);
-  gtk_widget_destroy(plain);
+#endif
+  laufey_gtk::DestroyWindow(plain);
 
   // Nothing for a NULL window or a size that isn't one.
   LinuxResizeWindow(nullptr, 10, 10);
@@ -204,8 +234,8 @@ int main() {
   LinuxResizeWindow(panel, 0, -1);
   ExpectSize(panel, 360, 480);
 
-  gtk_widget_destroy(panel);
-  gtk_widget_destroy(window);
+  laufey_gtk::DestroyWindow(panel);
+  laufey_gtk::DestroyWindow(window);
   std::printf("window_size_linux_test: all passed\n");
   Finish(0);
 }
