@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 72;
+pub const LAUFEY_API_VERSION: u32 = 73;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1438,6 +1438,11 @@ pub struct LaufeyBackendApi {
   >,
   pub webview_set_now_playing:
     Option<unsafe extern "C" fn(*mut c_void, u32, *const c_char) -> i32>,
+  // --- WebView media playback suspension (API >= 73) ---
+  pub webview_pause_all_media_playback:
+    Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+  pub webview_set_media_playback_suspended:
+    Option<unsafe extern "C" fn(*mut c_void, u32, i32) -> i32>,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2528,6 +2533,9 @@ pub fn create_api_base() -> LaufeyBackendApi {
     webview_list_cookies: None,
     webview_delete_cookie: None,
     webview_set_now_playing: None,
+    // API 73: Winit does not implement child web views.
+    webview_pause_all_media_playback: None,
+    webview_set_media_playback_suspended: None,
   }
 }
 

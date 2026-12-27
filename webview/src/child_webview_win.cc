@@ -107,14 +107,17 @@
 #include "laufey_downloads.h"
 #include "laufey_json.h"
 #include "laufey_launch_config.h"
+#include "laufey_media_capture.h"
 #include "laufey_navigation_guard.h"
 #include "laufey_notifications.h"
 #include "laufey_passkey.h"
 #include "laufey_webview_clear.h"
+#include "WebView2EnvironmentOptions.h"
 #include <win32_menu.h>
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Make;
 
 namespace laufey_child_webview_win {
 
@@ -2854,6 +2857,18 @@ void OnControllerCreated(uint32_t id, HRESULT result,
     Fail(id, message);
     return;
   }
+  if (v->options.has_background_color) {
+    ComPtr<ICoreWebView2Controller2> controller2;
+    if (SUCCEEDED(v->controller.As(&controller2)) && controller2) {
+      const auto& c = v->options.background_color;
+      // WebView2's put_DefaultBackgroundColor strictly accepts A == 0 or
+      // A == 255 (intermediate alpha returns E_INVALIDARG).
+      COREWEBVIEW2_COLOR color =
+          c.a == 0 ? COREWEBVIEW2_COLOR{0, 0, 0, 0}
+                   : COREWEBVIEW2_COLOR{255, c.r, c.g, c.b};
+      controller2->put_DefaultBackgroundColor(color);
+    }
+  }
   Configure(v);
   ApplyBounds(v);
   ApplyVisible(v);
@@ -3118,10 +3133,42 @@ bool OpenPopupWindow(ChildView* opener,
   return true;
 }
 
-}  // namespace
+struct AutoplayEnvCacheEntry {
+  ComPtr<ICoreWebView2Environment> env;
+  bool creating = false;
+  std::vector<uint32_t> waiters;
+};
 
-HRESULT Start(uint32_t id, ICoreWebView2Environment* env,
-              ICoreWebView2Controller* page) {
+using AutoplayEnvKey = std::pair<std::string, laufey_common::AutoplayPolicy>;
+
+std::map<AutoplayEnvKey, AutoplayEnvCacheEntry>& AutoplayEnvironments() {
+  static auto* m = new std::map<AutoplayEnvKey, AutoplayEnvCacheEntry>();
+  return *m;
+}
+
+std::wstring AutoplayUserDataFolder(const std::string& partition,
+                                    laufey_common::AutoplayPolicy policy) {
+  std::string policy_tag =
+      policy == laufey_common::AutoplayPolicy::NoAudio ? "no-audio"
+                                                       : "user-gesture";
+  std::string leaf =
+      laufey_common::PartitionDirName(partition) + "-" + policy_tag;
+  std::string base = laufey_common::AppDataSubdir("WebView2-autoplay");
+  if (!base.empty())
+    return Wide(base + "\\" + leaf);
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (len > 0 && len < MAX_PATH)
+    return std::wstring(exe_path, len) + L".WebView2-autoplay\\" + Wide(leaf);
+  wchar_t temp_dir[MAX_PATH] = {};
+  DWORD tlen = GetTempPathW(MAX_PATH, temp_dir);
+  if (tlen > 0 && tlen < MAX_PATH)
+    return std::wstring(temp_dir, tlen) + L"laufey-wv2-autoplay\\" + Wide(leaf);
+  return L"";
+}
+
+HRESULT StartWithEnvironment(uint32_t id, ICoreWebView2Environment* env,
+                             ICoreWebView2Controller* page) {
   ChildView* v = Find(id);
   if (!v || v->creating || v->controller)
     return S_OK;
@@ -3158,6 +3205,96 @@ HRESULT Start(uint32_t id, ICoreWebView2Environment* env,
   if (FAILED(hr))
     return hr;
   v->creating = true;
+  return S_OK;
+}
+
+}  // namespace
+
+HRESULT Start(uint32_t id, ICoreWebView2Environment* env,
+              ICoreWebView2Controller* page) {
+  ChildView* v = Find(id);
+  if (!v || v->creating || v->controller)
+    return S_OK;
+  // Popup windows must share their opener's environment for put_NewWindow.
+  if (!v->options.has_autoplay_policy ||
+      v->options.autoplay_policy == laufey_common::AutoplayPolicy::Allow ||
+      v->options.popup_window) {
+    return StartWithEnvironment(id, env, page);
+  }
+  AutoplayEnvKey key{v->options.partition, v->options.autoplay_policy};
+  AutoplayEnvCacheEntry& entry = AutoplayEnvironments()[key];
+  if (entry.env)
+    return StartWithEnvironment(id, entry.env.Get(), page);
+  v->page = page;
+  v->creating = true;
+  entry.waiters.push_back(id);
+  if (entry.creating)
+    return S_OK;
+  entry.creating = true;
+
+  auto env_opts = Make<CoreWebView2EnvironmentOptions>();
+  std::wstring browser_args =
+      L"--autoplay-policy=document-user-gesture-required";
+  if (laufey_common::MockCaptureDevicesForTests())
+    browser_args += L" --use-fake-device-for-media-stream";
+  env_opts->put_AdditionalBrowserArguments(browser_args.c_str());
+  ComPtr<ICoreWebView2EnvironmentOptions6> opts6;
+  if (SUCCEEDED(env_opts.As(&opts6)) && opts6)
+    opts6->put_AreBrowserExtensionsEnabled(TRUE);
+
+  std::wstring folder =
+      AutoplayUserDataFolder(v->options.partition, v->options.autoplay_policy);
+  HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
+      nullptr, folder.empty() ? nullptr : folder.c_str(), env_opts.Get(),
+      Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+          [key](HRESULT result,
+                ICoreWebView2Environment* created_env) -> HRESULT {
+            AutoplayEnvCacheEntry& e = AutoplayEnvironments()[key];
+            e.creating = false;
+            std::vector<uint32_t> waiters = std::move(e.waiters);
+            e.waiters.clear();
+            if (SUCCEEDED(result) && created_env &&
+                SupportsEnvironment(created_env)) {
+              e.env = created_env;
+              for (uint32_t wid : waiters) {
+                ChildView* wv = Find(wid);
+                if (!wv)
+                  continue;
+                wv->creating = false;
+                HRESULT shr =
+                    StartWithEnvironment(wid, created_env, wv->page.Get());
+                if (FAILED(shr)) {
+                  char message[96];
+                  snprintf(message, sizeof(message),
+                           "the web view could not be created (hr=0x%08lx)",
+                           static_cast<unsigned long>(shr));
+                  Fail(wid, message);
+                }
+              }
+            } else {
+              HRESULT err_hr = FAILED(result) ? result : E_NOINTERFACE;
+              for (uint32_t wid : waiters) {
+                ChildView* wv = Find(wid);
+                if (!wv)
+                  continue;
+                wv->creating = false;
+                char message[112];
+                snprintf(message, sizeof(message),
+                         "the web view environment could not be created "
+                         "(hr=0x%08lx)",
+                         static_cast<unsigned long>(err_hr));
+                Fail(wid, message);
+              }
+            }
+            return S_OK;
+          })
+          .Get());
+  if (FAILED(hr)) {
+    entry.creating = false;
+    entry.waiters.clear();
+    v->creating = false;
+    return hr;
+  }
   return S_OK;
 }
 
@@ -3663,7 +3800,9 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_EXTENSIONS |
          LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
          LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
-         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES;
+         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES |
+         LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY |
+         LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,

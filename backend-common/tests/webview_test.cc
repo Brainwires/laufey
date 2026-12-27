@@ -1181,7 +1181,7 @@ static void TestApi69BuildersAndBase64() {
       WebViewCertErrorJson(7, "cancelled", "", "", false, {}, {});
   EXPECT(ce_cancel == R"({"id":7,"state":"cancelled"})");
 
-  EXPECT(LAUFEY_API_VERSION == 72);
+  EXPECT(LAUFEY_API_VERSION == 73);
   EXPECT(LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED == 13);
   EXPECT(LAUFEY_WEBVIEW_EVENT_RESPONSIVE == 14);
   EXPECT(LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED == 15);
@@ -1324,6 +1324,137 @@ void TestApi72OptionsAndParsers() {
          R"({"command":"seek","positionSec":42.5})");
 }
 
+void TestApi73AutoplayAndBackgroundColor() {
+  WebViewOptions opts;
+  std::string err;
+
+  // Defaults when omitted or null.
+  EXPECT(ParseWebViewOptions(
+             R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300})",
+             &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(!opts.has_autoplay_policy);
+  EXPECT(opts.autoplay_policy == AutoplayPolicy::Allow);
+  EXPECT(!opts.has_background_color);
+  EXPECT(opts.background_color.r == 0 && opts.background_color.g == 0 &&
+         opts.background_color.b == 0 && opts.background_color.a == 255);
+
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":null,"backgroundColor":null})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(!opts.has_autoplay_policy);
+  EXPECT(!opts.has_background_color);
+
+  // Valid autoplayPolicy values.
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"allow"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_autoplay_policy &&
+         opts.autoplay_policy == AutoplayPolicy::Allow);
+
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"user-gesture"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_autoplay_policy &&
+         opts.autoplay_policy == AutoplayPolicy::UserGesture);
+
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"no-audio"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_autoplay_policy &&
+         opts.autoplay_policy == AutoplayPolicy::NoAudio);
+
+  // Invalid autoplayPolicy values and wrong types.
+  for (const char* bad_json : {
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"deny"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"ALLOW"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":""})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":true})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":1})",
+       }) {
+    err.clear();
+    EXPECT(ParseWebViewOptions(bad_json, &opts, &err) == LAUFEY_WEBVIEW_INVALID);
+    EXPECT(!err.empty());
+  }
+
+  // Valid backgroundColor values: #RGB, #RRGGBB, #RRGGBBAA, uppercase,
+  // transparent (case-insensitive).
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#0af"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_background_color && opts.background_color.r == 0x00 &&
+         opts.background_color.g == 0xaa && opts.background_color.b == 0xff &&
+         opts.background_color.a == 0xff);
+
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1A2b3C"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_background_color && opts.background_color.r == 0x1a &&
+         opts.background_color.g == 0x2b && opts.background_color.b == 0x3c &&
+         opts.background_color.a == 0xff);
+
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12345680"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_background_color && opts.background_color.r == 0x12 &&
+         opts.background_color.g == 0x34 && opts.background_color.b == 0x56 &&
+         opts.background_color.a == 0x80);
+
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#ABCDEF00"})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(opts.has_background_color && opts.background_color.r == 0xab &&
+         opts.background_color.g == 0xcd && opts.background_color.b == 0xef &&
+         opts.background_color.a == 0x00);
+
+  for (const char* transparent_val :
+       {"transparent", "TRANSPARENT", "Transparent"}) {
+    std::string j =
+        std::string(
+            R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":")") +
+        transparent_val + "\"}";
+    EXPECT(ParseWebViewOptions(j, &opts, &err) == LAUFEY_WEBVIEW_OK);
+    EXPECT(opts.has_background_color && opts.background_color.r == 0 &&
+           opts.background_color.g == 0 && opts.background_color.b == 0 &&
+           opts.background_color.a == 0);
+  }
+
+  // Invalid backgroundColor strings and wrong types.
+  for (const char* bad_json : {
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":""})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"white"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":" transparent"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"transparent "})",
+           R"json({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"rgb(0,0,0)"})json",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"123456"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1234"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12345"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1234567"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#123456789"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#ggg"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":" #112233"})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":123456})",
+           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":false})",
+       }) {
+    err.clear();
+    EXPECT(ParseWebViewOptions(bad_json, &opts, &err) == LAUFEY_WEBVIEW_INVALID);
+    EXPECT(!err.empty());
+  }
+
+  // Capability bit positions.
+  EXPECT(LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY == (1u << 21));
+  EXPECT(LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR == (1u << 22));
+  EXPECT(LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION == (1u << 23));
+}
+
 int main() {
   TestAbiNumbers();
   TestMenuSnapshotJson();
@@ -1355,6 +1486,7 @@ int main() {
   TestApi69FileUrls();
   TestApi69OptionsAndParsers();
   TestApi72OptionsAndParsers();
+  TestApi73AutoplayAndBackgroundColor();
   TestApi69BuildersAndBase64();
   std::printf("webview_test: ok\n");
   return 0;

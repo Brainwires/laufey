@@ -1198,6 +1198,14 @@ class LaufeyBackend {
       const laufey_common::WebViewNowPlayingFields& /*meta*/) {
     return LAUFEY_WEBVIEW_UNSUPPORTED;
   }
+  // API 73: media playback pause & suspension.
+  virtual int32_t WebViewPauseAllMediaPlayback(uint32_t /*webview_id*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewSetMediaPlaybackSuspended(uint32_t /*webview_id*/,
+                                                   bool /*suspended*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.
   virtual std::string MenuSnapshot(int32_t /*kind*/, uint32_t /*id*/) {

@@ -2285,6 +2285,27 @@ static int32_t Backend_WebViewSetNowPlaying(void* data, uint32_t webview_id,
   return backend->WebViewSetNowPlaying(webview_id, meta);
 }
 
+// --- API 73 trampolines -----------------------------------------------------
+
+static int32_t Backend_WebViewPauseAllMediaPlayback(void* data,
+                                                    uint32_t webview_id) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewPauseAllMediaPlayback(webview_id);
+}
+
+static int32_t Backend_WebViewSetMediaPlaybackSuspended(void* data,
+                                                        uint32_t webview_id,
+                                                        int32_t suspended) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewSetMediaPlaybackSuspended(webview_id, suspended != 0);
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* data,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -2975,6 +2996,11 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_list_cookies = Backend_WebViewListCookies;
   backend_api_.webview_delete_cookie = Backend_WebViewDeleteCookie;
   backend_api_.webview_set_now_playing = Backend_WebViewSetNowPlaying;
+  // API 73: media playback pause & suspension.
+  backend_api_.webview_pause_all_media_playback =
+      Backend_WebViewPauseAllMediaPlayback;
+  backend_api_.webview_set_media_playback_suspended =
+      Backend_WebViewSetMediaPlaybackSuspended;
 #if defined(__linux__) || defined(_WIN32) || \
     (defined(__APPLE__) && !TARGET_OS_IPHONE)
   backend_api_.speech_recognition_start =

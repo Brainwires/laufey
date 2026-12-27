@@ -4828,6 +4828,9 @@ void RuntimeLoader::InitializeBackendApi() {
   backend_api_.webview_capture_ex = Backend_WebViewCaptureEx;
   backend_api_.webview_list_cookies = Backend_WebViewListCookies;
   backend_api_.webview_delete_cookie = Backend_WebViewDeleteCookie;
+  // API 73: media playback pause & suspension (unsupported on CEF).
+  backend_api_.webview_pause_all_media_playback = nullptr;
+  backend_api_.webview_set_media_playback_suspended = nullptr;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

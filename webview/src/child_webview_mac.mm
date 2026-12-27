@@ -2461,10 +2461,56 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   } @catch (NSException*) {
   }
 
+  // API 73: autoplay policy.
+  if (options.has_autoplay_policy) {
+    switch (options.autoplay_policy) {
+      case laufey_common::AutoplayPolicy::Allow:
+        config.mediaTypesRequiringUserActionForPlayback =
+            WKAudiovisualMediaTypeNone;
+        break;
+      case laufey_common::AutoplayPolicy::UserGesture:
+        config.mediaTypesRequiringUserActionForPlayback =
+            WKAudiovisualMediaTypeAll;
+        break;
+      case laufey_common::AutoplayPolicy::NoAudio:
+        config.mediaTypesRequiringUserActionForPlayback =
+            WKAudiovisualMediaTypeAudio;
+        break;
+    }
+  }
+
   LaufeyChildWebView* view =
       [[LaufeyChildWebView alloc] initWithFrame:NSZeroRect
                                   configuration:config];
   view.laufeyViewId = id;
+  // API 73: initial background color (prevents default white flash before first
+  // document commit; the page's own CSS background still renders on top).
+  if (options.has_background_color) {
+    const auto& c = options.background_color;
+    if (c.a == 0) {
+      @try {
+        [view setValue:@NO forKey:@"drawsBackground"];
+      } @catch (NSException*) {
+      }
+      if (@available(macOS 12.0, *)) {
+        view.underPageBackgroundColor = [NSColor clearColor];
+      }
+    } else {
+      NSColor* bg = [NSColor colorWithSRGBRed:c.r / 255.0
+                                        green:c.g / 255.0
+                                         blue:c.b / 255.0
+                                        alpha:c.a / 255.0];
+      @try {
+        [view setValue:@NO forKey:@"drawsBackground"];
+      } @catch (NSException*) {
+      }
+      view.wantsLayer = YES;
+      view.layer.backgroundColor = bg.CGColor;
+      if (@available(macOS 12.0, *)) {
+        view.underPageBackgroundColor = bg;
+      }
+    }
+  }
   // WebAuthn through the app's provider (API 63; webauthn_bridge_mac.h).
   laufey_webauthn_mac::Attach((__bridge void*)view, window_id, id);
   // The autofill hook (API 67; autofill_bridge_mac.h).
@@ -3345,11 +3391,16 @@ uint32_t CapabilitiesEx() {
       LAUFEY_WEBVIEW_CAP_EX_THIRD_PARTY_COOKIES | LAUFEY_WEBVIEW_CAP_EX_GPC_JS |
       LAUFEY_WEBVIEW_CAP_EX_INSPECTABLE | LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
       LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES |
-      LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS;
+      LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS |
+      LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY |
+      LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
   if (@available(macOS 11.0, *)) {
     caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE |
             LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
             LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE;
+  }
+  if (@available(macOS 12.0, *)) {
+    caps |= LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION;
   }
   caps |= LAUFEY_WEBVIEW_CAP_EX_PICTURE_IN_PICTURE |
           LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
@@ -4907,6 +4958,31 @@ int32_t SetNowPlaying(uint32_t id,
   if (meta.has_can_previous)
     cc.previousTrackCommand.enabled = meta.can_previous ? YES : NO;
   return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 73 implementations (media playback pause & suspension) --------------
+
+int32_t PauseAllMediaPlayback(uint32_t id) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (@available(macOS 12.0, *)) {
+    [v->view pauseAllMediaPlaybackWithCompletionHandler:nil];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t SetMediaPlaybackSuspended(uint32_t id, bool suspended) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (@available(macOS 12.0, *)) {
+    [v->view setAllMediaPlaybackSuspended:(suspended ? YES : NO)
+                        completionHandler:nil];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
 }
 
 }  // namespace laufey_child_webview_mac

@@ -593,6 +593,9 @@ class WKWebViewBackend : public LaufeyBackend {
   int32_t WebViewSetNowPlaying(
       uint32_t webview_id,
       const laufey_common::WebViewNowPlayingFields& meta) override;
+  int32_t WebViewPauseAllMediaPlayback(uint32_t webview_id) override;
+  int32_t WebViewSetMediaPlaybackSuspended(uint32_t webview_id,
+                                           bool suspended) override;
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -3400,6 +3403,24 @@ int32_t WKWebViewBackend::WebViewSetNowPlaying(
   laufey_common::WebViewNowPlayingFields copy = meta;
   laufey_common::RunOnMainSync(^{
     status = laufey_child_webview_mac::SetNowPlaying(webview_id, copy);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewPauseAllMediaPlayback(uint32_t webview_id) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::PauseAllMediaPlayback(webview_id);
+  });
+  return status;
+}
+
+int32_t WKWebViewBackend::WebViewSetMediaPlaybackSuspended(uint32_t webview_id,
+                                                           bool suspended) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    status = laufey_child_webview_mac::SetMediaPlaybackSuspended(webview_id,
+                                                                 suspended);
   });
   return status;
 }

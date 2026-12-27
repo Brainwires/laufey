@@ -265,6 +265,15 @@ impl WebViewCapabilitiesEx {
   pub fn isolated_process(&self) -> bool {
     self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS)
   }
+  pub fn autoplay_policy(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY)
+  }
+  pub fn background_color(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR)
+  }
+  pub fn media_playback_suspension(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION)
+  }
 }
 
 /// Extended capabilities for child web views (API >= 69). Any thread.
@@ -346,6 +355,12 @@ pub struct WebViewOptions {
   /// Strict per-tab process isolation (API >= 72): unrelated tabs never share
   /// a web content process (only `window.opener` popups share).
   pub isolated_process: Option<bool>,
+  /// Per-view autoplay policy (API >= 73): `"allow"` (default),
+  /// `"user-gesture"`, or `"no-audio"`.
+  pub autoplay_policy: Option<String>,
+  /// Per-view initial background color (API >= 73): `"#rgb"`, `"#rrggbb"`,
+  /// `"#rrggbbaa"`, or `"transparent"`.
+  pub background_color: Option<String>,
 }
 
 /// A JSON array of strings.
@@ -397,6 +412,8 @@ impl WebViewOptions {
       ("contextMenu", &self.context_menu),
       ("fileUrl", &self.file_url),
       ("readAccessUrl", &self.read_access_url),
+      ("autoplayPolicy", &self.autoplay_policy),
+      ("backgroundColor", &self.background_color),
     ];
     for (key, value) in strings {
       if let Some(v) = value {
@@ -1472,6 +1489,21 @@ impl WebView {
     }
   }
 
+  /// Pause all active media playback in this web view without suspending
+  /// future playback (API >= 73).
+  pub fn pause_all_media_playback(&self) -> Result<(), WebViewError> {
+    pause_all_media_playback_with(api(), self.id)
+  }
+
+  /// Suspend (`suspended == true`) or resume (`suspended == false`) all media
+  /// playback in this web view (API >= 73).
+  pub fn set_media_playback_suspended(
+    &self,
+    suspended: bool,
+  ) -> Result<(), WebViewError> {
+    set_media_playback_suspended_with(api(), self.id, suspended)
+  }
+
   /// Close it ([`WebViewEventKind::Closed`] follows). False when already
   /// closed.
   pub fn close(&self) -> bool {
@@ -1480,6 +1512,38 @@ impl WebView {
       Some(f) => unsafe { f(api.backend_data, self.id) },
       None => false,
     }
+  }
+}
+
+fn pause_all_media_playback_with(
+  api: &LaufeyBackendApi,
+  id: u32,
+) -> Result<(), WebViewError> {
+  let Some(f) = api.webview_pause_all_media_playback else {
+    return Err(WebViewError::Unsupported);
+  };
+  let status = unsafe { f(api.backend_data, id) };
+  if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
+  }
+}
+
+fn set_media_playback_suspended_with(
+  api: &LaufeyBackendApi,
+  id: u32,
+  suspended: bool,
+) -> Result<(), WebViewError> {
+  let Some(f) = api.webview_set_media_playback_suspended else {
+    return Err(WebViewError::Unsupported);
+  };
+  let status =
+    unsafe { f(api.backend_data, id, if suspended { 1 } else { 0 }) };
+  if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
   }
 }
 
@@ -3544,5 +3608,109 @@ mod tests {
     assert!(json.contains(r#""inspectable":true"#));
     assert!(json.contains(r#""blockThirdPartyCookies":true"#));
     assert!(json.contains(r#""globalPrivacyControl":false"#));
+  }
+
+  #[test]
+  fn api73_capabilities_options_and_media_suspension() {
+    assert_eq!(ffi::LAUFEY_API_VERSION, 73);
+    assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY, 1 << 21);
+    assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR, 1 << 22);
+    assert_eq!(
+      ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION,
+      1 << 23
+    );
+
+    let none: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    let empty = webview_capabilities_ex_with(&none);
+    assert!(!empty.autoplay_policy());
+    assert!(!empty.background_color());
+    assert!(!empty.media_playback_suspension());
+
+    let caps = WebViewCapabilitiesEx(
+      ffi::LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR
+        | ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION,
+    );
+    assert!(caps.autoplay_policy());
+    assert!(caps.background_color());
+    assert!(caps.media_playback_suspension());
+    assert!(!caps.isolated_process());
+
+    // Options serialization when omitted vs provided.
+    let default_json = WebViewOptions::default().to_json();
+    assert!(!default_json.contains("autoplayPolicy"));
+    assert!(!default_json.contains("backgroundColor"));
+
+    let opts = WebViewOptions {
+      url: "https://example.com".into(),
+      autoplay_policy: Some("no-audio".into()),
+      background_color: Some("#112233cc".into()),
+      ..Default::default()
+    };
+    let json = opts.to_json();
+    assert!(json.contains(r#""autoplayPolicy":"no-audio""#));
+    assert!(json.contains(r##""backgroundColor":"#112233cc""##));
+
+    // Media playback pause / suspension vtable dispatch.
+    assert_eq!(
+      pause_all_media_playback_with(&none, 1),
+      Err(WebViewError::Unsupported)
+    );
+    assert_eq!(
+      set_media_playback_suspended_with(&none, 1, true),
+      Err(WebViewError::Unsupported)
+    );
+
+    static LAST_CALL: Mutex<(u32, i32)> = Mutex::new((0, -1));
+
+    unsafe extern "C" fn fake_pause(_: *mut c_void, id: u32) -> i32 {
+      *LAST_CALL.lock().unwrap() = (id, 99);
+      match id {
+        0 => ffi::LAUFEY_WEBVIEW_CLOSED as i32,
+        9 => ffi::LAUFEY_WEBVIEW_UNSUPPORTED as i32,
+        _ => ffi::LAUFEY_WEBVIEW_OK as i32,
+      }
+    }
+
+    unsafe extern "C" fn fake_suspend(
+      _: *mut c_void,
+      id: u32,
+      suspended: i32,
+    ) -> i32 {
+      *LAST_CALL.lock().unwrap() = (id, suspended);
+      match id {
+        0 => ffi::LAUFEY_WEBVIEW_CLOSED as i32,
+        9 => ffi::LAUFEY_WEBVIEW_UNSUPPORTED as i32,
+        _ => ffi::LAUFEY_WEBVIEW_OK as i32,
+      }
+    }
+
+    let mut api: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    api.webview_pause_all_media_playback = Some(fake_pause);
+    api.webview_set_media_playback_suspended = Some(fake_suspend);
+
+    assert_eq!(pause_all_media_playback_with(&api, 42), Ok(()));
+    assert_eq!(*LAST_CALL.lock().unwrap(), (42, 99));
+    assert_eq!(
+      pause_all_media_playback_with(&api, 0),
+      Err(WebViewError::Closed)
+    );
+    assert_eq!(
+      pause_all_media_playback_with(&api, 9),
+      Err(WebViewError::Unsupported)
+    );
+
+    assert_eq!(set_media_playback_suspended_with(&api, 7, true), Ok(()));
+    assert_eq!(*LAST_CALL.lock().unwrap(), (7, 1));
+    assert_eq!(set_media_playback_suspended_with(&api, 7, false), Ok(()));
+    assert_eq!(*LAST_CALL.lock().unwrap(), (7, 0));
+    assert_eq!(
+      set_media_playback_suspended_with(&api, 0, true),
+      Err(WebViewError::Closed)
+    );
+    assert_eq!(
+      set_media_playback_suspended_with(&api, 9, false),
+      Err(WebViewError::Unsupported)
+    );
   }
 }

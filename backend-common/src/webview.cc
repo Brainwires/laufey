@@ -268,7 +268,51 @@ bool KeyFromCode(const std::string& code, Accelerator* a) {
   return false;
 }
 
+int HexNibble(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F')
+    return 10 + (c - 'A');
+  return -1;
+}
+
 }  // namespace
+
+bool ParseWebViewColor(const std::string& input, WebViewColor* out) {
+  if (!out)
+    return false;
+  if (Lower(input) == "transparent") {
+    *out = {0, 0, 0, 0};
+    return true;
+  }
+  if (input.empty() || input[0] != '#')
+    return false;
+  const size_t len = input.size();
+  if (len != 4 && len != 7 && len != 9)
+    return false;
+  int nibbles[8] = {};
+  for (size_t i = 1; i < len; ++i) {
+    int v = HexNibble(input[i]);
+    if (v < 0)
+      return false;
+    nibbles[i - 1] = v;
+  }
+  if (len == 4) {
+    out->r = static_cast<uint8_t>((nibbles[0] << 4) | nibbles[0]);
+    out->g = static_cast<uint8_t>((nibbles[1] << 4) | nibbles[1]);
+    out->b = static_cast<uint8_t>((nibbles[2] << 4) | nibbles[2]);
+    out->a = 255;
+    return true;
+  }
+  out->r = static_cast<uint8_t>((nibbles[0] << 4) | nibbles[1]);
+  out->g = static_cast<uint8_t>((nibbles[2] << 4) | nibbles[3]);
+  out->b = static_cast<uint8_t>((nibbles[4] << 4) | nibbles[5]);
+  out->a = len == 9 ? static_cast<uint8_t>((nibbles[6] << 4) | nibbles[7])
+                    : static_cast<uint8_t>(255);
+  return true;
+}
 
 bool IsValidWebViewBounds(double x, double y, double width, double height) {
   const double kMax = 1e6;
@@ -518,6 +562,35 @@ int32_t ParseWebViewOptions(const std::string& text, WebViewOptions* out,
       }
       o.isolated_process = v->boolean;
     }
+  }
+  // API 73 optional fields.
+  if (!ReadOptionalString(root, "autoplayPolicy", &value, &present, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  if (present) {
+    if (value == "allow") {
+      o.autoplay_policy = AutoplayPolicy::Allow;
+    } else if (value == "user-gesture") {
+      o.autoplay_policy = AutoplayPolicy::UserGesture;
+    } else if (value == "no-audio") {
+      o.autoplay_policy = AutoplayPolicy::NoAudio;
+    } else {
+      *error =
+          "\"autoplayPolicy\" must be \"allow\", \"user-gesture\" or "
+          "\"no-audio\"";
+      return LAUFEY_WEBVIEW_INVALID;
+    }
+    o.has_autoplay_policy = true;
+  }
+  if (!ReadOptionalString(root, "backgroundColor", &value, &present, error))
+    return LAUFEY_WEBVIEW_INVALID;
+  if (present) {
+    if (!ParseWebViewColor(value, &o.background_color)) {
+      *error =
+          "\"backgroundColor\" must be \"transparent\" or #RGB, #RRGGBB, or "
+          "#RRGGBBAA";
+      return LAUFEY_WEBVIEW_INVALID;
+    }
+    o.has_background_color = true;
   }
   bool has_file_url = false;
   if (!ReadOptionalString(root, "fileUrl", &o.file_url, &has_file_url, error))

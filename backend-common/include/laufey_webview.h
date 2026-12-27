@@ -62,6 +62,14 @@ enum class WebViewPopups { kSameView, kBrowser, kDeny, kWindow };
 // view's DOWNLOAD / PERMISSION_REQUEST events.
 enum class WebViewDownloads { kDeny, kAsk, kBrowser, kApp };
 enum class WebViewPermissions { kDeny, kAsk, kApp };
+enum class AutoplayPolicy { Allow, UserGesture, NoAudio };
+
+struct WebViewColor {
+  uint8_t r = 0;
+  uint8_t g = 0;
+  uint8_t b = 0;
+  uint8_t a = 255;
+};
 
 constexpr const char* kDefaultWebViewPartition = "webview:default";
 
@@ -104,6 +112,11 @@ struct WebViewOptions {
   bool global_privacy_control = false;
   // API 72 creation-time options.
   bool isolated_process = false;
+  // API 73 creation-time options.
+  bool has_autoplay_policy = false;
+  AutoplayPolicy autoplay_policy = AutoplayPolicy::Allow;
+  bool has_background_color = false;
+  WebViewColor background_color{0, 0, 0, 255};
 };
 
 // "forwardKeys" limits: entries, and characters per entry.
@@ -121,6 +134,10 @@ constexpr size_t kMaxWebViewForwardKeyLength = 64;
 int32_t ParseWebViewForwardKeys(const std::string& json_array,
                                 std::vector<std::string>* out,
                                 std::string* error);
+
+// Parses "transparent" (case-insensitive) or hex #RGB, #RRGGBB, #RRGGBBAA
+// (ASCII hex digits only, exact length 4, 7 or 9).
+bool ParseWebViewColor(const std::string& input, WebViewColor* out);
 
 // Parses and validates create_webview's options. Returns LAUFEY_WEBVIEW_OK,
 // LAUFEY_WEBVIEW_INVALID (bad JSON, a missing / mistyped / unknown-valued

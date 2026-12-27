@@ -341,7 +341,9 @@ fn vtable_layout_matches_the_header() {
     webview_capture_ex,
     webview_list_cookies,
     webview_delete_cookie,
-    webview_set_now_playing
+    webview_set_now_playing,
+    webview_pause_all_media_playback,
+    webview_set_media_playback_suspended
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

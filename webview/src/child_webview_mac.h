@@ -150,6 +150,10 @@ int32_t DeleteCookie(const std::string& partition,
 int32_t SetNowPlaying(uint32_t id,
                       const laufey_common::WebViewNowPlayingFields& meta);
 
+// API 73: media playback pause & suspension (macOS 12+).
+int32_t PauseAllMediaPlayback(uint32_t id);
+int32_t SetMediaPlaybackSuspended(uint32_t id, bool suspended);
+
 }  // namespace laufey_child_webview_mac
 
 #endif  // LAUFEY_CHILD_WEBVIEW_MAC_H_

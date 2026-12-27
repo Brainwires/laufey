@@ -1619,7 +1619,7 @@ class ChildClient : public CefClient,
                      cef_window_open_disposition_t target_disposition,
                      bool user_gesture, const CefPopupFeatures& features,
                      CefWindowInfo&, CefRefPtr<CefClient>& client,
-                     CefBrowserSettings&,
+                     CefBrowserSettings& settings,
                      CefRefPtr<CefDictionaryValue>& extra_info,
                      bool*) override {
     ChildView* v = Find(id_);
@@ -1640,8 +1640,13 @@ class ChildClient : public CefClient,
     bool popup = target_disposition == CEF_WOD_NEW_POPUP;
     if (v->options.popups == laufey_common::WebViewPopups::kWindow &&
         user_gesture &&
-        PreparePopupWindow(v, popup_id, url, features, &client, &extra_info))
+        PreparePopupWindow(v, popup_id, url, features, &client, &extra_info)) {
+      if (v->options.has_background_color) {
+        const auto& c = v->options.background_color;
+        settings.background_color = CefColorSetARGB(c.a, c.r, c.g, c.b);
+      }
       return false;  // CEF creates the popup browser (window.opener kept)
+    }
     // No second browser: the policy decides where the URL goes.
     HandlePopup(v, url, popup);
     return true;
@@ -2750,6 +2755,10 @@ uint32_t Create(uint32_t window_id, CefRefPtr<CefWindow> window,
   laufey_common::ContentRules::Instance().NoteView(id, options.partition);
 
   CefBrowserSettings settings;
+  if (options.has_background_color) {
+    const auto& c = options.background_color;
+    settings.background_color = CefColorSetARGB(c.a, c.r, c.g, c.b);
+  }
   CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();
   extra_info->SetBool(kExtraInfoKey, true);
   // Starts blank; OnAfterCreated loads the URL (after the user agent).
@@ -3412,7 +3421,8 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
          LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
          LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
-         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES;
+         LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES |
+         LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,

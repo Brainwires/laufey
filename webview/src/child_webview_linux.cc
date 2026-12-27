@@ -2781,6 +2781,25 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
       std::string("script-message-received::") + kConsoleHandler;
   g_signal_connect(content_manager, signal.c_str(),
                    G_CALLBACK(OnConsoleMessage), IdData(id));
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  WebKitWebsitePolicies* policies = nullptr;
+  if (options.has_autoplay_policy) {
+    WebKitAutoplayPolicy ap = WEBKIT_AUTOPLAY_ALLOW;
+    switch (options.autoplay_policy) {
+      case laufey_common::AutoplayPolicy::Allow:
+        ap = WEBKIT_AUTOPLAY_ALLOW;
+        break;
+      case laufey_common::AutoplayPolicy::UserGesture:
+        ap = WEBKIT_AUTOPLAY_DENY;
+        break;
+      case laufey_common::AutoplayPolicy::NoAudio:
+        ap = WEBKIT_AUTOPLAY_ALLOW_WITHOUT_SOUND;
+        break;
+    }
+    policies = webkit_website_policies_new_with_policies("autoplay", ap,
+                                                         nullptr);
+  }
+#endif
 #if LAUFEY_GTK4
   webkit_user_content_manager_register_script_message_handler(
       content_manager, kConsoleHandler, nullptr);
@@ -2789,32 +2808,79 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   // settings and window.opener) with a content manager of its own. Otherwise
   // the partition's data is its network session; the web context is one of
   // the child views' own, never the app's (ChildWebContext).
-  WebKitWebView* view =
-      related
-          ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view",
-                                         related, "user-content-manager",
-                                         content_manager, nullptr))
-          : WEBKIT_WEB_VIEW(g_object_new(
-                WEBKIT_TYPE_WEB_VIEW, "network-session",
-                ContextFor(options.partition), "web-context", ChildWebContext(),
-                "user-content-manager", content_manager, nullptr));
+  WebKitWebView* view = nullptr;
+  if (related) {
+    view = policies
+               ? WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                     "user-content-manager", content_manager,
+                     "website-policies", policies, nullptr))
+               : WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                     "user-content-manager", content_manager, nullptr));
+  } else {
+    view = policies
+               ? WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "network-session",
+                     ContextFor(options.partition), "web-context",
+                     ChildWebContext(), "user-content-manager", content_manager,
+                     "website-policies", policies, nullptr))
+               : WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "network-session",
+                     ContextFor(options.partition), "web-context",
+                     ChildWebContext(), "user-content-manager", content_manager,
+                     nullptr));
+  }
 #else
   webkit_user_content_manager_register_script_message_handler(content_manager,
                                                               kConsoleHandler);
 
   // A popup's view comes from its opener (its context, settings and the
   // page's window.opener) with a content manager of its own.
-  WebKitWebView* view =
-      related
-          ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view",
-                                         related, "user-content-manager",
-                                         content_manager, nullptr))
-          : WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context",
-                                         ContextFor(options.partition),
-                                         "user-content-manager",
-                                         content_manager, nullptr));
+  WebKitWebView* view = nullptr;
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  if (related) {
+    view = policies
+               ? WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                     "user-content-manager", content_manager,
+                     "website-policies", policies, nullptr))
+               : WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                     "user-content-manager", content_manager, nullptr));
+  } else {
+    view = policies
+               ? WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "web-context",
+                     ContextFor(options.partition), "user-content-manager",
+                     content_manager, "website-policies", policies, nullptr))
+               : WEBKIT_WEB_VIEW(g_object_new(
+                     WEBKIT_TYPE_WEB_VIEW, "web-context",
+                     ContextFor(options.partition), "user-content-manager",
+                     content_manager, nullptr));
+  }
+#else
+  view = related
+             ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+                                            "related-view", related,
+                                            "user-content-manager",
+                                            content_manager, nullptr))
+             : WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context",
+                                            ContextFor(options.partition),
+                                            "user-content-manager",
+                                            content_manager, nullptr));
+#endif
+#endif
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+  if (policies)
+    g_object_unref(policies);
 #endif
   g_object_ref_sink(view);
+  if (options.has_background_color) {
+    const auto& c = options.background_color;
+    GdkRGBA rgba = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
+    webkit_web_view_set_background_color(view, &rgba);
+  }
   // WebAuthn for the view's top frame (webauthn_bridge_linux.h).
   laufey_webauthn_gtk::Attach(view, content_manager, window_id, id);
   // The autofill hook (API 67; autofill_bridge_linux.h).
@@ -3400,12 +3466,14 @@ uint32_t CapabilitiesEx() {
       LAUFEY_WEBVIEW_CAP_EX_SUSPEND | LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
       LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP |
       LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS |
-      LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION;
+      LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION |
+      LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
 #if WEBKIT_CHECK_VERSION(2, 34, 0)
   caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE;
 #endif
 #if WEBKIT_CHECK_VERSION(2, 30, 0)
-  caps |= LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS;
+  caps |= LAUFEY_WEBVIEW_CAP_EX_MEDIA_CONTROLS |
+          LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY;
 #endif
 #if WEBKIT_CHECK_VERSION(2, 42, 0)
   caps |= LAUFEY_WEBVIEW_CAP_EX_COOKIES;

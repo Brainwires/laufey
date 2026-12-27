@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 72
+#define LAUFEY_API_VERSION 73
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -1599,6 +1599,15 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // Strict per-tab process isolation on create_webview (isolatedProcess: true,
 // API >= 72).
 #define LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS (1u << 20)
+// Per-view autoplay policy on create_webview (autoplayPolicy: "allow" |
+// "user-gesture" | "no-audio", API >= 73).
+#define LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY (1u << 21)
+// Per-view initial background color on create_webview (backgroundColor:
+// "#rgb" | "#rrggbb" | "#rrggbbaa" | "transparent", API >= 73).
+#define LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR (1u << 22)
+// Per-view media playback pause / suspension (webview_pause_all_media_playback
+// / webview_set_media_playback_suspended, API >= 73).
+#define LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION (1u << 23)
 
 // Statuses: create_webview's *status_out, webview_navigate's return value,
 // and the result callbacks' `status`.
@@ -4554,6 +4563,19 @@ struct laufey_backend_api {
   // "active"?: bool}.
   int32_t (*webview_set_now_playing)(void* backend_data, uint32_t webview_id,
                                      const char* metadata_json);
+
+  // --- WebView media playback suspension (API >= 73) -------------------------
+  //
+  // Pauses all active media playback in web view `webview_id` without locking
+  // future playback. Returns LAUFEY_WEBVIEW_OK, CLOSED, or UNSUPPORTED.
+  int32_t (*webview_pause_all_media_playback)(void* backend_data,
+                                              uint32_t webview_id);
+  // Suspends (`suspended != 0`) or resumes (`suspended == 0`) all media
+  // playback in web view `webview_id`. Returns LAUFEY_WEBVIEW_OK, CLOSED, or
+  // UNSUPPORTED.
+  int32_t (*webview_set_media_playback_suspended)(void* backend_data,
+                                                  uint32_t webview_id,
+                                                  int32_t suspended);
 };
 
 #ifdef __cplusplus
