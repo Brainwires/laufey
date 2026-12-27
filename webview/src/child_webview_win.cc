@@ -2863,9 +2863,9 @@ void OnControllerCreated(uint32_t id, HRESULT result,
       const auto& c = v->options.background_color;
       // WebView2's put_DefaultBackgroundColor strictly accepts A == 0 or
       // A == 255 (intermediate alpha returns E_INVALIDARG).
-      COREWEBVIEW2_COLOR color =
-          c.a == 0 ? COREWEBVIEW2_COLOR{0, 0, 0, 0}
-                   : COREWEBVIEW2_COLOR{255, c.r, c.g, c.b};
+      COREWEBVIEW2_COLOR color = c.a == 0
+                                     ? COREWEBVIEW2_COLOR{0, 0, 0, 0}
+                                     : COREWEBVIEW2_COLOR{255, c.r, c.g, c.b};
       controller2->put_DefaultBackgroundColor(color);
     }
   }
@@ -3148,9 +3148,9 @@ std::map<AutoplayEnvKey, AutoplayEnvCacheEntry>& AutoplayEnvironments() {
 
 std::wstring AutoplayUserDataFolder(const std::string& partition,
                                     laufey_common::AutoplayPolicy policy) {
-  std::string policy_tag =
-      policy == laufey_common::AutoplayPolicy::NoAudio ? "no-audio"
-                                                       : "user-gesture";
+  std::string policy_tag = policy == laufey_common::AutoplayPolicy::NoAudio
+                               ? "no-audio"
+                               : "user-gesture";
   std::string leaf =
       laufey_common::PartitionDirName(partition) + "-" + policy_tag;
   std::string base = laufey_common::AppDataSubdir("WebView2-autoplay");

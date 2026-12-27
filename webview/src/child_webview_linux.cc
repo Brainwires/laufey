@@ -2796,8 +2796,8 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
         ap = WEBKIT_AUTOPLAY_ALLOW_WITHOUT_SOUND;
         break;
     }
-    policies = webkit_website_policies_new_with_policies("autoplay", ap,
-                                                         nullptr);
+    policies =
+        webkit_website_policies_new_with_policies("autoplay", ap, nullptr);
   }
 #endif
 #if LAUFEY_GTK4
@@ -2810,14 +2810,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   // the child views' own, never the app's (ChildWebContext).
   WebKitWebView* view = nullptr;
   if (related) {
-    view = policies
-               ? WEBKIT_WEB_VIEW(g_object_new(
-                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
-                     "user-content-manager", content_manager,
-                     "website-policies", policies, nullptr))
-               : WEBKIT_WEB_VIEW(g_object_new(
-                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
-                     "user-content-manager", content_manager, nullptr));
+    view = policies ? WEBKIT_WEB_VIEW(g_object_new(
+                          WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                          "user-content-manager", content_manager,
+                          "website-policies", policies, nullptr))
+                    : WEBKIT_WEB_VIEW(g_object_new(
+                          WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                          "user-content-manager", content_manager, nullptr));
   } else {
     view = policies
                ? WEBKIT_WEB_VIEW(g_object_new(
@@ -2825,11 +2824,11 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
                      ContextFor(options.partition), "web-context",
                      ChildWebContext(), "user-content-manager", content_manager,
                      "website-policies", policies, nullptr))
-               : WEBKIT_WEB_VIEW(g_object_new(
-                     WEBKIT_TYPE_WEB_VIEW, "network-session",
-                     ContextFor(options.partition), "web-context",
-                     ChildWebContext(), "user-content-manager", content_manager,
-                     nullptr));
+               : WEBKIT_WEB_VIEW(
+                     g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session",
+                                  ContextFor(options.partition), "web-context",
+                                  ChildWebContext(), "user-content-manager",
+                                  content_manager, nullptr));
   }
 #else
   webkit_user_content_manager_register_script_message_handler(content_manager,
@@ -2840,14 +2839,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   WebKitWebView* view = nullptr;
 #if WEBKIT_CHECK_VERSION(2, 30, 0)
   if (related) {
-    view = policies
-               ? WEBKIT_WEB_VIEW(g_object_new(
-                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
-                     "user-content-manager", content_manager,
-                     "website-policies", policies, nullptr))
-               : WEBKIT_WEB_VIEW(g_object_new(
-                     WEBKIT_TYPE_WEB_VIEW, "related-view", related,
-                     "user-content-manager", content_manager, nullptr));
+    view = policies ? WEBKIT_WEB_VIEW(g_object_new(
+                          WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                          "user-content-manager", content_manager,
+                          "website-policies", policies, nullptr))
+                    : WEBKIT_WEB_VIEW(g_object_new(
+                          WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                          "user-content-manager", content_manager, nullptr));
   } else {
     view = policies
                ? WEBKIT_WEB_VIEW(g_object_new(
@@ -2860,15 +2858,13 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
                      content_manager, nullptr));
   }
 #else
-  view = related
-             ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
-                                            "related-view", related,
-                                            "user-content-manager",
-                                            content_manager, nullptr))
-             : WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context",
-                                            ContextFor(options.partition),
-                                            "user-content-manager",
-                                            content_manager, nullptr));
+  view = related ? WEBKIT_WEB_VIEW(g_object_new(
+                       WEBKIT_TYPE_WEB_VIEW, "related-view", related,
+                       "user-content-manager", content_manager, nullptr))
+                 : WEBKIT_WEB_VIEW(g_object_new(
+                       WEBKIT_TYPE_WEB_VIEW, "web-context",
+                       ContextFor(options.partition), "user-content-manager",
+                       content_manager, nullptr));
 #endif
 #endif
 #if WEBKIT_CHECK_VERSION(2, 30, 0)
