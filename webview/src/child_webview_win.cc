@@ -3666,8 +3666,8 @@ bool CloseView(uint32_t id, bool close_popup_window) {
     v->parent_was_fullscreen = false;
     if (restore_parent && v->parent) {
       if (HWND root = GetAncestor(v->parent, GA_ROOT)) {
-        laufey_common::WinSetWindowState(
-            root, v->window_id, LAUFEY_WINDOW_ACTION_LEAVE_FULLSCREEN);
+        laufey_common::WinSetWindowState(root, v->window_id,
+                                         LAUFEY_WINDOW_ACTION_LEAVE_FULLSCREEN);
       }
     }
   }
