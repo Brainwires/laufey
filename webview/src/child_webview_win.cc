@@ -112,6 +112,7 @@
 #include "laufey_notifications.h"
 #include "laufey_passkey.h"
 #include "laufey_webview_clear.h"
+#include "laufey_window.h"
 #include "WebView2EnvironmentOptions.h"
 #include <win32_menu.h>
 
@@ -190,6 +191,10 @@ struct ChildView {
   ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> exception_receiver;
   EventRegistrationToken console_token = {};
   EventRegistrationToken exception_token = {};
+  // HTML5 element fullscreen state (ContainsFullScreenElementChanged).
+  bool in_element_fullscreen = false;
+  bool parent_was_fullscreen = false;
+  EventRegistrationToken fullscreen_token = {};
   WebViewOptions options;
   // The URL to load once the controller exists (and the state's URL until
   // the first URL event).
@@ -1127,6 +1132,22 @@ void ApplyBounds(ChildView* v) {
     v->page->get_Bounds(&page);
   else if (v->options.popup_window && v->parent)
     GetClientRect(v->parent, &page);
+  if (v->in_element_fullscreen) {
+    RECT area = {0, 0, 0, 0};
+    if (v->parent)
+      GetClientRect(v->parent, &area);
+    else if (v->page)
+      v->page->get_Bounds(&area);
+    int width = area.right - area.left;
+    int height = area.bottom - area.top;
+    SetWindowPos(v->host, HWND_TOP, area.left, area.top, width, height,
+                 SWP_NOACTIVATE);
+    if (v->controller) {
+      RECT inner = {0, 0, width, height};
+      v->controller->put_Bounds(inner);
+    }
+    return;
+  }
   if (v->options.popup_window) {
     int width = page.right - page.left;
     int height = page.bottom - page.top;
@@ -2535,6 +2556,43 @@ void Configure(ChildView* view) {
           .Get(),
       nullptr);
 
+  webview->add_ContainsFullScreenElementChanged(
+      Callback<ICoreWebView2ContainsFullScreenElementChangedEventHandler>(
+          [id](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+            ChildView* v = Find(id);
+            if (!v || !sender)
+              return S_OK;
+            BOOL contains_fs = FALSE;
+            if (FAILED(sender->get_ContainsFullScreenElement(&contains_fs)))
+              return S_OK;
+            HWND root = v->parent ? GetAncestor(v->parent, GA_ROOT) : nullptr;
+            if (contains_fs) {
+              if (!v->in_element_fullscreen) {
+                v->in_element_fullscreen = true;
+                v->parent_was_fullscreen =
+                    laufey_common::WinIsFullscreen(v->window_id);
+                if (root && !v->parent_was_fullscreen) {
+                  laufey_common::WinSetWindowState(
+                      root, v->window_id,
+                      LAUFEY_WINDOW_ACTION_ENTER_FULLSCREEN);
+                }
+              }
+              ApplyBounds(v);
+            } else if (v->in_element_fullscreen) {
+              v->in_element_fullscreen = false;
+              bool restore_parent = !v->parent_was_fullscreen;
+              v->parent_was_fullscreen = false;
+              if (root && restore_parent) {
+                laufey_common::WinSetWindowState(
+                    root, v->window_id, LAUFEY_WINDOW_ACTION_LEAVE_FULLSCREEN);
+              }
+              ApplyBounds(v);
+            }
+            return S_OK;
+          })
+          .Get(),
+      &view->fullscreen_token);
+
   webview->add_DocumentTitleChanged(
       Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
           [id](ICoreWebView2* sender, IUnknown*) -> HRESULT {
@@ -3600,6 +3658,19 @@ bool CloseView(uint32_t id, bool close_popup_window) {
   // Its downloads, permission requests and cert errors end before CLOSED.
   EndDownloadsAndPermissions(v.get());
   CancelPendingCertErrorsOfView(id);
+  if (v->webview && v->fullscreen_token.value != 0)
+    v->webview->remove_ContainsFullScreenElementChanged(v->fullscreen_token);
+  if (v->in_element_fullscreen) {
+    v->in_element_fullscreen = false;
+    bool restore_parent = !v->parent_was_fullscreen;
+    v->parent_was_fullscreen = false;
+    if (restore_parent && v->parent) {
+      if (HWND root = GetAncestor(v->parent, GA_ROOT)) {
+        laufey_common::WinSetWindowState(
+            root, v->window_id, LAUFEY_WINDOW_ACTION_LEAVE_FULLSCREEN);
+      }
+    }
+  }
   if (v->console_receiver)
     v->console_receiver->remove_DevToolsProtocolEventReceived(v->console_token);
   if (v->exception_receiver)

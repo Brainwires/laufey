@@ -164,6 +164,9 @@ struct ChildView {
   std::chrono::steady_clock::time_point last_cpu_wall;
   bool has_cpu_sample = false;
   double last_cpu_percent = 0.0;
+  // HTML5 element fullscreen state (WKWebView.fullscreenState on macOS 13+).
+  bool in_element_fullscreen = false;
+  bool observing_fullscreen_state = false;
 };
 
 void ClearNowPlayingIfOwned(uint32_t view_id);
@@ -1251,7 +1254,21 @@ NSRect FrameFor(NSView* parent, const laufey_common::WebViewBounds& b) {
                     b.height);
 }
 
+bool IsInElementFullscreen(const ChildView* v) {
+  if (!v || !v->view)
+    return false;
+  if (@available(macOS 13.0, *)) {
+    if (v->view.fullscreenState != WKFullscreenStateNotInFullscreen)
+      return true;
+  }
+  return v->in_element_fullscreen;
+}
+
+void KeepPageMovesOffChildren(NSView* page_view);
+
 void ApplyFrame(ChildView* v) {
+  if (IsInElementFullscreen(v))
+    return;
   NSView* parent = v->view.superview;
   if (!parent)
     return;
@@ -1266,6 +1283,23 @@ void ApplyFrame(ChildView* v) {
   v->view.autoresizingMask =
       NSViewMaxXMargin |
       (parent.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin);
+}
+
+// Restores frame, visibility, and mouse hit-testing / cursor tracking after a
+// child view exits element fullscreen or PiP, or returns to visible state.
+void RefreshViewAfterMediaTransition(ChildView* v) {
+  if (!v || !v->view || IsInElementFullscreen(v))
+    return;
+  v->view.hidden = v->suspended || !v->visible;
+  ApplyFrame(v);
+  if (v->visible && !v->suspended) {
+    if (v->view.superview)
+      KeepPageMovesOffChildren(v->view.superview);
+    [v->view setNeedsLayout:YES];
+    if (v->view.window)
+      [v->view.window invalidateCursorRectsForView:v->view];
+    [v->view setNeedsDisplay:YES];
+  }
 }
 
 // The page view's own mouse moves stay off its child web views. WebKit
@@ -1682,6 +1716,25 @@ WKWebView* OpenPopupWindow(ChildView* opener,
   ChildView* v = Find(self.viewId);
   if (!v)
     return;
+  if ([keyPath isEqualToString:@"fullscreenState"]) {
+    if (@available(macOS 13.0, *)) {
+      bool now_fs = v->view.fullscreenState != WKFullscreenStateNotInFullscreen;
+      bool was_fs = v->in_element_fullscreen;
+      v->in_element_fullscreen = now_fs;
+      if (was_fs && !now_fs) {
+        RefreshViewAfterMediaTransition(v);
+        // WKFullScreenWindowController can finish re-attaching and adjusting
+        // the view's frame asynchronously after fullscreenState transitions to
+        // NotInFullscreen; re-apply saved bounds on the next runloop turn.
+        uint32_t view_id = v->id;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (ChildView* cur = Find(view_id))
+            RefreshViewAfterMediaTransition(cur);
+        });
+      }
+    }
+    return;
+  }
   if ([keyPath isEqualToString:@"title"]) {
     std::string title = Utf8(v->view.title);
     // A popup's window is titled after its page.
@@ -2233,12 +2286,15 @@ WKWebView* OpenPopupWindow(ChildView* opener,
   id title = body[@"title"];
   id artist = body[@"artist"];
   id artwork = body[@"artwork"];
+  bool was_pip = v->media_pip;
   if ([playing isKindOfClass:[NSNumber class]])
     v->media_playing = [playing boolValue];
   if ([audible isKindOfClass:[NSNumber class]])
     v->media_audible = [audible boolValue];
   if ([pip isKindOfClass:[NSNumber class]])
     v->media_pip = [pip boolValue];
+  if (was_pip && !v->media_pip)
+    RefreshViewAfterMediaTransition(v);
   if ([title isKindOfClass:[NSString class]])
     v->media_title = Truncated(Utf8(title), 512);
   if ([artist isKindOfClass:[NSString class]])
@@ -2422,6 +2478,13 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
                           forKey:@"allowsPictureInPictureMediaPlayback"];
   } @catch (NSException*) {
   }
+  if (@available(macOS 12.3, *)) {
+    config.preferences.elementFullscreenEnabled = YES;
+  }
+  @try {
+    [config.preferences setValue:@YES forKey:@"fullScreenEnabled"];
+  } @catch (NSException*) {
+  }
   AttachExtensionControllerToConfig(config, options.partition);
   if (!options.clipboard_read || !options.clipboard_write) {
     NSString* clip = [kClipboardShim
@@ -2528,6 +2591,14 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
     view.inspectable = initial_inspectable;
   for (NSString* key in @[ @"title", @"URL", @"canGoBack", @"canGoForward" ])
     [view addObserver:delegate forKeyPath:key options:0 context:nullptr];
+  bool observing_fullscreen_state = false;
+  if (@available(macOS 13.0, *)) {
+    [view addObserver:delegate
+           forKeyPath:@"fullscreenState"
+              options:0
+              context:nullptr];
+    observing_fullscreen_state = true;
+  }
 
   ChildView& v = Views()[id];
   v.id = id;
@@ -2539,6 +2610,7 @@ LaufeyChildWebView* MakeView(uint32_t id, uint32_t window_id,
   v.visible = options.visible;
   v.inspectable = initial_inspectable;
   v.allowed_file_root = options.read_access_url;
+  v.observing_fullscreen_state = observing_fullscreen_state;
   // Content blocking (API 66) & privacy policy (API 69) before the first load.
   laufey_common::ContentRules::Instance().NoteView(id, options.partition,
                                                    opener_id);
@@ -2780,6 +2852,7 @@ bool SetVisible(uint32_t id, bool visible) {
   ChildView* v = Find(id);
   if (!v)
     return false;
+  bool was_hidden = v->view.hidden;
   v->visible = visible;
   if (!visible) {
     // The keyboard goes back to the page (FOCUS "hidden"), not wherever
@@ -2789,7 +2862,11 @@ bool SetVisible(uint32_t id, bool visible) {
     if (!v)
       return false;
   }
+  if (IsInElementFullscreen(v))
+    return true;
   v->view.hidden = v->suspended || !visible;
+  if (visible && was_hidden && !v->suspended)
+    RefreshViewAfterMediaTransition(v);
   return true;
 }
 
@@ -3059,7 +3136,7 @@ bool Restack(const std::vector<uint32_t>& bottom_to_top) {
   NSResponder* responder = nil;
   for (uint32_t id : bottom_to_top) {
     ChildView* v = Find(id);
-    if (!v || !v->view.superview)
+    if (!v || !v->view.superview || IsInElementFullscreen(v))
       continue;
     if (!window) {
       window = v->view.window;
@@ -3092,6 +3169,8 @@ bool CloseView(uint32_t id, bool close_popup_window) {
     }
     for (NSString* key in @[ @"title", @"URL", @"canGoBack", @"canGoForward" ])
       [v.view removeObserver:v.delegate forKeyPath:key];
+    if (v.observing_fullscreen_state)
+      [v.view removeObserver:v.delegate forKeyPath:@"fullscreenState"];
     [v.view.configuration.userContentController
         removeScriptMessageHandlerForName:kConsoleHandler];
     [v.view.configuration.userContentController

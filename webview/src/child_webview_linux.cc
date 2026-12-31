@@ -186,6 +186,9 @@ struct ChildView {
   // API 72 state.
   bool suspended = false;
   bool pre_suspend_muted = false;
+  // HTML5 element fullscreen state (enter-fullscreen / leave-fullscreen).
+  bool in_element_fullscreen = false;
+  bool parent_was_fullscreen = false;
 };
 
 void ClearLinuxMprisIfOwned(uint32_t view_id);
@@ -958,8 +961,9 @@ gboolean OnGetChildPosition(GtkOverlay* overlay, GtkWidget* widget,
   GtkRequisition min;
   gtk_widget_get_preferred_size(widget, &min, nullptr);
   (void)data;
-  if (v->options.popup_window) {
-    // A popup's view fills its window's page.
+  if (v->options.popup_window || v->in_element_fullscreen) {
+    // A popup's view, or a child view in HTML5 element fullscreen, fills its
+    // window's overlay.
     allocation->x = 0;
     allocation->y = 0;
 #if LAUFEY_GTK4
@@ -2769,6 +2773,69 @@ namespace {
 // A view's WebKitWebView, set up and recorded under `id` (the sink already
 // added) in `overlay`. `related`: the opener of a popup (its web context, so
 // its partition, and window.opener), else none.
+GtkWindow* ToplevelWindow(ChildView* v) {
+  if (!v || !v->view)
+    return nullptr;
+#if LAUFEY_GTK4
+  GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(v->view));
+  return (root && GTK_IS_WINDOW(root)) ? GTK_WINDOW(root) : nullptr;
+#else
+  GtkWidget* tl = gtk_widget_get_toplevel(GTK_WIDGET(v->view));
+  return (tl && GTK_IS_WINDOW(tl)) ? GTK_WINDOW(tl) : nullptr;
+#endif
+}
+
+bool IsGtkWindowFullscreen(GtkWindow* win) {
+  if (!win)
+    return false;
+#if LAUFEY_GTK4
+  return gtk_window_is_fullscreen(win) != FALSE;
+#else
+  GdkWindow* gwin = gtk_widget_get_window(GTK_WIDGET(win));
+  return gwin && (gdk_window_get_state(gwin) & GDK_WINDOW_STATE_FULLSCREEN);
+#endif
+}
+
+gboolean OnEnterFullscreen(WebKitWebView*, gpointer data) {
+  ChildView* v = Find(DataId(data));
+  if (!v || !v->view)
+    return FALSE;
+  GtkWindow* win = ToplevelWindow(v);
+  if (!v->in_element_fullscreen) {
+    v->parent_was_fullscreen = IsGtkWindowFullscreen(win);
+    v->in_element_fullscreen = true;
+  }
+  if (v->overlay) {
+    GtkWidget* widget = GTK_WIDGET(v->view);
+#if LAUFEY_GTK4
+    gtk_widget_insert_before(widget, v->overlay, nullptr);
+#else
+    gtk_overlay_reorder_overlay(GTK_OVERLAY(v->overlay), widget, -1);
+#endif
+  }
+  if (win && !v->parent_was_fullscreen)
+    gtk_window_fullscreen(win);
+  gtk_widget_queue_resize(GTK_WIDGET(v->view));
+  return TRUE;
+}
+
+gboolean OnLeaveFullscreen(WebKitWebView*, gpointer data) {
+  ChildView* v = Find(DataId(data));
+  if (!v || !v->view)
+    return FALSE;
+  if (v->in_element_fullscreen) {
+    v->in_element_fullscreen = false;
+    bool restore_parent = !v->parent_was_fullscreen;
+    v->parent_was_fullscreen = false;
+    if (restore_parent) {
+      if (GtkWindow* win = ToplevelWindow(v))
+        gtk_window_unfullscreen(win);
+    }
+    gtk_widget_queue_resize(GTK_WIDGET(v->view));
+  }
+  return TRUE;
+}
+
 WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
                         WebKitWebView* related, const WebViewOptions& options) {
   WebKitUserContentManager* content_manager = webkit_user_content_manager_new();
@@ -2898,6 +2965,7 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   // getUserMedia exists (WebKitGTK leaves it off); who may capture is
   // OnPermissionRequest's decision.
   webkit_settings_set_enable_media_stream(settings, TRUE);
+  webkit_settings_set_enable_fullscreen(settings, TRUE);
   // "allowPopups": "window": only a popup a user action started opens one.
   if (options.popups == laufey_common::WebViewPopups::kWindow)
     webkit_settings_set_javascript_can_open_windows_automatically(settings,
@@ -2928,6 +2996,10 @@ WebKitWebView* MakeView(uint32_t id, uint32_t window_id, GtkWidget* overlay,
   ConnectInput(view, data);
   g_signal_connect(view, "close", G_CALLBACK(OnClose), data);
   g_signal_connect(view, "ready-to-show", G_CALLBACK(OnReadyToShow), data);
+  g_signal_connect(view, "enter-fullscreen", G_CALLBACK(OnEnterFullscreen),
+                   data);
+  g_signal_connect(view, "leave-fullscreen", G_CALLBACK(OnLeaveFullscreen),
+                   data);
   g_signal_connect(webkit_web_view_get_back_forward_list(view), "changed",
                    G_CALLBACK(OnBackForwardChanged), data);
 
@@ -3220,6 +3292,10 @@ bool CloseView(uint32_t id, bool close_popup_window) {
       v.content_manager, kConsoleHandler);
 #endif
   webkit_web_view_stop_loading(v.view);
+  if (v.in_element_fullscreen && !v.parent_was_fullscreen) {
+    if (GtkWindow* win = ToplevelWindow(&v))
+      gtk_window_unfullscreen(win);
+  }
   GtkWidget* widget = GTK_WIDGET(v.view);
 #if LAUFEY_GTK4
   // Out of the overlay; the reference below is the last (GTK 4 has no

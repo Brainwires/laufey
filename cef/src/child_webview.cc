@@ -181,6 +181,8 @@ struct ChildView {
   laufey_common::WebViewBounds bounds;
   bool visible = true;
   bool focused = false;
+  bool in_element_fullscreen = false;
+  bool parent_was_fullscreen = false;
   // Why laufey is moving the focus out (kWebViewFocusHidden / Blur).
   const char* focus_reason = nullptr;
   // Forwarded keydowns whose keyup goes to the app too.
@@ -1516,6 +1518,8 @@ void InjectContentStyles(uint32_t view_id, CefRefPtr<CefBrowser> browser,
     frame->ExecuteJavaScript(script, doc.url, 0);
 }
 
+CefRect OverlayRect(ChildView* v);
+
 // Every browser of a child view shares this client type (one per view).
 class ChildClient : public CefClient,
                     public CefLifeSpanHandler,
@@ -1715,6 +1719,32 @@ class ChildClient : public CefClient,
     ChildView* v = Find(id_);
     if (v && frame && frame->IsMain())
       MaybeSendUrl(v);
+  }
+
+  void OnFullscreenModeChange(CefRefPtr<CefBrowser>, bool fullscreen) override {
+    ChildView* v = Find(id_);
+    if (!v)
+      return;
+    CefRefPtr<CefWindow> win =
+        v->page_view ? v->page_view->GetWindow() : nullptr;
+    if (fullscreen) {
+      if (!v->in_element_fullscreen) {
+        v->in_element_fullscreen = true;
+        v->parent_was_fullscreen = win && win->IsFullscreen();
+        if (win && !v->parent_was_fullscreen)
+          win->SetFullscreen(true);
+      }
+      if (v->overlay && v->overlay->IsValid())
+        v->overlay->SetBounds(OverlayRect(v));
+    } else if (v->in_element_fullscreen) {
+      v->in_element_fullscreen = false;
+      bool restore_parent = !v->parent_was_fullscreen;
+      v->parent_was_fullscreen = false;
+      if (win && restore_parent)
+        win->SetFullscreen(false);
+      if (v->overlay && v->overlay->IsValid())
+        v->overlay->SetBounds(OverlayRect(v));
+    }
   }
 
   bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t level,
@@ -2400,8 +2430,9 @@ class ChildViewDelegate : public CefBrowserViewDelegate {
 
 CefRect OverlayRect(ChildView* v) {
   CefRect page = v->page_view ? v->page_view->GetBounds() : CefRect();
-  // A popup's view fills its window's page area.
-  if (v->options.popup_window)
+  // A popup's view, or a child view in HTML5 element fullscreen, fills its
+  // window's page area.
+  if (v->options.popup_window || v->in_element_fullscreen)
     return page;
   auto round = [](double d) {
     return static_cast<int>(d < 0 ? d - 0.5 : d + 0.5);
@@ -3144,6 +3175,15 @@ bool Close(uint32_t id) {
   if (!v)
     return false;
   v->closing = true;
+  if (v->in_element_fullscreen) {
+    v->in_element_fullscreen = false;
+    bool restore_parent = !v->parent_was_fullscreen;
+    v->parent_was_fullscreen = false;
+    if (restore_parent && v->page_view) {
+      if (CefRefPtr<CefWindow> win = v->page_view->GetWindow())
+        win->SetFullscreen(false);
+    }
+  }
   FailPending(v, "the web view is closed");
   // Its downloads and requests end ("cancelled") before CLOSED.
   EndAppRequests(id);
