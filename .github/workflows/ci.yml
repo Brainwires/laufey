@@ -71,8 +71,43 @@ env:
 # slot, else the GitHub image at once (fork pull requests: GitHub only). Every other job stays on GitHub's images, for the gap each
 # job names.
 jobs:
+  # Exact-SHA reuse guard (scripts/tag_reuse.py): on a `v*` tag push or a
+  # fast-forward push to `development-denext` / `main`, when a prior completed
+  # green full-matrix run of this workflow on the exact same commit already
+  # exists (same repository, never a fork, and with all 18 live `laufey-*`
+  # archive artifacts for a tag), skip rebuilding the 40-job matrix and let
+  # `release` download the 18 verified archives from that run directly.
+  verified:
+    name: verified-SHA reuse
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse_run_id: ${{ steps.check.outputs.reuse_run_id || '' }}
+    steps:
+      - id: checkout
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && (github.ref == 'refs/heads/development-denext' || github.ref == 'refs/heads/main'))
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/tag_reuse.py
+          sparse-checkout-cone-mode: false
+      - id: check
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && (github.ref == 'refs/heads/development-denext' || github.ref == 'refs/heads/main'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 -I scripts/tag_reuse.py
+
   runners:
     name: pick runners
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && (needs.verified.outputs.reuse_run_id == '' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -88,13 +123,15 @@ jobs:
           # e2e leg on a full run (our denext-windows-arm64 pool, else GitHub's windows-11-arm).
           jobs: >-
             ${{ format('{0} {1} {2}',
-            ((github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && inputs.macos_runner != 'macos-15-intel') && 'e2e_macos_cef=macos-arm64@macos-15 e2e_macos_webview=macos-arm64@macos-15 e2e_macos_winit=macos-arm64@macos-15 cef_macos_arm64=macos-arm64@macos-15 webview_macos_arm64=macos-arm64@macos-15 winit_macos_arm64=macos-arm64@macos-15 winit_common_macos=macos-arm64@macos-15' || '',
+            (needs.verified.outputs.reuse_run_id == '' && (github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && inputs.macos_runner != 'macos-15-intel') && 'e2e_macos_cef=macos-arm64@macos-15 e2e_macos_webview=macos-arm64@macos-15 e2e_macos_winit=macos-arm64@macos-15 cef_macos_arm64=macos-arm64@macos-15 webview_macos_arm64=macos-arm64@macos-15 winit_macos_arm64=macos-arm64@macos-15 winit_common_macos=macos-arm64@macos-15' || '',
             startsWith(github.ref, 'refs/tags/v') && 'release=linux-x64' || '',
-            (github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full)) && 'e2e_windows_arm64_webview=windows-arm64@windows-11-arm' || '') }}
+            (needs.verified.outputs.reuse_run_id == '' && (github.ref == 'refs/heads/development-denext' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.full))) && 'e2e_windows_arm64_webview=windows-arm64@windows-11-arm' || '') }}
           vars: ${{ toJSON(vars) }}
 
   lint:
     name: lint
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: sudo apt-get (inert in the self-hosted Linux containers).
     runs-on: ubuntu-latest
     steps:
@@ -154,6 +191,10 @@ jobs:
       - name: Net log reader tests
         run: scripts/test-netlog-hosts.sh
 
+      # Exact-SHA tag/branch reuse guard tests (offline).
+      - name: Tag reuse guard tests
+        run: python3 -I scripts/tag_reuse_test.py
+
       # Warns when the pinned CEF's Chromium is 2 majors behind Chrome stable
       # and fails at 3, unless a dated cef/staleness-waiver for this pin
       # covers it (docs/backends.md, "CEF bump cadence").
@@ -165,6 +206,8 @@ jobs:
   # vulnerability; unmaintained/unsound/yanked warnings are printed only.
   cargo-audit:
     name: cargo audit
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: the trigger (see the jobs: header).
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -182,6 +225,8 @@ jobs:
 
   test:
     name: cargo test (capi)
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: the trigger (see the jobs: header).
     runs-on: ubuntu-latest
     steps:
@@ -415,8 +460,8 @@ jobs:
   # display, but several are per-OS (cfg-gated), so every desktop OS runs them.
   test-winit-common:
     name: cargo test (backend-winit-common) / ${{ matrix.os }}
-    needs: runners
-    if: ${{ !cancelled() }}
+    needs: [verified, runners]
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.pick] || matrix.os }}
     strategy:
       fail-fast: false
@@ -455,6 +500,8 @@ jobs:
   # call it happens to, where a plain run only hangs now and then.
   tsan:
     name: ThreadSanitizer (backend-common)
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: sudo sysctl / apt-get (no capability, sudo inert in the self-hosted Linux containers).
     runs-on: ubuntu-24.04
     env:
@@ -570,6 +617,8 @@ jobs:
   # here: exit 77 fails the step.
   clipboard-linux:
     name: clipboard (headless sway + Xvfb)
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: a `container:` job (no Docker socket in the self-hosted Linux containers).
     runs-on: ubuntu-latest
     container: ubuntu:26.04
@@ -612,6 +661,8 @@ jobs:
   # backend against the library built with `virt-test` (required here).
   passkeys-linux:
     name: passkeys (libwebauthn) / ${{ matrix.os }}
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -676,8 +727,8 @@ jobs:
 
   build-winit:
     name: winit / ${{ matrix.target }}
-    needs: runners
-    if: ${{ !cancelled() }}
+    needs: [verified, runners]
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.pick] || matrix.os }}
     strategy:
       fail-fast: false
@@ -761,8 +812,8 @@ jobs:
   #                      along (--scheme-body), plus the dedicated modes.
   native-e2e:
     name: native-e2e / ${{ matrix.backend }} / ${{ matrix.os }}
-    needs: runners
-    if: ${{ !cancelled() }}
+    needs: [verified, runners]
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.pick] || matrix.os }}
     # Backstop; each e2e step below has its own, much shorter, timeout.
     timeout-minutes: 90
@@ -1426,8 +1477,8 @@ jobs:
 
   build-webview:
     name: webview / ${{ matrix.target }}
-    needs: runners
-    if: ${{ !cancelled() }}
+    needs: [verified, runners]
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.pick] || matrix.os }}
     # Keep the macOS minimum in sync with LSMinimumSystemVersion in
     # webview/macos/Info.plist.in (denoland/deno#35764). Ignored on non-macOS
@@ -1575,6 +1626,8 @@ jobs:
   # host's `laufey: sandbox: <mode>` line and, from outside, the renderers.
   sandbox-modes-linux:
     name: native-e2e / cef sandbox modes / ubuntu-24.04
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: sudo sysctl (AppArmor userns) and a root-owned setuid chrome-sandbox.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1664,6 +1717,8 @@ jobs:
 
   e2e-cef-linux:
     name: e2e / cef / x86_64-unknown-linux-gnu (Xvfb)
+    needs: verified
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     # Stays on GitHub-hosted: sudo apt-get (inert in the self-hosted Linux containers).
     runs-on: ubuntu-latest
     steps:
@@ -1728,8 +1783,8 @@ jobs:
 
   build-cef:
     name: cef / ${{ matrix.target }}
-    needs: runners
-    if: ${{ !cancelled() }}
+    needs: [verified, runners]
+    if: ${{ !cancelled() && needs.verified.result == 'success' && needs.verified.outputs.reuse_run_id == '' }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}')[matrix.pick] || matrix.os }}
     strategy:
       fail-fast: false
@@ -1943,9 +1998,11 @@ jobs:
 
   release:
     # Every check gates the release, not only the builds whose artifacts it
-    # publishes.
+    # publishes — either built in this run, or verified on the exact same
+    # commit in a prior full-matrix run (scripts/tag_reuse.py).
     needs:
       [
+        verified,
         runners,
         lint,
         test,
@@ -1959,8 +2016,9 @@ jobs:
         build-cef,
       ]
     if: >-
-      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
-      && needs.lint.result == 'success'
+      ${{ !cancelled() && needs.verified.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+      && (needs.verified.outputs.reuse_run_id != ''
+      || (needs.lint.result == 'success'
       && needs.test.result == 'success'
       && needs.test-winit-common.result == 'success'
       && needs.tsan.result == 'success'
@@ -1969,11 +2027,12 @@ jobs:
       && needs.e2e-cef-linux.result == 'success'
       && needs.build-winit.result == 'success'
       && needs.build-webview.result == 'success'
-      && needs.build-cef.result == 'success'
+      && needs.build-cef.result == 'success'))
       }}
     runs-on: ${{ fromJSON(needs.runners.outputs.plan || '{}').release || 'ubuntu-latest' }}
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1990,12 +2049,20 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          run-id: ${{ needs.verified.outputs.reuse_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+          pattern: laufey-*
 
       - name: Generate SHA256SUMS
         working-directory: artifacts
         run: |
           shopt -s nullglob
           files=(*.tar.gz *.zip)
+          if (( ${#files[@]} < 18 )); then
+            echo "::error::Expected at least 18 laufey archives, found ${#files[@]}"
+            ls -la
+            exit 1
+          fi
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
 
