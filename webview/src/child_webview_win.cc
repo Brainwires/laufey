@@ -3873,7 +3873,8 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
          LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES |
          LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY |
-         LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
+         LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR |
+         LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,
@@ -5022,6 +5023,21 @@ int32_t SetNowPlaying(uint32_t id,
     }
     updater->Update();
   }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 74 implementations (programmatic URL download) ----------------------
+
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& /*options_json*/) {
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->webview)
+    return LAUFEY_WEBVIEW_FAILED;
+  std::wstring script = Wide(laufey_common::BuildWebViewDownloadScript(url));
+  if (FAILED(v->webview->ExecuteScript(script.c_str(), nullptr)))
+    return LAUFEY_WEBVIEW_FAILED;
   return LAUFEY_WEBVIEW_OK;
 }
 

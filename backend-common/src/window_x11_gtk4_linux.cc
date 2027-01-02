@@ -551,6 +551,14 @@ bool X11SetUtilityWindow(void* gtk_window) {
   return true;
 }
 
+bool X11SetNoFocusOnMap(void* gtk_window) {
+  X11Ref ref = RefOf(gtk_window);
+  if (!ref)
+    return false;
+  gdk_x11_surface_set_user_time(ref.surface, 0);
+  return true;
+}
+
 bool X11SetMaxSize(void* gtk_window, int max_width, int max_height) {
   if (!gtk_window || !GTK_IS_WINDOW(gtk_window) || !DisplayIsX11())
     return false;

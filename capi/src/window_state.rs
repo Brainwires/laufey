@@ -4,9 +4,10 @@
 //! lifetime (API 38). See `docs/window-management.md`.
 
 use std::collections::HashMap;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::io::take_backend_string;
 use crate::{api, ffi, try_api, LaufeyBackendApi, Window};
 
 // --- Constants (mirror laufey.h) ---
@@ -79,6 +80,9 @@ pub const LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS: u32 = 1 << 28;
 pub const LAUFEY_WINDOW_CAP_CHILD_WINDOW: u32 = 1 << 29;
 // API 71: native OS speech recognition (macOS SFSpeechRecognizer, Windows WinRT).
 pub const LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION: u32 = 1 << 30;
+// API 74: show_window_inactive shows a window without activating or stealing
+// focus.
+pub const LAUFEY_WINDOW_CAP_SHOW_INACTIVE: u32 = 1 << 31;
 
 pub const LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW: c_int = 0;
 pub const LAUFEY_VIBRANCY_STATE_ACTIVE: c_int = 1;
@@ -550,6 +554,11 @@ impl WindowCapabilities {
   pub fn speech_recognition(&self) -> bool {
     self.has(LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION)
   }
+  /// [`Window::show_inactive`] shows a window without activating the app or
+  /// stealing focus (API 74).
+  pub fn show_inactive(&self) -> bool {
+    self.has(LAUFEY_WINDOW_CAP_SHOW_INACTIVE)
+  }
 }
 
 // --- Free functions ---
@@ -984,6 +993,12 @@ impl Window {
     set_backdrop_with(api(), self.id(), backdrop, options)
   }
 
+  /// Shows this window without activating the application or stealing keyboard
+  /// focus (API 74; see [`WindowCapabilities::show_inactive`]).
+  pub fn show_inactive(&self) {
+    show_window_inactive_with(api(), self.id());
+  }
+
   /// The bounds the window returns to when it leaves the maximized,
   /// minimized or fullscreen state (the current bounds for a normal window):
   /// position as [`Window::get_position`], size as [`Window::get_size`].
@@ -1026,6 +1041,137 @@ fn set_toolbar_style_with(
     Some(f) => unsafe { f(api.backend_data, window_id, style.raw()) },
     None => false,
   }
+}
+
+fn show_window_inactive_with(api: &LaufeyBackendApi, window_id: u32) {
+  if let Some(f) = api.show_window_inactive {
+    unsafe { f(api.backend_data, window_id) };
+  }
+}
+
+// --- App activation & OS accessibility settings (API 74) --------------------
+
+/// Returns `true` if this application is currently the active / foreground
+/// application (works even when zero windows are open on macOS; API 74).
+pub fn is_app_active() -> bool {
+  is_app_active_with(api())
+}
+
+fn is_app_active_with(api: &LaufeyBackendApi) -> bool {
+  match api.is_app_active {
+    Some(f) => unsafe { f(api.backend_data) },
+    None => false,
+  }
+}
+
+type AppActivationHandler = Arc<dyn Fn(bool) + Send + Sync>;
+
+fn app_activation_handler() -> &'static Mutex<Option<AppActivationHandler>> {
+  static SLOT: OnceLock<Mutex<Option<AppActivationHandler>>> = OnceLock::new();
+  SLOT.get_or_init(|| Mutex::new(None))
+}
+
+unsafe extern "C" fn app_activation_trampoline(
+  active: bool,
+  _user_data: *mut c_void,
+) {
+  let handler = app_activation_handler().lock().unwrap().clone();
+  if let Some(handler) = handler {
+    handler(active);
+  }
+}
+
+/// Registers a callback fired whenever the application's active state changes
+/// (API 74). Replaces any previous handler.
+pub fn on_app_activation<F>(handler: F)
+where
+  F: Fn(bool) + Send + Sync + 'static,
+{
+  *app_activation_handler().lock().unwrap() = Some(Arc::new(handler));
+  let api = api();
+  if let Some(f) = api.set_app_activation_handler {
+    unsafe {
+      f(
+        api.backend_data,
+        Some(app_activation_trampoline),
+        std::ptr::null_mut(),
+      )
+    };
+  }
+}
+
+/// Removes the application activation handler (API 74).
+pub fn clear_app_activation_handler() {
+  let api = api();
+  if let Some(f) = api.set_app_activation_handler {
+    unsafe { f(api.backend_data, None, std::ptr::null_mut()) };
+  }
+  *app_activation_handler().lock().unwrap() = None;
+}
+
+/// Reads the OS accessibility settings as JSON (API 74):
+/// `{"reduceMotion":bool,"highContrast":bool,"invertedColors":bool,"reduceTransparency":bool,"screenReader":bool}`.
+pub fn get_accessibility_settings() -> Option<String> {
+  get_accessibility_settings_with(api())
+}
+
+fn get_accessibility_settings_with(api: &LaufeyBackendApi) -> Option<String> {
+  let f = api.get_accessibility_settings?;
+  let mut ptr: *mut c_char = std::ptr::null_mut();
+  let ok = unsafe { f(api.backend_data, &mut ptr) };
+  if !ok {
+    return None;
+  }
+  unsafe { take_backend_string(api, ptr) }
+}
+
+type AccessibilityHandler = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn accessibility_handler() -> &'static Mutex<Option<AccessibilityHandler>> {
+  static SLOT: OnceLock<Mutex<Option<AccessibilityHandler>>> = OnceLock::new();
+  SLOT.get_or_init(|| Mutex::new(None))
+}
+
+unsafe extern "C" fn accessibility_trampoline(
+  settings_json: *const c_char,
+  _user_data: *mut c_void,
+) {
+  if settings_json.is_null() {
+    return;
+  }
+  let json = unsafe { CStr::from_ptr(settings_json) }.to_string_lossy();
+  let handler = accessibility_handler().lock().unwrap().clone();
+  if let Some(handler) = handler {
+    handler(&json);
+  }
+}
+
+/// Registers a callback fired whenever OS accessibility settings change
+/// (API 74). Replaces any previous handler.
+pub fn on_accessibility_changed<F>(handler: F)
+where
+  F: Fn(&str) + Send + Sync + 'static,
+{
+  *accessibility_handler().lock().unwrap() = Some(Arc::new(handler));
+  let api = api();
+  if let Some(f) = api.set_accessibility_handler {
+    unsafe {
+      f(
+        api.backend_data,
+        Some(accessibility_trampoline),
+        std::ptr::null_mut(),
+      )
+    };
+  }
+}
+
+/// Removes the OS accessibility change handler (API 74).
+pub fn clear_accessibility_handler() {
+  let api = api();
+  if let Some(f) = api.set_accessibility_handler {
+    unsafe { f(api.backend_data, None, std::ptr::null_mut()) };
+  }
+  *accessibility_handler().lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -1516,5 +1662,81 @@ mod tests {
     assert_eq!(seen[0].window_id, 4242);
     assert!(seen[0].state.fullscreen);
     assert!(seen[0].previous.is_normal());
+  }
+
+  #[test]
+  fn api74_show_inactive_app_active_and_accessibility() {
+    assert_eq!(
+      LAUFEY_WINDOW_CAP_SHOW_INACTIVE,
+      ffi::LAUFEY_WINDOW_CAP_SHOW_INACTIVE
+    );
+    let caps = WindowCapabilities {
+      bits: LAUFEY_WINDOW_CAP_SHOW_INACTIVE,
+    };
+    assert!(caps.show_inactive());
+
+    let mut fake: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    assert!(!is_app_active_with(&fake));
+    assert_eq!(get_accessibility_settings_with(&fake), None);
+
+    static SHOWN_ID: Mutex<u32> = Mutex::new(0);
+    unsafe extern "C" fn fake_show_inactive(_: *mut c_void, id: u32) {
+      *SHOWN_ID.lock().unwrap() = id;
+    }
+    unsafe extern "C" fn fake_is_app_active(_: *mut c_void) -> bool {
+      true
+    }
+    unsafe extern "C" fn fake_get_a11y(
+      _: *mut c_void,
+      out: *mut *mut c_char,
+    ) -> bool {
+      let s = std::ffi::CString::new(
+        r#"{"reduceMotion":true,"highContrast":false,"invertedColors":false,"reduceTransparency":true,"screenReader":false}"#,
+      )
+      .unwrap();
+      unsafe { *out = s.into_raw() };
+      true
+    }
+    unsafe extern "C" fn fake_string_free(_: *mut c_void, s: *mut c_char) {
+      if !s.is_null() {
+        drop(unsafe { std::ffi::CString::from_raw(s) });
+      }
+    }
+
+    fake.show_window_inactive = Some(fake_show_inactive);
+    fake.is_app_active = Some(fake_is_app_active);
+    fake.get_accessibility_settings = Some(fake_get_a11y);
+    fake.string_free = Some(fake_string_free);
+
+    show_window_inactive_with(&fake, 77);
+    assert_eq!(*SHOWN_ID.lock().unwrap(), 77);
+    assert!(is_app_active_with(&fake));
+    let json = get_accessibility_settings_with(&fake).unwrap();
+    assert!(json.contains(r#""reduceMotion":true"#));
+    assert!(json.contains(r#""reduceTransparency":true"#));
+
+    let seen_active: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let sink_active = seen_active.clone();
+    *app_activation_handler().lock().unwrap() = Some(Arc::new(move |a| {
+      sink_active.lock().unwrap().push(a);
+    }));
+    unsafe {
+      app_activation_trampoline(true, std::ptr::null_mut());
+      app_activation_trampoline(false, std::ptr::null_mut());
+    }
+    *app_activation_handler().lock().unwrap() = None;
+    assert_eq!(*seen_active.lock().unwrap(), vec![true, false]);
+
+    let seen_a11y: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink_a11y = seen_a11y.clone();
+    *accessibility_handler().lock().unwrap() = Some(Arc::new(move |s| {
+      sink_a11y.lock().unwrap().push(s.to_owned());
+    }));
+    let payload = std::ffi::CString::new(r#"{"reduceMotion":true}"#).unwrap();
+    unsafe {
+      accessibility_trampoline(payload.as_ptr(), std::ptr::null_mut());
+    }
+    *accessibility_handler().lock().unwrap() = None;
+    assert_eq!(*seen_a11y.lock().unwrap(), vec![r#"{"reduceMotion":true}"#]);
   }
 }

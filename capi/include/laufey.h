@@ -18,7 +18,7 @@ extern "C" {
 // records when an entry point appeared; a runtime that enforces the exact
 // match never meets such a backend, but entry points a backend does not
 // implement are still NULL and must be null-checked.
-#define LAUFEY_API_VERSION 73
+#define LAUFEY_API_VERSION 74
 
 // Window handle types for get_window_handle_type
 #define LAUFEY_WINDOW_HANDLE_UNKNOWN 0
@@ -268,6 +268,10 @@ extern "C" {
 // speech_recognition_start / stop / locales_json work (API 71: macOS
 // SFSpeechRecognizer, Windows WinRT SpeechRecognizer; false on Linux).
 #define LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION (1u << 30)
+// show_window_inactive shows a window without activating the application or
+// stealing keyboard focus (API 74: macOS orderFront:, Windows
+// SW_SHOWNOACTIVATE, Linux GTK focus-on-map=FALSE / X11 user time 0).
+#define LAUFEY_WINDOW_CAP_SHOW_INACTIVE (1u << 31)
 
 // --- Drag and drop (API >= 39) ----------------------------------------------
 //
@@ -843,6 +847,17 @@ typedef void (*laufey_speech_fn)(void* user_data, uint32_t utterance_id,
 //   {"type":"error","code":string,"message":string}
 typedef void (*laufey_speech_recognition_event_fn)(void* user_data,
                                                    const char* event_json);
+
+// Callback fired when the application becomes active or resigns active
+// (API >= 74; set_app_activation_handler). Fires on the backend UI thread.
+typedef void (*laufey_app_activation_fn)(bool active, void* user_data);
+
+// Callback fired when OS accessibility settings change (API >= 74;
+// set_accessibility_handler). `settings_json` (UTF-8, valid only for the call):
+//   {"reduceMotion":bool,"highContrast":bool,"invertedColors":bool,
+//    "reduceTransparency":bool,"screenReader":bool}
+typedef void (*laufey_accessibility_fn)(const char* settings_json,
+                                        void* user_data);
 
 typedef struct laufey_backend_api laufey_backend_api_t;
 
@@ -1608,6 +1623,9 @@ typedef void (*laufey_will_navigate_fn)(void* user_data, uint32_t window_id,
 // Per-view media playback pause / suspension (webview_pause_all_media_playback
 // / webview_set_media_playback_suspended, API >= 73).
 #define LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION (1u << 23)
+// Programmatic URL download routed through the existing download pipeline
+// (window_download_url / webview_download_url, API >= 74).
+#define LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL (1u << 24)
 
 // Statuses: create_webview's *status_out, webview_navigate's return value,
 // and the result callbacks' `status`.
@@ -4576,6 +4594,55 @@ struct laufey_backend_api {
   int32_t (*webview_set_media_playback_suspended)(void* backend_data,
                                                   uint32_t webview_id,
                                                   int32_t suspended);
+
+  // --- Qutty desktop ops: show inactive, app activation, programmatic
+  //     downloads & OS accessibility settings (API >= 74) ---------------------
+  //
+  // Shows window `window_id` without activating the application or stealing
+  // keyboard focus (LAUFEY_WINDOW_CAP_SHOW_INACTIVE).
+  void (*show_window_inactive)(void* backend_data, uint32_t window_id);
+
+  // Returns true if this application is currently the active / foreground
+  // application (works even with zero windows open on macOS).
+  bool (*is_app_active)(void* backend_data);
+
+  // Registers a callback fired whenever the application's active state
+  // transitions (`handler` NULL removes it). Any thread; callback fires on the
+  // backend UI thread.
+  void (*set_app_activation_handler)(void* backend_data,
+                                     laufey_app_activation_fn handler,
+                                     void* user_data);
+
+  // Initiates a programmatic download of `url` (must be an http:// or https://
+  // URL with a host) through top-level window `window_id`'s existing download
+  // pipeline. `options_json` is optional (may be NULL or "{}"). Returns
+  // LAUFEY_WEBVIEW_OK, LAUFEY_WEBVIEW_NO_WINDOW, LAUFEY_WEBVIEW_INVALID,
+  // LAUFEY_WEBVIEW_NOT_ALLOWED_URL, or LAUFEY_WEBVIEW_UNSUPPORTED.
+  int32_t (*window_download_url)(void* backend_data, uint32_t window_id,
+                                 const char* url, const char* options_json);
+
+  // Initiates a programmatic download of `url` (must be an http:// or https://
+  // URL with a host) through child web view `webview_id`'s existing download
+  // pipeline (LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL). `options_json` is optional
+  // (may be NULL or "{}"). Returns LAUFEY_WEBVIEW_OK, LAUFEY_WEBVIEW_CLOSED,
+  // LAUFEY_WEBVIEW_INVALID, LAUFEY_WEBVIEW_NOT_ALLOWED_URL, or
+  // LAUFEY_WEBVIEW_UNSUPPORTED.
+  int32_t (*webview_download_url)(void* backend_data, uint32_t webview_id,
+                                  const char* url, const char* options_json);
+
+  // Reads the OS accessibility settings into `*json_out` (caller frees with
+  // string_free):
+  // {"reduceMotion":bool,"highContrast":bool,"invertedColors":bool,
+  //  "reduceTransparency":bool,"screenReader":bool}.
+  // Returns true on success, false if `json_out` is NULL or unsupported.
+  bool (*get_accessibility_settings)(void* backend_data, char** json_out);
+
+  // Registers a callback fired when OS accessibility settings change (`handler`
+  // NULL removes it). Any thread; callback receives the same JSON shape as
+  // get_accessibility_settings.
+  void (*set_accessibility_handler)(void* backend_data,
+                                    laufey_accessibility_fn handler,
+                                    void* user_data);
 };
 
 #ifdef __cplusplus

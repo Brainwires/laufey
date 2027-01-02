@@ -26,6 +26,7 @@
 #include "laufey_scheme_registry.h"
 #include "laufey_ui_tasks.h"
 #include "laufey_window.h"
+#include "laufey_accessibility.h"
 #include "laufey_speech_recognition.h"
 #include "init_script.h"
 #include "wv2_scheme_stream.h"
@@ -751,7 +752,18 @@ class WebView2Backend : public LaufeyBackend {
   int32_t WebViewSetNowPlaying(
       uint32_t webview_id,
       const laufey_common::WebViewNowPlayingFields& meta) override;
-  // The corner preference after the backdrop (API 62; no vibrancy here).
+  void ShowWindowInactive(uint32_t window_id) override;
+  bool IsAppActive() override;
+  void SetAppActivationHandler(laufey_app_activation_fn handler,
+                               void* user_data) override;
+  int32_t WindowDownloadUrl(uint32_t window_id, const std::string& url,
+                            const std::string& options_json) override;
+  int32_t WebViewDownloadUrl(uint32_t webview_id, const std::string& url,
+                             const std::string& options_json) override;
+  bool GetAccessibilitySettings(char** json_out) override;
+  void SetAccessibilityHandler(laufey_accessibility_fn handler,
+                               void* user_data) override;
+  // Extended backdrop (API 62 corners + API 74 Windows D4 active Acrylic).
   bool SetWindowBackdropEx(uint32_t window_id, int backdrop, int material,
                            int vibrancy_state, double corner_radius) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
@@ -1262,6 +1274,12 @@ LRESULT CALLBACK WebView2Backend::WindowProc(HWND hwnd, UINT msg, WPARAM wParam,
             wid, LOWORD(wParam) != WA_INACTIVE ? 1 : 0);
       }
       break;  // DefWindowProc gives the activated window the focus
+    case WM_ACTIVATEAPP:
+      laufey_common::WinNotifyAppActivation(wParam != FALSE);
+      break;
+    case WM_SETTINGCHANGE:
+      laufey_common::WinNotifyAccessibilityMaybeChanged();
+      break;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
       return 0;
@@ -3430,6 +3448,74 @@ void WebView2Backend::Show(uint32_t window_id) {
     ShowWindow(state->hwnd, state->no_activate ? SW_SHOWNOACTIVATE : SW_SHOW);
 }
 
+void WebView2Backend::ShowWindowInactive(uint32_t window_id) {
+  if (GetCurrentThreadId() != ui_thread_id_) {
+    RunOnUiThread([this, window_id] { ShowWindowInactive(window_id); });
+    return;
+  }
+  std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+  auto* state = GetWindow(window_id);
+  if (state)
+    ShowWindow(state->hwnd, SW_SHOWNOACTIVATE);
+}
+
+bool WebView2Backend::IsAppActive() {
+  return laufey_common::WinIsAppActive();
+}
+
+void WebView2Backend::SetAppActivationHandler(laufey_app_activation_fn handler,
+                                              void* user_data) {
+  laufey_common::WinSetAppActivationHandler(handler, user_data);
+}
+
+int32_t WebView2Backend::WindowDownloadUrl(
+    uint32_t window_id, const std::string& url,
+    const std::string& /*options_json*/) {
+  int32_t status = LAUFEY_WEBVIEW_NO_WINDOW;
+  RunOnUiThreadSync([&] {
+    std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
+    auto* state = GetWindow(window_id);
+    if (!state)
+      return;
+    if (!state->webview) {
+      status = LAUFEY_WEBVIEW_FAILED;
+      return;
+    }
+    laufey_common::DownloadPolicy::Instance().NoteEmbedderDownload(window_id,
+                                                                   url);
+    std::wstring script =
+        Utf8ToWide(laufey_common::BuildWebViewDownloadScript(url));
+    if (FAILED(state->webview->ExecuteScript(script.c_str(), nullptr))) {
+      status = LAUFEY_WEBVIEW_FAILED;
+      return;
+    }
+    status = LAUFEY_WEBVIEW_OK;
+  });
+  return status;
+}
+
+int32_t WebView2Backend::WebViewDownloadUrl(uint32_t webview_id,
+                                            const std::string& url,
+                                            const std::string& options_json) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  RunOnUiThreadSync([&] {
+    status =
+        laufey_child_webview_win::DownloadUrl(webview_id, url, options_json);
+  });
+  return status;
+}
+
+bool WebView2Backend::GetAccessibilitySettings(char** json_out) {
+  return laufey_common::WinGetAccessibilitySettingsJson(json_out);
+}
+
+void WebView2Backend::SetAccessibilityHandler(laufey_accessibility_fn handler,
+                                              void* user_data) {
+  laufey_common::WinSetAccessibilityHandler(handler, user_data);
+  if (handler)
+    RunOnUiThread([] { laufey_common::WinInstallDisplayWatcher(); });
+}
+
 void WebView2Backend::Hide(uint32_t window_id) {
   if (GetCurrentThreadId() != ui_thread_id_) {
     RunOnUiThread([this, window_id] { Hide(window_id); });
@@ -3486,7 +3572,9 @@ uint32_t WebView2Backend::WindowCapabilities() {
          // API 71: WinRT SpeechRecognizer.
          (laufey_common::SpeechRecognitionSupported()
               ? LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION
-              : 0u);
+              : 0u) |
+         // API 74: ShowWindow(hwnd, SW_SHOWNOACTIVATE).
+         LAUFEY_WINDOW_CAP_SHOW_INACTIVE;
 }
 
 // ---------------------------------------------------------------------------
@@ -3818,16 +3906,30 @@ bool WebView2Backend::SetWindowBackdrop(uint32_t window_id, int backdrop,
 }
 
 bool WebView2Backend::SetWindowBackdropEx(uint32_t window_id, int backdrop,
-                                          int material, int /*vibrancy_state*/,
+                                          int /*material*/, int vibrancy_state,
                                           double corner_radius) {
-  if (!SetWindowBackdrop(window_id, backdrop, material))
-    return false;
+  bool ok = false;
   RunOnUiThreadSync([&] {
     std::lock_guard<std::recursive_mutex> lock(windows_mutex_);
-    if (auto* state = GetWindow(window_id))
-      laufey_common::WinSetCornerPreference(state->hwnd, corner_radius);
+    auto* state = GetWindow(window_id);
+    if (!state ||
+        !laufey_common::WinSetBackdropEx(state->hwnd, backdrop, vibrancy_state))
+      return;
+    state->backdrop = backdrop;
+    // The web view paints white by default; a transparent default lets a
+    // page with a transparent background show the backdrop.
+    ComPtr<ICoreWebView2Controller2> controller2;
+    if (state->controller && SUCCEEDED(state->controller.As(&controller2)) &&
+        controller2) {
+      COREWEBVIEW2_COLOR color = {255, 255, 255, 255};
+      if (backdrop != LAUFEY_BACKDROP_NONE || state->transparent)
+        color = {0, 0, 0, 0};
+      controller2->put_DefaultBackgroundColor(color);
+    }
+    laufey_common::WinSetCornerPreference(state->hwnd, corner_radius);
+    ok = true;
   });
-  return true;
+  return ok;
 }
 
 bool WebView2Backend::GetWindowNormalBounds(uint32_t window_id, int* x, int* y,

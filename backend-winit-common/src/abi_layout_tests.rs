@@ -343,7 +343,14 @@ fn vtable_layout_matches_the_header() {
     webview_delete_cookie,
     webview_set_now_playing,
     webview_pause_all_media_playback,
-    webview_set_media_playback_suspended
+    webview_set_media_playback_suspended,
+    show_window_inactive,
+    is_app_active,
+    set_app_activation_handler,
+    window_download_url,
+    webview_download_url,
+    get_accessibility_settings,
+    set_accessibility_handler
   );
   assert_eq!(
     size_of::<crate::LaufeyPointerState>(),

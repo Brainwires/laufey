@@ -146,6 +146,10 @@ int32_t DeleteCookie(const std::string& partition,
 int32_t SetNowPlaying(uint32_t id,
                       const laufey_common::WebViewNowPlayingFields& meta);
 
+// API 74: programmatic URL download through WebKitGTK's download pipeline.
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& options_json);
+
 }  // namespace laufey_child_webview_linux
 
 #endif  // LAUFEY_CHILD_WEBVIEW_LINUX_H_

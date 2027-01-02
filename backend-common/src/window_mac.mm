@@ -468,16 +468,16 @@ bool IsKnownMaterial(int m) {
 // the effect view itself breaks its blur).
 NSImage* RoundedMaskImage(CGFloat radius) {
   CGFloat edge = 2 * radius + 1;
-  NSImage* image = [NSImage imageWithSize:NSMakeSize(edge, edge)
-                                  flipped:NO
-                           drawingHandler:^BOOL(NSRect rect) {
-                             [[NSColor blackColor] setFill];
-                             [[NSBezierPath bezierPathWithRoundedRect:rect
-                                                              xRadius:radius
-                                                              yRadius:radius]
-                                 fill];
-                             return YES;
-                           }];
+  NSImage* image =
+      [NSImage imageWithSize:NSMakeSize(edge, edge)
+                     flipped:NO
+              drawingHandler:^BOOL(NSRect rect) {
+                [[NSColor blackColor] setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:rect
+                                                 xRadius:radius
+                                                 yRadius:radius] fill];
+                return YES;
+              }];
   image.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
   image.resizingMode = NSImageResizingModeStretch;
   return image;
@@ -1062,8 +1062,8 @@ bool MacSetVibrancy(void* nswindow, void* webview, int backdrop, int material) {
                           LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW, -1);
 }
 
-bool MacSetVibrancyEx(void* nswindow, void* webview, int backdrop,
-                      int material, int state, double corner_radius) {
+bool MacSetVibrancyEx(void* nswindow, void* webview, int backdrop, int material,
+                      int state, double corner_radius) {
   NSWindow* w = (__bridge NSWindow*)nswindow;
   NSView* web = (__bridge NSView*)webview;
   if (!w || !web)
@@ -1208,6 +1208,91 @@ void MacShowWithoutActivating(void* nswindow) {
   // another app is active. Neither makes the window key.
   [w orderWindow:NSWindowAbove relativeTo:0];
   [w orderFrontRegardless];
+}
+
+void MacOrderFrontInactive(void* nswindow) {
+  NSWindow* w = (__bridge NSWindow*)nswindow;
+  if (!w)
+    return;
+  [w orderFront:nil];
+}
+
+namespace {
+
+std::mutex g_mac_app_active_mutex;
+laufey_app_activation_fn g_mac_app_active_handler = nullptr;
+void* g_mac_app_active_user_data = nullptr;
+id g_mac_did_become_active_obs = nil;
+id g_mac_did_resign_active_obs = nil;
+
+void EmitMacAppActivation(bool active) {
+  laufey_app_activation_fn handler = nullptr;
+  void* user_data = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_mac_app_active_mutex);
+    handler = g_mac_app_active_handler;
+    user_data = g_mac_app_active_user_data;
+  }
+  if (handler)
+    handler(active, user_data);
+}
+
+void UpdateMacAppActivationObservers(bool enabled) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      std::lock_guard<std::mutex> lock(g_mac_app_active_mutex);
+      NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+      if (!enabled) {
+        if (g_mac_did_become_active_obs) {
+          [center removeObserver:g_mac_did_become_active_obs];
+          g_mac_did_become_active_obs = nil;
+        }
+        if (g_mac_did_resign_active_obs) {
+          [center removeObserver:g_mac_did_resign_active_obs];
+          g_mac_did_resign_active_obs = nil;
+        }
+        return;
+      }
+      if (!g_mac_did_become_active_obs) {
+        g_mac_did_become_active_obs =
+            [center addObserverForName:NSApplicationDidBecomeActiveNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification*) {
+                              EmitMacAppActivation(true);
+                            }];
+      }
+      if (!g_mac_did_resign_active_obs) {
+        g_mac_did_resign_active_obs =
+            [center addObserverForName:NSApplicationDidResignActiveNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification*) {
+                              EmitMacAppActivation(false);
+                            }];
+      }
+    }
+  });
+}
+
+}  // namespace
+
+bool MacIsAppActive() {
+  __block bool active = false;
+  RunOnMainSync(^{
+    active = NSApp != nil && [NSApp isActive] != NO;
+  });
+  return active;
+}
+
+void MacSetAppActivationHandler(laufey_app_activation_fn handler,
+                                void* user_data) {
+  {
+    std::lock_guard<std::mutex> lock(g_mac_app_active_mutex);
+    g_mac_app_active_handler = handler;
+    g_mac_app_active_user_data = handler ? user_data : nullptr;
+  }
+  UpdateMacAppActivationObservers(handler != nullptr);
 }
 
 void MacFocusWindow(void* nswindow) {

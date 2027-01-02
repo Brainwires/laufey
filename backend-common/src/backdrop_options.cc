@@ -38,4 +38,9 @@ int WinCornerPreferenceForRadius(double radius) {
   return 2;    // DWMWCP_ROUND
 }
 
+bool WinShouldUseActiveAcrylicComposition(int backdrop, int vibrancy_state) {
+  return backdrop == LAUFEY_BACKDROP_ACRYLIC &&
+         NormalizeVibrancyState(vibrancy_state) == LAUFEY_VIBRANCY_STATE_ACTIVE;
+}
+
 }  // namespace laufey_common

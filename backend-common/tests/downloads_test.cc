@@ -403,6 +403,29 @@ int main() {
     DownloadPolicy::Instance().ForgetWindow(wid);
   }
 
+  {
+    // API 74: embedder-initiated downloads bypass foreign-origin refusal once.
+    const uint32_t wid = 9002;
+    NavigationGuard::Instance().SetWindowUrl(wid, "https://app.local/");
+    DownloadPolicy& policy = DownloadPolicy::Instance();
+    EXPECT(policy.Decide(wid, "https://cdn.other.test/a.zip", "") ==
+           DownloadDecision::kForeignOrigin);
+    policy.NoteEmbedderDownload(wid, "https://cdn.other.test/a.zip");
+    EXPECT(policy.OriginAllowed(wid, "https://cdn.other.test/a.zip", ""));
+    EXPECT(policy.Decide(wid, "https://cdn.other.test/a.zip", "") ==
+           DownloadDecision::kAsk);
+    // Consumed after one decision.
+    EXPECT(policy.Decide(wid, "https://cdn.other.test/a.zip", "") ==
+           DownloadDecision::kForeignOrigin);
+    NavigationGuard::Instance().ForgetWindow(wid);
+    policy.ForgetWindow(wid);
+
+    // Download script escapes quotes and angle brackets safely.
+    std::string script =
+        BuildWebViewDownloadScript("https://example.test/f?a=1&b=\"<x>\"");
+    EXPECT(script.find("\\\"\\u003cx\\u003e\\\"") != std::string::npos);
+  }
+
   std::printf("downloads_test: ok\n");
   return 0;
 }

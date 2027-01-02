@@ -274,6 +274,9 @@ impl WebViewCapabilitiesEx {
   pub fn media_playback_suspension(&self) -> bool {
     self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION)
   }
+  pub fn download_url(&self) -> bool {
+    self.has(ffi::LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL)
+  }
 }
 
 /// Extended capabilities for child web views (API >= 69). Any thread.
@@ -1504,6 +1507,16 @@ impl WebView {
     set_media_playback_suspended_with(api(), self.id, suspended)
   }
 
+  /// Initiates a programmatic download of `url` through this web view's
+  /// download pipeline (API >= 74).
+  pub fn download_url(
+    &self,
+    url: &str,
+    options_json: Option<&str>,
+  ) -> Result<(), WebViewError> {
+    webview_download_url_with(api(), self.id, url, options_json)
+  }
+
   /// Close it ([`WebViewEventKind::Closed`] follows). False when already
   /// closed.
   pub fn close(&self) -> bool {
@@ -1540,6 +1553,82 @@ fn set_media_playback_suspended_with(
   };
   let status =
     unsafe { f(api.backend_data, id, if suspended { 1 } else { 0 }) };
+  if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
+  }
+}
+
+/// Initiates a programmatic download of `url` through top-level window
+/// `window_id`'s existing download pipeline (API >= 74).
+pub fn window_download_url(
+  window_id: u32,
+  url: &str,
+  options_json: Option<&str>,
+) -> Result<(), WebViewError> {
+  window_download_url_with(api(), window_id, url, options_json)
+}
+
+impl crate::Window {
+  /// Initiates a programmatic download of `url` through this window's existing
+  /// download pipeline (API >= 74).
+  pub fn download_url(
+    &self,
+    url: &str,
+    options_json: Option<&str>,
+  ) -> Result<(), WebViewError> {
+    window_download_url_with(api(), self.id(), url, options_json)
+  }
+}
+
+fn window_download_url_with(
+  api: &LaufeyBackendApi,
+  window_id: u32,
+  url: &str,
+  options_json: Option<&str>,
+) -> Result<(), WebViewError> {
+  let Some(f) = api.window_download_url else {
+    return Err(WebViewError::Unsupported);
+  };
+  let url_c = CString::new(url).map_err(|_| WebViewError::Invalid)?;
+  let opts_c = match options_json {
+    Some(s) => Some(CString::new(s).map_err(|_| WebViewError::Invalid)?),
+    None => None,
+  };
+  let opts_ptr = opts_c
+    .as_ref()
+    .map(|c| c.as_ptr())
+    .unwrap_or(std::ptr::null());
+  let status =
+    unsafe { f(api.backend_data, window_id, url_c.as_ptr(), opts_ptr) };
+  if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
+    Ok(())
+  } else {
+    Err(WebViewError::from_status(status))
+  }
+}
+
+fn webview_download_url_with(
+  api: &LaufeyBackendApi,
+  webview_id: u32,
+  url: &str,
+  options_json: Option<&str>,
+) -> Result<(), WebViewError> {
+  let Some(f) = api.webview_download_url else {
+    return Err(WebViewError::Unsupported);
+  };
+  let url_c = CString::new(url).map_err(|_| WebViewError::Invalid)?;
+  let opts_c = match options_json {
+    Some(s) => Some(CString::new(s).map_err(|_| WebViewError::Invalid)?),
+    None => None,
+  };
+  let opts_ptr = opts_c
+    .as_ref()
+    .map(|c| c.as_ptr())
+    .unwrap_or(std::ptr::null());
+  let status =
+    unsafe { f(api.backend_data, webview_id, url_c.as_ptr(), opts_ptr) };
   if status as u32 == ffi::LAUFEY_WEBVIEW_OK {
     Ok(())
   } else {
@@ -3612,13 +3701,14 @@ mod tests {
 
   #[test]
   fn api73_capabilities_options_and_media_suspension() {
-    assert_eq!(ffi::LAUFEY_API_VERSION, 73);
+    assert_eq!(ffi::LAUFEY_API_VERSION, 74);
     assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY, 1 << 21);
     assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR, 1 << 22);
     assert_eq!(
       ffi::LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION,
       1 << 23
     );
+    assert_eq!(ffi::LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL, 1 << 24);
 
     let none: LaufeyBackendApi = unsafe { std::mem::zeroed() };
     let empty = webview_capabilities_ex_with(&none);
@@ -3711,6 +3801,125 @@ mod tests {
     assert_eq!(
       set_media_playback_suspended_with(&api, 9, false),
       Err(WebViewError::Unsupported)
+    );
+  }
+
+  #[test]
+  fn api74_download_url_capabilities_and_dispatch() {
+    let caps = WebViewCapabilitiesEx(ffi::LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL);
+    assert!(caps.download_url());
+    assert!(!WebViewCapabilitiesEx(0).download_url());
+
+    let none: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    assert_eq!(
+      window_download_url_with(&none, 1, "https://example.com/a.zip", None),
+      Err(WebViewError::Unsupported)
+    );
+    assert_eq!(
+      webview_download_url_with(&none, 2, "https://example.com/b.zip", None),
+      Err(WebViewError::Unsupported)
+    );
+
+    static LAST_DL: Mutex<(u32, String, Option<String>)> =
+      Mutex::new((0, String::new(), None));
+
+    unsafe extern "C" fn fake_win_dl(
+      _: *mut c_void,
+      id: u32,
+      url: *const c_char,
+      opts: *const c_char,
+    ) -> i32 {
+      let u = unsafe { CStr::from_ptr(url) }
+        .to_string_lossy()
+        .into_owned();
+      let o = if opts.is_null() {
+        None
+      } else {
+        Some(
+          unsafe { CStr::from_ptr(opts) }
+            .to_string_lossy()
+            .into_owned(),
+        )
+      };
+      *LAST_DL.lock().unwrap() = (id, u.clone(), o);
+      if !u.starts_with("http://") && !u.starts_with("https://") {
+        return ffi::LAUFEY_WEBVIEW_NOT_ALLOWED_URL as i32;
+      }
+      if id == 0 {
+        return ffi::LAUFEY_WEBVIEW_NO_WINDOW as i32;
+      }
+      ffi::LAUFEY_WEBVIEW_OK as i32
+    }
+
+    unsafe extern "C" fn fake_wv_dl(
+      _: *mut c_void,
+      id: u32,
+      url: *const c_char,
+      opts: *const c_char,
+    ) -> i32 {
+      let u = unsafe { CStr::from_ptr(url) }
+        .to_string_lossy()
+        .into_owned();
+      let o = if opts.is_null() {
+        None
+      } else {
+        Some(
+          unsafe { CStr::from_ptr(opts) }
+            .to_string_lossy()
+            .into_owned(),
+        )
+      };
+      *LAST_DL.lock().unwrap() = (id, u.clone(), o);
+      if !u.starts_with("http://") && !u.starts_with("https://") {
+        return ffi::LAUFEY_WEBVIEW_NOT_ALLOWED_URL as i32;
+      }
+      if id == 0 {
+        return ffi::LAUFEY_WEBVIEW_CLOSED as i32;
+      }
+      ffi::LAUFEY_WEBVIEW_OK as i32
+    }
+
+    let mut api: LaufeyBackendApi = unsafe { std::mem::zeroed() };
+    api.window_download_url = Some(fake_win_dl);
+    api.webview_download_url = Some(fake_wv_dl);
+
+    assert_eq!(
+      window_download_url_with(
+        &api,
+        5,
+        "https://example.com/a.zip",
+        Some("{}")
+      ),
+      Ok(())
+    );
+    assert_eq!(
+      *LAST_DL.lock().unwrap(),
+      (5, "https://example.com/a.zip".into(), Some("{}".into()))
+    );
+    assert_eq!(
+      window_download_url_with(&api, 5, "file:///etc/passwd", None),
+      Err(WebViewError::NotAllowedUrl)
+    );
+    assert_eq!(
+      window_download_url_with(&api, 0, "https://example.com/a.zip", None),
+      Err(WebViewError::NoWindow)
+    );
+
+    assert_eq!(
+      webview_download_url_with(&api, 9, "https://example.com/b.zip", None),
+      Ok(())
+    );
+    assert_eq!(
+      *LAST_DL.lock().unwrap(),
+      (9, "https://example.com/b.zip".into(), None)
+    );
+    assert_eq!(
+      webview_download_url_with(&api, 9, "javascript:alert(1)", None),
+      Err(WebViewError::NotAllowedUrl)
+    );
+    assert_eq!(
+      webview_download_url_with(&api, 0, "https://example.com/b.zip", None),
+      Err(WebViewError::Closed)
     );
   }
 }

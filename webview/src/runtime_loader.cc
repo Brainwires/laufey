@@ -2306,6 +2306,76 @@ static int32_t Backend_WebViewSetMediaPlaybackSuspended(void* data,
   return backend->WebViewSetMediaPlaybackSuspended(webview_id, suspended != 0);
 }
 
+// --- API 74 trampolines -----------------------------------------------------
+
+static void Backend_ShowWindowInactive(void* data, uint32_t window_id) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->ShowWindowInactive(window_id);
+}
+
+static bool Backend_IsAppActive(void* data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->IsAppActive();
+  return false;
+}
+
+static void Backend_SetAppActivationHandler(void* data,
+                                            laufey_app_activation_fn handler,
+                                            void* user_data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->SetAppActivationHandler(handler, user_data);
+}
+
+static int32_t Backend_WindowDownloadUrl(void* data, uint32_t window_id,
+                                         const char* url,
+                                         const char* options_json) {
+  if (!url)
+    return LAUFEY_WEBVIEW_INVALID;
+  if (!laufey_common::IsAllowedWebViewUrl(url))
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WindowDownloadUrl(window_id, url,
+                                    options_json ? options_json : "");
+}
+
+static int32_t Backend_WebViewDownloadUrl(void* data, uint32_t webview_id,
+                                          const char* url,
+                                          const char* options_json) {
+  if (!url)
+    return LAUFEY_WEBVIEW_INVALID;
+  if (!laufey_common::IsAllowedWebViewUrl(url))
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  LaufeyBackend* backend = loader->GetBackend();
+  if (!backend)
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  return backend->WebViewDownloadUrl(webview_id, url,
+                                     options_json ? options_json : "");
+}
+
+static bool Backend_GetAccessibilitySettings(void* data, char** json_out) {
+  if (!json_out)
+    return false;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    return backend->GetAccessibilitySettings(json_out);
+  return false;
+}
+
+static void Backend_SetAccessibilityHandler(void* data,
+                                            laufey_accessibility_fn handler,
+                                            void* user_data) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  if (LaufeyBackend* backend = loader->GetBackend())
+    backend->SetAccessibilityHandler(handler, user_data);
+}
+
 static bool Backend_SetWindowTrafficLightPosition(void* data,
                                                   uint32_t window_id, int x,
                                                   int y) {
@@ -3001,6 +3071,14 @@ void RuntimeLoader::InitializeBackendApi() {
       Backend_WebViewPauseAllMediaPlayback;
   backend_api_.webview_set_media_playback_suspended =
       Backend_WebViewSetMediaPlaybackSuspended;
+  // API 74: Qutty desktop ops.
+  backend_api_.show_window_inactive = Backend_ShowWindowInactive;
+  backend_api_.is_app_active = Backend_IsAppActive;
+  backend_api_.set_app_activation_handler = Backend_SetAppActivationHandler;
+  backend_api_.window_download_url = Backend_WindowDownloadUrl;
+  backend_api_.webview_download_url = Backend_WebViewDownloadUrl;
+  backend_api_.get_accessibility_settings = Backend_GetAccessibilitySettings;
+  backend_api_.set_accessibility_handler = Backend_SetAccessibilityHandler;
 #if defined(__linux__) || defined(_WIN32) || \
     (defined(__APPLE__) && !TARGET_OS_IPHONE)
   backend_api_.speech_recognition_start =

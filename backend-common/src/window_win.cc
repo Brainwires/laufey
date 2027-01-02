@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 
+#include "laufey_accessibility.h"
 #include "laufey_backdrop_options.h"
 #include "laufey_backend_common.h"
 #include "laufey_window.h"
@@ -88,6 +89,7 @@ LRESULT CALLBACK DisplayWatcherProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       // The work area changed (taskbar moved / resized / auto-hide).
       if (wp == SPI_SETWORKAREA)
         NotifyDisplayChanged();
+      WinNotifyAccessibilityMaybeChanged();
       return 0;
     case WM_DPICHANGED:
       NotifyDisplayChanged();
@@ -349,24 +351,115 @@ uint32_t WinBuildNumber() {
   return build;
 }
 
+namespace {
+
+// Windows D4 (API 74): SetWindowCompositionAttribute dynamically resolved from
+// user32.dll (no new link library). Keeps Acrylic blurred even when a window
+// is inactive/unfocused (unlike DWMWA_SYSTEMBACKDROP_TYPE, which flattens to
+// a solid fill on focus loss).
+enum LaufeyAccentState : DWORD {
+  kAccentDisabled = 0,
+  kAccentEnableAcrylicBlurBehind = 4,
+};
+
+struct LaufeyAccentPolicy {
+  DWORD accent_state;
+  DWORD accent_flags;
+  DWORD gradient_color;  // ABGR; alpha > 0 required for Acrylic
+  DWORD animation_id;
+};
+
+struct LaufeyWindowCompositionAttribData {
+  DWORD attrib;
+  PVOID pv_data;
+  SIZE_T cb_data;
+};
+
+constexpr DWORD kWcaAccentPolicy = 19;
+constexpr DWORD kAccentFlagDrawGradient = 2;
+constexpr DWORD kAcrylicActiveNeutralTint = 0x01000000;
+using SetWindowCompositionAttributeFn =
+    BOOL(WINAPI*)(HWND, LaufeyWindowCompositionAttribData*);
+
+SetWindowCompositionAttributeFn WindowCompositionAttribFn() {
+  static SetWindowCompositionAttributeFn fn = [] {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    return user32 ? reinterpret_cast<SetWindowCompositionAttributeFn>(
+                        GetProcAddress(user32, "SetWindowCompositionAttribute"))
+                  : nullptr;
+  }();
+  return fn;
+}
+
+bool WinApplyCompositionAccent(HWND hwnd, DWORD accent_state, DWORD flags,
+                               DWORD gradient_color) {
+  SetWindowCompositionAttributeFn fn = WindowCompositionAttribFn();
+  if (!fn)
+    return false;
+  LaufeyAccentPolicy policy = {accent_state, flags, gradient_color, 0};
+  LaufeyWindowCompositionAttribData data = {kWcaAccentPolicy, &policy,
+                                            sizeof(policy)};
+  return fn(hwnd, &data) != FALSE;
+}
+
+void WinResetCompositionAccent(HWND hwnd) {
+  WinApplyCompositionAccent(hwnd, kAccentDisabled, 0, 0);
+}
+
+std::mutex g_win_app_active_mutex;
+laufey_app_activation_fn g_win_app_active_handler = nullptr;
+void* g_win_app_active_user_data = nullptr;
+int g_win_app_active_last = -1;
+
+}  // namespace
+
 uint32_t WinBackdropCapabilities() {
   uint32_t build = WinBuildNumber();
   if (build >= 22621) {
-    return LAUFEY_WINDOW_CAP_BACKDROP_MICA |
-           LAUFEY_WINDOW_CAP_BACKDROP_ACRYLIC |
-           LAUFEY_WINDOW_CAP_BACKDROP_MICA_ALT;
+    uint32_t caps = LAUFEY_WINDOW_CAP_BACKDROP_MICA |
+                    LAUFEY_WINDOW_CAP_BACKDROP_ACRYLIC |
+                    LAUFEY_WINDOW_CAP_BACKDROP_MICA_ALT;
+    if (WindowCompositionAttribFn() != nullptr)
+      caps |= LAUFEY_WINDOW_CAP_VIBRANCY_STATE;
+    return caps;
   }
   if (build >= 22000)
     return LAUFEY_WINDOW_CAP_BACKDROP_MICA;
   return 0;
 }
 
-bool WinSetBackdrop(void* hwnd_ptr, int backdrop) {
+bool WinSetBackdropEx(void* hwnd_ptr, int backdrop, int vibrancy_state) {
   HWND hwnd = static_cast<HWND>(hwnd_ptr);
   if (!hwnd || !IsWindow(hwnd))
     return false;
   uint32_t caps = WinBackdropCapabilities();
   uint32_t build = WinBuildNumber();
+
+  // Windows D4 (API 74): Acrylic with VIBRANCY_STATE_ACTIVE uses
+  // SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) so Acrylic
+  // remains blurred even while the window is inactive / unfocused.
+  if (WinShouldUseActiveAcrylicComposition(backdrop, vibrancy_state)) {
+    if (!(caps & LAUFEY_WINDOW_CAP_BACKDROP_ACRYLIC))
+      return false;
+    if (WindowCompositionAttribFn() != nullptr) {
+      if (build >= 22621) {
+        int auto_type = kDwmsbtAuto;
+        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &auto_type,
+                              sizeof(auto_type));
+      }
+      MARGINS margins = {-1, -1, -1, -1};
+      DwmExtendFrameIntoClientArea(hwnd, &margins);
+      if (WinApplyCompositionAccent(hwnd, kAccentEnableAcrylicBlurBehind,
+                                    kAccentFlagDrawGradient,
+                                    kAcrylicActiveNeutralTint)) {
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return true;
+      }
+    }
+    // Fall through to standard DWM Acrylic if SetWindowCompositionAttribute
+    // is unavailable or declined.
+  }
+
   int type = kDwmsbtAuto;
   switch (backdrop) {
     case LAUFEY_BACKDROP_NONE:
@@ -391,6 +484,9 @@ bool WinSetBackdrop(void* hwnd_ptr, int backdrop) {
   }
   if (backdrop != LAUFEY_BACKDROP_NONE && caps == 0)
     return false;
+  // Cleanly clear any active Acrylic composition attribute before applying
+  // NONE or DWMWA_SYSTEMBACKDROP_TYPE (FOLLOWS_WINDOW / Mica / etc.).
+  WinResetCompositionAccent(hwnd);
   // The backdrop shows through the client area only where the frame is
   // extended into it and nothing opaque is painted on top.
   MARGINS margins = {0, 0, 0, 0};
@@ -411,6 +507,45 @@ bool WinSetBackdrop(void* hwnd_ptr, int backdrop) {
   DwmExtendFrameIntoClientArea(hwnd, &margins);
   InvalidateRect(hwnd, nullptr, TRUE);
   return true;
+}
+
+bool WinSetBackdrop(void* hwnd_ptr, int backdrop) {
+  return WinSetBackdropEx(hwnd_ptr, backdrop,
+                          LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW);
+}
+
+bool WinIsAppActive() {
+  HWND fg = GetForegroundWindow();
+  if (!fg)
+    return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  return pid != 0 && pid == GetCurrentProcessId();
+}
+
+void WinSetAppActivationHandler(laufey_app_activation_fn handler,
+                                void* user_data) {
+  std::lock_guard<std::mutex> lock(g_win_app_active_mutex);
+  g_win_app_active_handler = handler;
+  g_win_app_active_user_data = handler ? user_data : nullptr;
+  g_win_app_active_last = handler ? (WinIsAppActive() ? 1 : 0) : -1;
+}
+
+void WinNotifyAppActivation(bool active) {
+  laufey_app_activation_fn handler = nullptr;
+  void* user_data = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_win_app_active_mutex);
+    if (!g_win_app_active_handler)
+      return;
+    int state = active ? 1 : 0;
+    if (g_win_app_active_last == state)
+      return;
+    g_win_app_active_last = state;
+    handler = g_win_app_active_handler;
+    user_data = g_win_app_active_user_data;
+  }
+  handler(active, user_data);
 }
 
 bool WinSetCornerPreference(void* hwnd_ptr, double corner_radius) {
@@ -440,8 +575,8 @@ using SetWindowThemeAttributeFn = HRESULT(WINAPI*)(HWND, int, PVOID, DWORD);
 
 SetWindowThemeAttributeFn ThemeAttributeFn() {
   static SetWindowThemeAttributeFn fn = [] {
-    HMODULE uxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr,
-                                     LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE uxtheme =
+        LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return uxtheme ? reinterpret_cast<SetWindowThemeAttributeFn>(
                          GetProcAddress(uxtheme, "SetWindowThemeAttribute"))
                    : nullptr;

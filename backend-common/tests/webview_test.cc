@@ -1181,7 +1181,7 @@ static void TestApi69BuildersAndBase64() {
       WebViewCertErrorJson(7, "cancelled", "", "", false, {}, {});
   EXPECT(ce_cancel == R"({"id":7,"state":"cancelled"})");
 
-  EXPECT(LAUFEY_API_VERSION == 73);
+  EXPECT(LAUFEY_API_VERSION == 74);
   EXPECT(LAUFEY_WEBVIEW_EVENT_PROCESS_TERMINATED == 13);
   EXPECT(LAUFEY_WEBVIEW_EVENT_RESPONSIVE == 14);
   EXPECT(LAUFEY_WEBVIEW_EVENT_SECURITY_CHANGED == 15);
@@ -1329,9 +1329,10 @@ void TestApi73AutoplayAndBackgroundColor() {
   std::string err;
 
   // Defaults when omitted or null.
-  EXPECT(ParseWebViewOptions(
-             R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300})",
-             &opts, &err) == LAUFEY_WEBVIEW_OK);
+  EXPECT(
+      ParseWebViewOptions(
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300})",
+          &opts, &err) == LAUFEY_WEBVIEW_OK);
   EXPECT(!opts.has_autoplay_policy);
   EXPECT(opts.autoplay_policy == AutoplayPolicy::Allow);
   EXPECT(!opts.has_background_color);
@@ -1368,15 +1369,17 @@ void TestApi73AutoplayAndBackgroundColor() {
          opts.autoplay_policy == AutoplayPolicy::NoAudio);
 
   // Invalid autoplayPolicy values and wrong types.
-  for (const char* bad_json : {
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"deny"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"ALLOW"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":""})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":true})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":1})",
-       }) {
+  for (
+      const char* bad_json : {
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"deny"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":"ALLOW"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":""})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":true})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"autoplayPolicy":1})",
+      }) {
     err.clear();
-    EXPECT(ParseWebViewOptions(bad_json, &opts, &err) == LAUFEY_WEBVIEW_INVALID);
+    EXPECT(ParseWebViewOptions(bad_json, &opts, &err) ==
+           LAUFEY_WEBVIEW_INVALID);
     EXPECT(!err.empty());
   }
 
@@ -1427,25 +1430,27 @@ void TestApi73AutoplayAndBackgroundColor() {
   }
 
   // Invalid backgroundColor strings and wrong types.
-  for (const char* bad_json : {
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":""})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"white"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":" transparent"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"transparent "})",
-           R"json({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"rgb(0,0,0)"})json",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"123456"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1234"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12345"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1234567"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#123456789"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#ggg"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":" #112233"})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":123456})",
-           R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":false})",
-       }) {
+  for (
+      const char* bad_json : {
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":""})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"white"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":" transparent"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"transparent "})",
+          R"json({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"rgb(0,0,0)"})json",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"123456"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1234"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#12345"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#1234567"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#123456789"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":"#ggg"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":" #112233"})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":123456})",
+          R"({"url":"https://example.com","x":0,"y":0,"width":400,"height":300,"backgroundColor":false})",
+      }) {
     err.clear();
-    EXPECT(ParseWebViewOptions(bad_json, &opts, &err) == LAUFEY_WEBVIEW_INVALID);
+    EXPECT(ParseWebViewOptions(bad_json, &opts, &err) ==
+           LAUFEY_WEBVIEW_INVALID);
     EXPECT(!err.empty());
   }
 
@@ -1453,6 +1458,8 @@ void TestApi73AutoplayAndBackgroundColor() {
   EXPECT(LAUFEY_WEBVIEW_CAP_EX_AUTOPLAY_POLICY == (1u << 21));
   EXPECT(LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR == (1u << 22));
   EXPECT(LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION == (1u << 23));
+  EXPECT(LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL == (1u << 24));
+  EXPECT(LAUFEY_WINDOW_CAP_SHOW_INACTIVE == (1u << 31));
 }
 
 int main() {

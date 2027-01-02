@@ -263,6 +263,9 @@ bool X11SetUrgent(void* gtk_window, bool urgent);
 // GDK_WINDOW_TYPE_HINT_UTILITY and gtk_window_set_focus_on_map(FALSE)).
 // Realized, before it is mapped.
 bool X11SetUtilityWindow(void* gtk_window);
+// Sets _NET_WM_USER_TIME = 0 on a realized X11 surface so mapping it does not
+// steal focus (GTK 4 equivalent of gtk_window_set_focus_on_map(FALSE), API 74).
+bool X11SetNoFocusOnMap(void* gtk_window);
 // The largest content size the window manager lets the user give the window
 // (0: no limit on that axis). GDK 4 writes WM_NORMAL_HINTS without a maximum
 // at every layout; the maximum is put back each time.
@@ -354,8 +357,8 @@ bool MacSetVibrancy(void* nswindow, void* webview, int backdrop, int material);
 // clamped to half the window's shorter side; negative: square, as before)
 // rounds the effect view through a resizable maskImage and the web view's
 // layer to match, and the window's shadow follows. NONE removes both.
-bool MacSetVibrancyEx(void* nswindow, void* webview, int backdrop,
-                      int material, int state, double corner_radius);
+bool MacSetVibrancyEx(void* nswindow, void* webview, int backdrop, int material,
+                      int state, double corner_radius);
 // Brings the app's first shown window to the front, once per process: the
 // app is activated and `nswindow` made key, and the window is ordered in
 // front of other apps' windows even when the system declines the activation
@@ -395,6 +398,15 @@ bool MacIsNonActivatingWindow(void* nswindow);
 // one). The same as creating it shown. focus() is how it takes the keyboard
 // (MacFocusWindow: key, without activating the app). Main thread only.
 void MacShowWithoutActivating(void* nswindow);
+// show_window_inactive (API 74): orders `nswindow` front without making it key
+// or activating NSApp. Main thread only.
+void MacOrderFrontInactive(void* nswindow);
+// Returns [NSApp isActive] (works with zero windows open, API 74). Any thread.
+bool MacIsAppActive();
+// Subscribes to NSApplicationDidBecomeActiveNotification /
+// NSApplicationDidResignActiveNotification (API 74). Any thread.
+void MacSetAppActivationHandler(laufey_app_activation_fn handler,
+                                void* user_data);
 // Whether closing the last window should end the loop on macOS:
 // ShouldEndLoopAfterLastWindow(), except that an Accessory-policy app
 // (set_dock_visible(false)) keeps running unless it is quitting.
@@ -438,6 +450,20 @@ uint32_t WinBackdropCapabilities();
 // the frame into the client area so the backdrop can show. Returns false for
 // a backdrop this build can't show (and changes nothing).
 bool WinSetBackdrop(void* hwnd, int backdrop);
+// Extended backdrop (API 74 Windows D4): when `backdrop` is
+// LAUFEY_BACKDROP_ACRYLIC and `vibrancy_state` is LAUFEY_VIBRANCY_STATE_ACTIVE,
+// uses SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) so
+// Acrylic stays blurred even when inactive; cleanly resets to ACCENT_DISABLED
+// when switching back to NONE or FOLLOWS_WINDOW / other DWM backdrops.
+bool WinSetBackdropEx(void* hwnd, int backdrop, int vibrancy_state);
+// Returns true if the foreground window belongs to this process (API 74).
+bool WinIsAppActive();
+// Registers the app-activation change handler (API 74). Any thread.
+void WinSetAppActivationHandler(laufey_app_activation_fn handler,
+                                void* user_data);
+// Called from WndProc on WM_ACTIVATEAPP (wParam != FALSE). Deduplicates across
+// multiple windows of the same process.
+void WinNotifyAppActivation(bool active);
 // DWMWA_WINDOW_CORNER_PREFERENCE for a set_window_backdrop_ex radius
 // (WinCornerPreferenceForRadius; API 62). False before Windows 11 (22000),
 // where DWM draws square corners anyway.

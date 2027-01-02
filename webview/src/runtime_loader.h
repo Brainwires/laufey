@@ -1206,6 +1206,29 @@ class LaufeyBackend {
                                                    bool /*suspended*/) {
     return LAUFEY_WEBVIEW_UNSUPPORTED;
   }
+  // API 74: Qutty desktop ops (show inactive, app activation, programmatic
+  // downloads, OS accessibility settings).
+  virtual void ShowWindowInactive(uint32_t /*window_id*/) {}
+  virtual bool IsAppActive() {
+    return false;
+  }
+  virtual void SetAppActivationHandler(laufey_app_activation_fn /*handler*/,
+                                       void* /*user_data*/) {}
+  virtual int32_t WindowDownloadUrl(uint32_t /*window_id*/,
+                                    const std::string& /*url*/,
+                                    const std::string& /*options_json*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual int32_t WebViewDownloadUrl(uint32_t /*webview_id*/,
+                                     const std::string& /*url*/,
+                                     const std::string& /*options_json*/) {
+    return LAUFEY_WEBVIEW_UNSUPPORTED;
+  }
+  virtual bool GetAccessibilitySettings(char** /*json_out*/) {
+    return false;
+  }
+  virtual void SetAccessibilityHandler(laufey_accessibility_fn /*handler*/,
+                                       void* /*user_data*/) {}
   // menu_snapshot (API 59, LAUFEY_MENU_CAP_SNAPSHOT): the JSON array, or ""
   // for no such menu / no read-back. Called on any thread.
   virtual std::string MenuSnapshot(int32_t /*kind*/, uint32_t /*id*/) {

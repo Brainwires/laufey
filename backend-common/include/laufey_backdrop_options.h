@@ -29,6 +29,12 @@ double ClampBackdropCornerRadius(double radius, double width, double height);
 constexpr double kWinRoundCornerThreshold = 6;
 int WinCornerPreferenceForRadius(double radius);
 
+// Windows D4 (API 74): whether set_window_backdrop_ex should apply
+// SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) so Acrylic
+// stays blurred even on inactive/unfocused windows, rather than DWM's
+// DWMWA_SYSTEMBACKDROP_TYPE (which flattens Acrylic on focus loss).
+bool WinShouldUseActiveAcrylicComposition(int backdrop, int vibrancy_state);
+
 }  // namespace laufey_common
 
 #endif  // LAUFEY_BACKDROP_OPTIONS_H_

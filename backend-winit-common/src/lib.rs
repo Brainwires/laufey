@@ -45,7 +45,7 @@ use winit::window::{Window, WindowLevel};
 // Bumping this in lockstep with the capi is mandatory: the capi's `init_api`
 // rejects any backend whose reported `version` differs, and the vtable layout
 // below must match the `laufey_backend_api` struct as of this version.
-pub const LAUFEY_API_VERSION: u32 = 73;
+pub const LAUFEY_API_VERSION: u32 = 74;
 
 /// Creation-time window style flags (mirror `LAUFEY_WINDOW_FLAG_*` in laufey.h).
 pub const LAUFEY_WINDOW_FLAG_FRAMELESS: u32 = 1 << 0;
@@ -1443,6 +1443,31 @@ pub struct LaufeyBackendApi {
     Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
   pub webview_set_media_playback_suspended:
     Option<unsafe extern "C" fn(*mut c_void, u32, i32) -> i32>,
+  // --- Qutty desktop ops (API >= 74) ---
+  pub show_window_inactive: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+  pub is_app_active: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+  pub set_app_activation_handler: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      Option<unsafe extern "C" fn(bool, *mut c_void)>,
+      *mut c_void,
+    ),
+  >,
+  pub window_download_url: Option<
+    unsafe extern "C" fn(*mut c_void, u32, *const c_char, *const c_char) -> i32,
+  >,
+  pub webview_download_url: Option<
+    unsafe extern "C" fn(*mut c_void, u32, *const c_char, *const c_char) -> i32,
+  >,
+  pub get_accessibility_settings:
+    Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> bool>,
+  pub set_accessibility_handler: Option<
+    unsafe extern "C" fn(
+      *mut c_void,
+      Option<unsafe extern "C" fn(*const c_char, *mut c_void)>,
+      *mut c_void,
+    ),
+  >,
 }
 
 /// `laufey_pointer_state_t` (API 60).
@@ -2536,6 +2561,14 @@ pub fn create_api_base() -> LaufeyBackendApi {
     // API 73: Winit does not implement child web views.
     webview_pause_all_media_playback: None,
     webview_set_media_playback_suspended: None,
+    // API 74: Qutty desktop ops (unsupported on Winit).
+    show_window_inactive: None,
+    is_app_active: None,
+    set_app_activation_handler: None,
+    window_download_url: None,
+    webview_download_url: None,
+    get_accessibility_settings: None,
+    set_accessibility_handler: None,
   }
 }
 

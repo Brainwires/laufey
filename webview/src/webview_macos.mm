@@ -33,6 +33,7 @@
 #include "laufey_ui_tasks.h"
 #include "laufey_system.h"
 #include "laufey_window.h"
+#include "laufey_accessibility.h"
 #include "laufey_speech_recognition.h"
 #include "child_webview_mac.h"
 #include "autofill_bridge_mac.h"
@@ -596,6 +597,17 @@ class WKWebViewBackend : public LaufeyBackend {
   int32_t WebViewPauseAllMediaPlayback(uint32_t webview_id) override;
   int32_t WebViewSetMediaPlaybackSuspended(uint32_t webview_id,
                                            bool suspended) override;
+  void ShowWindowInactive(uint32_t window_id) override;
+  bool IsAppActive() override;
+  void SetAppActivationHandler(laufey_app_activation_fn handler,
+                               void* user_data) override;
+  int32_t WindowDownloadUrl(uint32_t window_id, const std::string& url,
+                            const std::string& options_json) override;
+  int32_t WebViewDownloadUrl(uint32_t webview_id, const std::string& url,
+                             const std::string& options_json) override;
+  bool GetAccessibilitySettings(char** json_out) override;
+  void SetAccessibilityHandler(laufey_accessibility_fn handler,
+                               void* user_data) override;
   bool SetWindowTrafficLightPosition(uint32_t window_id, int x, int y) override;
   bool SetWindowBackdrop(uint32_t window_id, int backdrop,
                          int material) override;
@@ -1602,6 +1614,9 @@ API_AVAILABLE(macos(11.3))
       laufey_common::DownloadDecision::kForeignOrigin;
   if (!self.backend || self.windowId == 0) {
     // No window to ask over: refuse.
+  } else if (original && original.UTF8String &&
+             policy.TakeEmbedderDownload(self.windowId, original.UTF8String)) {
+    decision = laufey_common::DownloadDecision::kAsk;
   } else if (original && original.UTF8String &&
              !policy.OriginAllowed(self.windowId, original.UTF8String,
                                    initiator)) {
@@ -4429,6 +4444,115 @@ void WKWebViewBackend::Show(uint32_t window_id) {
   });
 }
 
+void WKWebViewBackend::ShowWindowInactive(uint32_t window_id) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      NSWindow* win = nil;
+      NSWindow* parent_win = nil;
+      bool explicit_level = false;
+      {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        auto* state = GetWindow(window_id);
+        if (state) {
+          win = state->window;
+          explicit_level = state->has_explicit_level;
+          if (state->parent_window_id != 0) {
+            if (auto* parent = GetWindow(state->parent_window_id))
+              parent_win = parent->window;
+          }
+        }
+      }
+      if (!win)
+        return;
+      laufey_common::MacRestoreFromInvisibleHide((__bridge void*)win);
+      if (parent_win) {
+        if (!explicit_level)
+          [win setLevel:[parent_win level]];
+        if ([win parentWindow] != parent_win) {
+          [parent_win addChildWindow:win ordered:NSWindowAbove];
+        } else {
+          [win orderWindow:NSWindowAbove relativeTo:[parent_win windowNumber]];
+        }
+      } else {
+        laufey_common::MacOrderFrontInactive((__bridge void*)win);
+      }
+    }
+  });
+}
+
+bool WKWebViewBackend::IsAppActive() {
+  return laufey_common::MacIsAppActive();
+}
+
+void WKWebViewBackend::SetAppActivationHandler(laufey_app_activation_fn handler,
+                                               void* user_data) {
+  laufey_common::MacSetAppActivationHandler(handler, user_data);
+}
+
+int32_t WKWebViewBackend::WindowDownloadUrl(
+    uint32_t window_id, const std::string& url,
+    const std::string& /*options_json*/) {
+  if (@available(macOS 11.3, *)) {
+    __block int32_t status = LAUFEY_WEBVIEW_NO_WINDOW;
+    laufey_common::RunOnMainSync(^{
+      @autoreleasepool {
+        WKWebView* web = nil;
+        LaufeyNavigationDelegate* nav = nil;
+        {
+          std::lock_guard<std::mutex> lock(windows_mutex_);
+          auto* state = GetWindow(window_id);
+          if (state) {
+            web = state->webview;
+            nav = state->navigation_delegate;
+          }
+        }
+        if (!web)
+          return;
+        NSString* url_str = [NSString stringWithUTF8String:url.c_str()];
+        NSURL* nsurl = url_str ? [NSURL URLWithString:url_str] : nil;
+        if (!nsurl) {
+          status = LAUFEY_WEBVIEW_INVALID;
+          return;
+        }
+        laufey_common::DownloadPolicy::Instance().NoteEmbedderDownload(
+            window_id, url);
+        NSURLRequest* req = [NSURLRequest requestWithURL:nsurl];
+        [web startDownloadUsingRequest:req
+                     completionHandler:^(WKDownload* dl) {
+                       if (dl && nav) {
+                         [nav adoptDownload:dl initiator:nil];
+                       }
+                     }];
+        status = LAUFEY_WEBVIEW_OK;
+      }
+    });
+    return status;
+  }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+int32_t WKWebViewBackend::WebViewDownloadUrl(uint32_t webview_id,
+                                             const std::string& url,
+                                             const std::string& options_json) {
+  __block int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  laufey_common::RunOnMainSync(^{
+    @autoreleasepool {
+      status =
+          laufey_child_webview_mac::DownloadUrl(webview_id, url, options_json);
+    }
+  });
+  return status;
+}
+
+bool WKWebViewBackend::GetAccessibilitySettings(char** json_out) {
+  return laufey_common::MacGetAccessibilitySettingsJson(json_out);
+}
+
+void WKWebViewBackend::SetAccessibilityHandler(laufey_accessibility_fn handler,
+                                               void* user_data) {
+  laufey_common::MacSetAccessibilityHandler(handler, user_data);
+}
+
 void WKWebViewBackend::Hide(uint32_t window_id) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
@@ -5031,7 +5155,9 @@ uint32_t WKWebViewBackend::WindowCapabilities() {
          // API 71: SFSpeechRecognizer on-device/live speech recognition.
          (laufey_common::SpeechRecognitionSupported()
               ? LAUFEY_WINDOW_CAP_SPEECH_RECOGNITION
-              : 0u);
+              : 0u) |
+         // API 74: orderFront: without activating or making key.
+         LAUFEY_WINDOW_CAP_SHOW_INACTIVE;
 }
 
 void WKWebViewBackend::SetWindowState(uint32_t window_id, int action) {

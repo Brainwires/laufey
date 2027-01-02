@@ -3539,7 +3539,8 @@ uint32_t CapabilitiesEx() {
       LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP |
       LAUFEY_WEBVIEW_CAP_EX_ISOLATED_PROCESS |
       LAUFEY_WEBVIEW_CAP_EX_MEDIA_SESSION |
-      LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
+      LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR |
+      LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL;
 #if WEBKIT_CHECK_VERSION(2, 34, 0)
   caps |= LAUFEY_WEBVIEW_CAP_EX_PROCESS_RESPONSIVE;
 #endif
@@ -4498,6 +4499,20 @@ int32_t SetNowPlaying(uint32_t id,
   if (meta.has_can_previous)
     s.can_previous = meta.can_previous;
   EmitMprisPropertiesChanged();
+  return LAUFEY_WEBVIEW_OK;
+}
+
+// --- API 74 implementations (programmatic URL download) ----------------------
+
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& /*options_json*/) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  WebKitDownload* dl = webkit_web_view_download_uri(v->view, url.c_str());
+  if (!dl)
+    return LAUFEY_WEBVIEW_FAILED;
+  g_object_unref(dl);
   return LAUFEY_WEBVIEW_OK;
 }
 

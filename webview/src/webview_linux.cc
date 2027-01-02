@@ -9,6 +9,7 @@
 
 #include "runtime_loader.h"
 #include "laufey_window.h"
+#include "laufey_accessibility.h"
 #include "laufey_window_blur.h"
 #include "laufey_backend_common.h"
 #include "laufey_dock_progress.h"
@@ -2461,6 +2462,19 @@ class WebKitGTKBackend : public LaufeyBackend {
   int32_t WebViewSetNowPlaying(
       uint32_t webview_id,
       const laufey_common::WebViewNowPlayingFields& meta) override;
+  void ShowWindowInactive(uint32_t window_id) override;
+  bool IsAppActive() override;
+  void SetAppActivationHandler(laufey_app_activation_fn handler,
+                               void* user_data) override;
+  int32_t WindowDownloadUrl(uint32_t window_id, const std::string& url,
+                            const std::string& options_json) override;
+  int32_t WebViewDownloadUrl(uint32_t webview_id, const std::string& url,
+                             const std::string& options_json) override;
+  bool GetAccessibilitySettings(char** json_out) override;
+  void SetAccessibilityHandler(laufey_accessibility_fn handler,
+                               void* user_data) override;
+  // Recomputes app-active state across all top-level windows (GTK thread).
+  void UpdateAppActiveOnGtkThread();
 
   void HandleJsMessage(uint32_t window_id, const char* json);
   // The window's committed top-level origin, "" while a navigation is
@@ -2483,6 +2497,11 @@ class WebKitGTKBackend : public LaufeyBackend {
 
   std::map<uint32_t, LinuxWindowState> windows_;
   std::mutex windows_mutex_;
+
+  std::mutex app_active_mutex_;
+  laufey_app_activation_fn app_active_handler_ = nullptr;
+  void* app_active_user_data_ = nullptr;
+  int last_app_active_ = -1;
 
   // Set once the first web view exists; a RegisterSchemeHandler after that
   // point breaks the (cross-backend) ordering contract and warns.
@@ -2868,14 +2887,22 @@ WebKitGTKBackend::~WebKitGTKBackend() {
 }
 
 void WebKitGTKBackend::ForgetDestroyedWindow(uint32_t window_id) {
-  std::lock_guard<std::mutex> lock(windows_mutex_);
-  auto* state = GetWindow(window_id);
-  if (!state)
-    return;
-  LaufeyUnregisterScriptHandler(state->content_manager);
-  g_content_manager_to_laufey_id.erase(state->content_manager);
-  windows_.erase(window_id);
-  laufey_common::LinuxForgetOverlayWindow(window_id);
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    auto* state = GetWindow(window_id);
+    if (!state)
+      return;
+    LaufeyUnregisterScriptHandler(state->content_manager);
+    g_content_manager_to_laufey_id.erase(state->content_manager);
+    windows_.erase(window_id);
+    laufey_common::LinuxForgetOverlayWindow(window_id);
+  }
+  UpdateAppActiveOnGtkThread();
+}
+
+static void on_window_app_active(GObject* /*window*/, GParamSpec*, gpointer) {
+  if (g_gtk_backend)
+    g_gtk_backend->UpdateAppActiveOnGtkThread();
 }
 
 LinuxWindowState* WebKitGTKBackend::GetWindow(uint32_t window_id) {
@@ -3258,6 +3285,8 @@ bool WebKitGTKBackend::CreateWindowInternal(uint32_t window_id,
     }
     gtk_window_set_default_size(GTK_WINDOW(window), width, height);
     g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), nullptr);
+    g_signal_connect(window, "notify::is-active",
+                     G_CALLBACK(on_window_app_active), nullptr);
 #if LAUFEY_GTK4
     // The input and geometry handlers are connected once the content box
     // exists (LaufeyWatchWindow4, below).
@@ -4349,6 +4378,9 @@ uint32_t WebKitGTKBackend::WindowCapabilities() {
   gtk_invoke_sync([&] { client_titlebars = LaufeyClientTitlebarsProbe(); });
   if (client_titlebars)
     caps |= LAUFEY_WINDOW_CAP_TITLE_HIDDEN;
+  // API 74: show_window_inactive (focus-on-map=FALSE on GTK 3, X11 user time
+  // 0 / visible without present on GTK 4).
+  caps |= LAUFEY_WINDOW_CAP_SHOW_INACTIVE;
   return caps;
 }
 
@@ -5059,6 +5091,137 @@ void WebKitGTKBackend::Show(uint32_t window_id) {
       laufey_gtk::ShowAll(state->window);
     }
   });
+}
+
+void WebKitGTKBackend::ShowWindowInactive(uint32_t window_id) {
+  gtk_invoke_sync([&] {
+    GtkWidget* win = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(windows_mutex_);
+      auto* state = GetWindow(window_id);
+      if (state)
+        win = state->window;
+    }
+    if (!win)
+      return;
+#if LAUFEY_GTK4
+    if (!gtk_widget_get_realized(win))
+      gtk_widget_realize(win);
+    laufey_common::X11SetNoFocusOnMap(win);
+    gtk_widget_set_visible(win, TRUE);
+#else
+    gboolean prev = gtk_window_get_focus_on_map(GTK_WINDOW(win));
+    gtk_window_set_focus_on_map(GTK_WINDOW(win), FALSE);
+    laufey_gtk::ShowAll(win);
+    gtk_window_set_focus_on_map(GTK_WINDOW(win), prev);
+#endif
+  });
+}
+
+void WebKitGTKBackend::UpdateAppActiveOnGtkThread() {
+  bool any_active = false;
+  {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    for (const auto& [wid, state] : windows_) {
+      if (state.window && gtk_window_is_active(GTK_WINDOW(state.window))) {
+        any_active = true;
+        break;
+      }
+    }
+  }
+  laufey_app_activation_fn handler = nullptr;
+  void* user_data = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(app_active_mutex_);
+    int next = any_active ? 1 : 0;
+    if (last_app_active_ == next)
+      return;
+    last_app_active_ = next;
+    handler = app_active_handler_;
+    user_data = app_active_user_data_;
+  }
+  if (handler)
+    handler(any_active, user_data);
+}
+
+bool WebKitGTKBackend::IsAppActive() {
+  bool any_active = false;
+  gtk_invoke_sync([&] {
+    std::lock_guard<std::mutex> lock(windows_mutex_);
+    for (const auto& [wid, state] : windows_) {
+      if (state.window && gtk_window_is_active(GTK_WINDOW(state.window))) {
+        any_active = true;
+        break;
+      }
+    }
+  });
+  return any_active;
+}
+
+void WebKitGTKBackend::SetAppActivationHandler(laufey_app_activation_fn handler,
+                                               void* user_data) {
+  std::lock_guard<std::mutex> lock(app_active_mutex_);
+  app_active_handler_ = handler;
+  app_active_user_data_ = handler ? user_data : nullptr;
+  if (!handler)
+    last_app_active_ = -1;
+}
+
+int32_t WebKitGTKBackend::WindowDownloadUrl(
+    uint32_t window_id, const std::string& url,
+    const std::string& /*options_json*/) {
+  int32_t status = LAUFEY_WEBVIEW_NO_WINDOW;
+  gtk_invoke_sync([&] {
+    WebKitWebView* view = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(windows_mutex_);
+      auto* state = GetWindow(window_id);
+      if (state && state->webview)
+        view = WEBKIT_WEB_VIEW(state->webview);
+    }
+    if (!view)
+      return;
+    laufey_common::DownloadPolicy::Instance().NoteEmbedderDownload(window_id,
+                                                                   url);
+    WebKitDownload* dl = webkit_web_view_download_uri(view, url.c_str());
+    if (!dl) {
+      status = LAUFEY_WEBVIEW_FAILED;
+      return;
+    }
+    g_object_unref(dl);
+    status = LAUFEY_WEBVIEW_OK;
+  });
+  return status;
+}
+
+int32_t WebKitGTKBackend::WebViewDownloadUrl(uint32_t webview_id,
+                                             const std::string& url,
+                                             const std::string& options_json) {
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  gtk_invoke_sync([&] {
+    status =
+        laufey_child_webview_linux::DownloadUrl(webview_id, url, options_json);
+  });
+  return status;
+}
+
+bool WebKitGTKBackend::GetAccessibilitySettings(char** json_out) {
+  if (!json_out)
+    return false;
+  laufey_common::AccessibilitySettings s;
+  gtk_invoke_sync([&] { s = laufey_common::LinuxReadAccessibilitySettings(); });
+  char* copy = laufey_common::DupAccessibilitySettingsJson(s);
+  if (!copy)
+    return false;
+  *json_out = copy;
+  return true;
+}
+
+void WebKitGTKBackend::SetAccessibilityHandler(laufey_accessibility_fn handler,
+                                               void* user_data) {
+  if (laufey_common::StoreAccessibilityHandler(handler, user_data)) {
+    gtk_invoke_sync([] { laufey_common::LinuxInstallAccessibilityWatcher(); });
+  }
 }
 
 void WebKitGTKBackend::Hide(uint32_t window_id) {

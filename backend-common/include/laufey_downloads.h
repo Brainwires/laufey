@@ -262,10 +262,58 @@ class DownloadPolicy {
     return *policy;
   }
 
+  // Records a programmatic embedder-requested download (API 74:
+  // window_download_url) so OriginAllowed / Decide permit it even when the URL
+  // is on a third-party host.
+  void NoteEmbedderDownload(uint32_t window_id, const std::string& url,
+                            DownloadPromptBudget::Clock::time_point now =
+                                DownloadPromptBudget::Clock::now()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& q = embedder_downloads_[window_id];
+    PruneEmbedderDownloadsLocked(q, now);
+    if (q.size() >= 16)
+      q.pop_front();
+    q.push_back({url, now});
+  }
+
+  bool PeekEmbedderDownload(uint32_t window_id, const std::string& url,
+                            DownloadPromptBudget::Clock::time_point now =
+                                DownloadPromptBudget::Clock::now()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = embedder_downloads_.find(window_id);
+    if (it == embedder_downloads_.end())
+      return false;
+    PruneEmbedderDownloadsLocked(it->second, now);
+    for (const auto& entry : it->second) {
+      if (entry.url == url)
+        return true;
+    }
+    return false;
+  }
+
+  bool TakeEmbedderDownload(uint32_t window_id, const std::string& url,
+                            DownloadPromptBudget::Clock::time_point now =
+                                DownloadPromptBudget::Clock::now()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = embedder_downloads_.find(window_id);
+    if (it == embedder_downloads_.end())
+      return false;
+    PruneEmbedderDownloadsLocked(it->second, now);
+    for (auto e = it->second.begin(); e != it->second.end(); ++e) {
+      if (e->url == url) {
+        it->second.erase(e);
+        return true;
+      }
+    }
+    return false;
+  }
+
   // The origin check alone (no budget taken): for an engine's early "may
   // this download start" hook.
   bool OriginAllowed(uint32_t window_id, const std::string& url,
                      const std::string& initiator) {
+    if (PeekEmbedderDownload(window_id, url))
+      return true;
     std::string key;
     std::vector<std::string> allowed;
     NavigationGuard::Instance().Snapshot(window_id, &key, &allowed);
@@ -278,6 +326,8 @@ class DownloadPolicy {
                           const std::string& initiator,
                           DownloadPromptBudget::Clock::time_point now =
                               DownloadPromptBudget::Clock::now()) {
+    if (TakeEmbedderDownload(window_id, url, now))
+      return DownloadDecision::kAsk;
     if (!OriginAllowed(window_id, url, initiator))
       return DownloadDecision::kForeignOrigin;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -289,13 +339,76 @@ class DownloadPolicy {
   void ForgetWindow(uint32_t window_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     budgets_.erase(window_id);
+    embedder_downloads_.erase(window_id);
   }
 
  private:
+  struct EmbedderDownloadEntry {
+    std::string url;
+    DownloadPromptBudget::Clock::time_point added;
+  };
+  static void PruneEmbedderDownloadsLocked(
+      std::deque<EmbedderDownloadEntry>& q,
+      DownloadPromptBudget::Clock::time_point now) {
+    while (!q.empty() && now - q.front().added >= std::chrono::seconds(60))
+      q.pop_front();
+  }
   DownloadPolicy() = default;
   std::mutex mutex_;
   std::map<uint32_t, DownloadPromptBudget> budgets_;
+  std::map<uint32_t, std::deque<EmbedderDownloadEntry>> embedder_downloads_;
 };
+
+// Escapes `url` as a JS string literal and builds the script that triggers a
+// download via a hidden `<a download>` element (used by WebView2 where no
+// direct StartDownload COM method exists; routes into DownloadStarting).
+inline std::string BuildWebViewDownloadScript(const std::string& url) {
+  std::string quoted;
+  quoted.reserve(url.size() + 2);
+  quoted.push_back('"');
+  for (unsigned char c : url) {
+    switch (c) {
+      case '"':
+        quoted += "\\\"";
+        break;
+      case '\\':
+        quoted += "\\\\";
+        break;
+      case '\n':
+        quoted += "\\n";
+        break;
+      case '\r':
+        quoted += "\\r";
+        break;
+      case '\t':
+        quoted += "\\t";
+        break;
+      case '<':
+        quoted += "\\u003c";
+        break;
+      case '>':
+        quoted += "\\u003e";
+        break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          quoted += buf;
+        } else {
+          quoted.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  quoted.push_back('"');
+  return "(function(u){var a=document.createElement('a');a.href=u;"
+         "a.setAttribute('download','');a.rel='noopener';"
+         "a.style.display='none';"
+         "var p=document.body||document.documentElement;"
+         "if(p){p.appendChild(a);a.click();a.remove();}"
+         "else{location.href=u;}})(" +
+         quoted + ");";
+}
 
 // The message a refused download is logged with. The URL is cut short: a
 // data: URL carries the whole file.

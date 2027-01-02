@@ -3478,6 +3478,9 @@ uint32_t CapabilitiesEx() {
             LAUFEY_WEBVIEW_CAP_EX_PRINT_TO_PDF |
             LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE;
   }
+  if (@available(macOS 11.3, *)) {
+    caps |= LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL;
+  }
   if (@available(macOS 12.0, *)) {
     caps |= LAUFEY_WEBVIEW_CAP_EX_MEDIA_PLAYBACK_SUSPENSION;
   }
@@ -5059,6 +5062,30 @@ int32_t SetMediaPlaybackSuspended(uint32_t id, bool suspended) {
   if (@available(macOS 12.0, *)) {
     [v->view setAllMediaPlaybackSuspended:(suspended ? YES : NO)
                         completionHandler:nil];
+    return LAUFEY_WEBVIEW_OK;
+  }
+  return LAUFEY_WEBVIEW_UNSUPPORTED;
+}
+
+// --- API 74 implementations (programmatic URL download) ----------------------
+
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& /*options_json*/) {
+  ChildView* v = Find(id);
+  if (!v || !v->view)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (@available(macOS 11.3, *)) {
+    NSURL* nsurl = [NSURL URLWithString:NS(url)];
+    if (!nsurl)
+      return LAUFEY_WEBVIEW_INVALID;
+    NSURLRequest* req = [NSURLRequest requestWithURL:nsurl];
+    LaufeyChildWebViewDelegate* delegate = v->delegate;
+    [v->view startDownloadUsingRequest:req
+                     completionHandler:^(WKDownload* dl) {
+                       if (dl && delegate) {
+                         [delegate adoptDownload:dl];
+                       }
+                     }];
     return LAUFEY_WEBVIEW_OK;
   }
   return LAUFEY_WEBVIEW_UNSUPPORTED;

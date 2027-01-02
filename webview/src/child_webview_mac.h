@@ -154,6 +154,11 @@ int32_t SetNowPlaying(uint32_t id,
 int32_t PauseAllMediaPlayback(uint32_t id);
 int32_t SetMediaPlaybackSuspended(uint32_t id, bool suspended);
 
+// API 74: programmatic URL download through the view's download delegate
+// pipeline (macOS 11.3+).
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& options_json);
+
 }  // namespace laufey_child_webview_mac
 
 #endif  // LAUFEY_CHILD_WEBVIEW_MAC_H_

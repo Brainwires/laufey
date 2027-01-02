@@ -150,6 +150,10 @@ int32_t DeleteCookie(const std::string& partition,
                      const laufey_common::WebViewDeleteCookieRequest& req,
                      laufey_webview_eval_fn callback, void* user_data);
 
+// API 74: programmatic URL download through CEF's download handler pipeline.
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& options_json);
+
 }  // namespace laufey_cef_child_webview
 
 // Shows a message dialog for window `window_id` (runtime_loader.cc's

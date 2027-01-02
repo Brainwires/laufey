@@ -88,6 +88,7 @@ set(LAUFEY_COMMON_SRCS
   src/overlay.cc
   src/quit_request.cc
   src/message_dialog.cc
+  src/accessibility.cc
 )
 
 if(WIN32)
@@ -127,6 +128,7 @@ if(APPLE)
     src/message_dialog_mac.mm
     src/speech_mac.mm
     src/speech_recognition_mac.mm
+    src/accessibility_mac.mm
   )
 elseif(UNIX)
   list(APPEND LAUFEY_COMMON_SRCS
@@ -160,6 +162,7 @@ elseif(UNIX)
     src/speech_recognition_linux.cc
     src/window_linux.cc
     src/window_stacking_linux.cc
+    src/accessibility_linux.cc
   )
   if(LAUFEY_GTK STREQUAL "4")
     # GTK 4: menus are GMenuModel + GtkPopoverMenu(Bar), and what GTK 4 no
@@ -199,6 +202,7 @@ elseif(WIN32)
     src/speech_win.cc
     src/speech_recognition_win.cc
     src/secret_store_win.cc
+    src/accessibility_win.cc
   )
 endif()
 
@@ -509,6 +513,10 @@ if(LAUFEY_BUILD_TESTS)
   add_executable(laufey_backdrop_options_test tests/backdrop_options_test.cc)
   target_link_libraries(laufey_backdrop_options_test PRIVATE laufey_backend_common)
   add_test(NAME laufey_backdrop_options_test COMMAND laufey_backdrop_options_test)
+
+  add_executable(laufey_accessibility_test tests/accessibility_test.cc)
+  target_link_libraries(laufey_accessibility_test PRIVATE laufey_backend_common)
+  add_test(NAME laufey_accessibility_test COMMAND laufey_accessibility_test)
 
   # Child web views (API 58): options, URL / partition rules, event JSON,
   # the evaluate envelope and the registry (no OS API).

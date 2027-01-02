@@ -3462,7 +3462,8 @@ uint32_t CapabilitiesEx() {
          LAUFEY_WEBVIEW_CAP_EX_CDP_NATIVE | LAUFEY_WEBVIEW_CAP_EX_SUSPEND |
          LAUFEY_WEBVIEW_CAP_EX_CAPTURE_FULL_PAGE |
          LAUFEY_WEBVIEW_CAP_EX_CAPTURE_CLIP | LAUFEY_WEBVIEW_CAP_EX_COOKIES |
-         LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR;
+         LAUFEY_WEBVIEW_CAP_EX_BACKGROUND_COLOR |
+         LAUFEY_WEBVIEW_CAP_EX_DOWNLOAD_URL;
 }
 
 int32_t LoadFile(uint32_t id, const std::string& file_url,
@@ -3972,6 +3973,18 @@ int32_t DeleteCookie(const std::string& partition,
                  new DeleteCookiesVisitor(req, callback, user_data))) {
     callback(user_data, LAUFEY_WEBVIEW_FAILED, "VisitAllCookies failed");
   }
+  return LAUFEY_WEBVIEW_OK;
+}
+
+int32_t DownloadUrl(uint32_t id, const std::string& url,
+                    const std::string& /*options_json*/) {
+  CEF_REQUIRE_UI_THREAD();
+  ChildView* v = Find(id);
+  if (!v)
+    return LAUFEY_WEBVIEW_CLOSED;
+  if (!v->browser)
+    return LAUFEY_WEBVIEW_FAILED;
+  v->browser->GetHost()->StartDownload(url);
   return LAUFEY_WEBVIEW_OK;
 }
 

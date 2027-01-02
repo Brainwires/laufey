@@ -37,6 +37,7 @@
 #include "laufey_system.h"
 #include "laufey_overlay.h"
 #include "laufey_window.h"
+#include "laufey_accessibility.h"
 #include "laufey_speech_recognition.h"
 #include "scheme_handler.h"
 
@@ -1065,6 +1066,74 @@ static void Backend_Show(void* data, uint32_t window_id) {
                               LaufeyShowCefWindow(window, wid);
                           },
                           window_id));
+}
+
+#if defined(__APPLE__) || defined(_WIN32)
+static void Backend_ShowWindowInactive(void* data, uint32_t window_id) {
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  CefRefPtr<CefBrowser> browser = loader->GetBrowserForWindow(window_id);
+  CefPostTask(TID_UI, base::BindOnce(
+                          [](CefRefPtr<CefBrowser> b, uint32_t wid) {
+                            CefRefPtr<CefBrowserView> view =
+                                b ? CefBrowserView::GetForBrowser(b)
+                                  : LaufeyBrowserViewForId(wid);
+                            CefRefPtr<CefWindow> window =
+                                view ? view->GetWindow() : nullptr;
+                            if (!window)
+                              return;
+                            CefWindowHandle handle = window->GetWindowHandle();
+                            if (!handle)
+                              return;
+#if defined(__APPLE__)
+                            if (void* nswindow = NSWindowForCefHandle(handle))
+                              laufey_common::MacOrderFrontInactive(nswindow);
+#elif defined(_WIN32)
+                            ShowWindow(static_cast<HWND>(handle),
+                                       SW_SHOWNOACTIVATE);
+#endif
+                          },
+                          browser, window_id));
+}
+#endif
+
+static int32_t Backend_WindowDownloadUrl(void* data, uint32_t window_id,
+                                         const char* url,
+                                         const char* /*options_json*/) {
+  if (!url)
+    return LAUFEY_WEBVIEW_INVALID;
+  if (!laufey_common::IsAllowedWebViewUrl(url))
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  RuntimeLoader* loader = static_cast<RuntimeLoader*>(data);
+  CefRefPtr<CefBrowser> browser = loader->GetBrowserForWindow(window_id);
+  if (!browser)
+    return LAUFEY_WEBVIEW_NO_WINDOW;
+  std::string url_str(url);
+  laufey_common::DownloadPolicy::Instance().NoteEmbedderDownload(window_id,
+                                                                 url_str);
+  CefPostTask(TID_UI, base::BindOnce(
+                          [](CefRefPtr<CefBrowser> b, std::string u) {
+                            if (b && b->GetHost())
+                              b->GetHost()->StartDownload(u);
+                          },
+                          browser, std::move(url_str)));
+  return LAUFEY_WEBVIEW_OK;
+}
+
+static int32_t Backend_WebViewDownloadUrl(void* /*data*/, uint32_t webview_id,
+                                          const char* url,
+                                          const char* options_json) {
+  if (!url)
+    return LAUFEY_WEBVIEW_INVALID;
+  if (!laufey_common::IsAllowedWebViewUrl(url))
+    return LAUFEY_WEBVIEW_NOT_ALLOWED_URL;
+  int32_t status = LAUFEY_WEBVIEW_CLOSED;
+  std::string url_str(url);
+  std::string opts_str = options_json ? options_json : "";
+  cef_invoke_sync([&] {
+    status =
+        laufey_cef_child_webview::DownloadUrl(webview_id, url_str, opts_str);
+  });
+  return status;
 }
 
 static void Backend_Hide(void* data, uint32_t window_id) {
@@ -3291,6 +3360,8 @@ static uint32_t Backend_WindowCapabilities(void* /*data*/) {
   caps |= LAUFEY_WINDOW_CAP_TITLE_HIDDEN;
   if (laufey_common::MacToolbarStyleAvailable())
     caps |= LAUFEY_WINDOW_CAP_TOOLBAR_STYLE;
+  // API 74: orderFront: without activating or making key.
+  caps |= LAUFEY_WINDOW_CAP_SHOW_INACTIVE;
 #elif defined(_WIN32)
   // No Mica / Acrylic: the CEF browser view paints an opaque background in
   // windowed mode, so a DWM backdrop could never show through the page.
@@ -3299,6 +3370,8 @@ static uint32_t Backend_WindowCapabilities(void* /*data*/) {
   // SetWindowThemeAttribute hides.
   if (laufey_common::WinTitleVisibilityAvailable())
     caps |= LAUFEY_WINDOW_CAP_TITLE_HIDDEN;
+  // API 74: ShowWindow(hwnd, SW_SHOWNOACTIVATE).
+  caps |= LAUFEY_WINDOW_CAP_SHOW_INACTIVE;
 #else
   // Linux: no title visibility (API 57). Chromium draws its own windows,
   // not GTK, so there is no client-side title bar of ours to change.
@@ -4547,6 +4620,46 @@ static bool Backend_SetWindowBackdropEx(void* data, uint32_t window_id,
   return Backend_SetWindowBackdrop(data, window_id, backdrop, material);
 }
 
+static bool Backend_GetAccessibilitySettings(void* /*data*/, char** json_out) {
+  if (!json_out)
+    return false;
+#if defined(__APPLE__)
+  return laufey_common::MacGetAccessibilitySettingsJson(json_out);
+#elif defined(_WIN32)
+  return laufey_common::WinGetAccessibilitySettingsJson(json_out);
+#else
+  EnsureGtkReady();
+  laufey_common::AccessibilitySettings s;
+  laufey_common::GtkRunSync(
+      [&] { s = laufey_common::LinuxReadAccessibilitySettings(); });
+  char* copy = laufey_common::DupAccessibilitySettingsJson(s);
+  if (!copy)
+    return false;
+  *json_out = copy;
+  return true;
+#endif
+}
+
+static void Backend_SetAccessibilityHandler(void* /*data*/,
+                                            laufey_accessibility_fn handler,
+                                            void* user_data) {
+#if defined(__APPLE__)
+  laufey_common::MacSetAccessibilityHandler(handler, user_data);
+#elif defined(_WIN32)
+  laufey_common::WinSetAccessibilityHandler(handler, user_data);
+  if (handler) {
+    CefPostTask(TID_UI, base::BindOnce(
+                            [] { laufey_common::WinInstallDisplayWatcher(); }));
+  }
+#else
+  if (laufey_common::StoreAccessibilityHandler(handler, user_data)) {
+    EnsureGtkReady();
+    laufey_common::GtkRunSync(
+        [] { laufey_common::LinuxInstallAccessibilityWatcher(); });
+  }
+#endif
+}
+
 static bool Backend_GetWindowNormalBounds(void* /*data*/, uint32_t window_id,
                                           int* x, int* y, int* width,
                                           int* height) {
@@ -4831,6 +4944,33 @@ void RuntimeLoader::InitializeBackendApi() {
   // API 73: media playback pause & suspension (unsupported on CEF).
   backend_api_.webview_pause_all_media_playback = nullptr;
   backend_api_.webview_set_media_playback_suspended = nullptr;
+  // API 74: Qutty desktop ops.
+#if defined(__APPLE__) || defined(_WIN32)
+  backend_api_.show_window_inactive = Backend_ShowWindowInactive;
+#else
+  backend_api_.show_window_inactive = nullptr;
+#endif
+#if defined(__APPLE__)
+  backend_api_.is_app_active = [](void*) {
+    return laufey_common::MacIsAppActive();
+  };
+  backend_api_.set_app_activation_handler =
+      [](void*, laufey_app_activation_fn handler, void* user_data) {
+        laufey_common::MacSetAppActivationHandler(handler, user_data);
+      };
+#elif defined(_WIN32)
+  backend_api_.is_app_active = [](void*) {
+    return laufey_common::WinIsAppActive();
+  };
+  backend_api_.set_app_activation_handler = nullptr;
+#else
+  backend_api_.is_app_active = nullptr;
+  backend_api_.set_app_activation_handler = nullptr;
+#endif
+  backend_api_.window_download_url = Backend_WindowDownloadUrl;
+  backend_api_.webview_download_url = Backend_WebViewDownloadUrl;
+  backend_api_.get_accessibility_settings = Backend_GetAccessibilitySettings;
+  backend_api_.set_accessibility_handler = Backend_SetAccessibilityHandler;
   backend_api_.menu_snapshot = Backend_MenuSnapshot;
   backend_api_.set_window_traffic_light_position =
       Backend_SetWindowTrafficLightPosition;

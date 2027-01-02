@@ -59,6 +59,24 @@ static void TestWinCornerPreference() {
   EXPECT(WinCornerPreferenceForRadius(24) == 2);   // DWMWCP_ROUND
 }
 
+static void TestWinActiveAcrylicComposition() {
+  // Windows D4 (API 74): only ACRYLIC + ACTIVE uses
+  // SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND).
+  EXPECT(WinShouldUseActiveAcrylicComposition(LAUFEY_BACKDROP_ACRYLIC,
+                                              LAUFEY_VIBRANCY_STATE_ACTIVE));
+  EXPECT(!WinShouldUseActiveAcrylicComposition(
+      LAUFEY_BACKDROP_ACRYLIC, LAUFEY_VIBRANCY_STATE_FOLLOWS_WINDOW));
+  EXPECT(!WinShouldUseActiveAcrylicComposition(LAUFEY_BACKDROP_ACRYLIC,
+                                               LAUFEY_VIBRANCY_STATE_INACTIVE));
+  EXPECT(!WinShouldUseActiveAcrylicComposition(LAUFEY_BACKDROP_ACRYLIC, 99));
+  EXPECT(!WinShouldUseActiveAcrylicComposition(LAUFEY_BACKDROP_NONE,
+                                               LAUFEY_VIBRANCY_STATE_ACTIVE));
+  EXPECT(!WinShouldUseActiveAcrylicComposition(LAUFEY_BACKDROP_MICA,
+                                               LAUFEY_VIBRANCY_STATE_ACTIVE));
+  EXPECT(!WinShouldUseActiveAcrylicComposition(LAUFEY_BACKDROP_MICA_ALT,
+                                               LAUFEY_VIBRANCY_STATE_ACTIVE));
+}
+
 static void TestAbiNumbers() {
   // The header's numbers are the ABI (and NSVisualEffectState's): never
   // renumber them.
@@ -67,12 +85,14 @@ static void TestAbiNumbers() {
   EXPECT(LAUFEY_VIBRANCY_STATE_INACTIVE == 2);
   EXPECT(LAUFEY_WINDOW_CAP_VIBRANCY_STATE == (1u << 27));
   EXPECT(LAUFEY_WINDOW_CAP_BACKDROP_CORNER_RADIUS == (1u << 28));
+  EXPECT(LAUFEY_WINDOW_CAP_SHOW_INACTIVE == (1u << 31));
 }
 
 int main() {
   TestVibrancyState();
   TestCornerRadius();
   TestWinCornerPreference();
+  TestWinActiveAcrylicComposition();
   TestAbiNumbers();
   std::printf("laufey_backdrop_options_test: ok\n");
   return 0;
